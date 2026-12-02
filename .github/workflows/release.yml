@@ -64,6 +64,8 @@ jobs:
         with:
           version: 2026.11.6
           cache: false
+          # Only the tools each job runs, not the hooks' tools (cargo-nextest builds from source).
+          install_args: python
       - name: Validate version and check for an existing release
         id: metadata
         env:
@@ -111,6 +113,8 @@ jobs:
         with:
           version: 2026.11.6
           cache: false
+          # nfpm builds the Linux packages; Windows gets VERSION from the environment, so no python.
+          install_args: ${{ runner.os == 'Windows' && 'rust' || 'rust python nfpm' }}
       - uses: ./.github/actions/install-system-deps
       - name: Add Rust target
         run: rustup target add "${{ matrix.target }}"
@@ -149,6 +153,7 @@ jobs:
         with:
           version: 2026.11.6
           cache: false
+          install_args: rust python
       - name: Add Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Build universal app
