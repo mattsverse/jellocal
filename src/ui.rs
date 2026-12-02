@@ -1,0 +1,1681 @@
+//! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
+
+use crate::app::{App, Connection, Loadable, Page, QualityMenu, SignIn};
+use crate::downloads::format_bytes;
+use crate::icons;
+use crate::jellyfin::BaseItem;
+use crate::jellyfin::Quality;
+use crate::player::{Status, format_time};
+use crate::updater::{Phase as UpdatePhase, Updater};
+use crate::updates::{self, Track};
+use rune::tok::{self, TextStyle, Theme, type_};
+use rune::{
+    Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, ScrollSpec, Sequence,
+    SurfaceFit, Transition, Tx, col, el, row, text,
+};
+use rune_kit::shell::WindowTitlebar;
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Placement,
+    Progress, SegmentedControl, Select, Slider, Spinner, TextField, Toast, ToastRegion,
+};
+use std::cell::RefCell;
+
+const QC_HOW_TO: &str =
+    "On a device that's already signed in, open your profile → Quick Connect and enter this code:";
+const OFFLINE_BODY: &str = "The server can't be reached. Everything you've downloaded still plays.";
+const NO_DOWNLOADS_BODY: &str =
+    "Open a movie, episode or song and choose Download to keep it on this computer.";
+
+/// Body text with room between lines for long descriptions. `lh` takes points, not a ratio.
+const OVERVIEW: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
+const HERO: TextStyle = TextStyle::new(24.0, 700.0);
+const HEADING: TextStyle = TextStyle::new(17.0, 650.0);
+const CODE: TextStyle = TextStyle::new(40.0, 700.0).tracking(6.0);
+
+/// How tall the app's titlebar band is (`App::titlebar` in main.rs).
+pub const TITLEBAR_HEIGHT: f32 = 56.0;
+
+/// The window's titlebar band: a drag region as tall as the titlebar that keeps its controls
+/// clear of the window's own (the traffic lights, or the caption buttons Rune draws).
+fn titlebar(insets: ChromeInsets, fill: Color) -> WindowTitlebar {
+    WindowTitlebar::from_insets(insets)
+        .height(TITLEBAR_HEIGHT)
+        .leading_padding(20.0)
+        .trailing_padding(20.0)
+        .gap(10.0)
+        .fill(fill)
+}
+
+fn accent(dark: bool) -> Color {
+    tok::accent(0, dark)
+}
+
+fn danger(dark: bool) -> Color {
+    rune::oklch(if dark { 0.7 } else { 0.58 }, 0.19, 25.0)
+}
+
+thread_local! {
+    /// Overlays (menus, dialogs, toasts) the views add this frame; `view` mounts them above the
+    /// page with `rune_kit::root`, as rune-kit overlays expect.
+    static LAYER: RefCell<Vec<El>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The layer rune-kit overlay builders draw into, for the length of `f`.
+fn with_layer<T>(f: impl FnOnce(&mut Vec<El>) -> T) -> T {
+    LAYER.with(|layer| f(&mut layer.borrow_mut()))
+}
+
+pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let dark = cx.system_dark();
+    let t = tok::theme(dark);
+    let scale = cx.env().scale;
+    let insets = cx.chrome_insets();
+    let body = match &s.playing {
+        Some(np) => player_view(s, np, &t, dark, scale, insets, cx.is_full_screen()),
+        None if s.session.is_none() && !s.browse_offline => sign_in_view(s, &t, dark, insets),
+        None => shell(s, &t, dark, scale, insets),
+    };
+    let base = col()
+        .w_full()
+        .h_full()
+        .fill(if s.playing.is_some() {
+            Color::BLACK
+        } else {
+            t.bg
+        })
+        .child(body);
+    if s.confirm_sign_out {
+        sign_out_dialog(dark);
+    }
+    if let Some(msg) = &s.toast {
+        let toast = Toast::new("toast", msg.clone())
+            .closable()
+            .on_close(|s: &mut App| s.toast = None)
+            .build(kit(dark));
+        with_layer(|layer| layer.push(ToastRegion::new().toast(toast).build(kit(dark))));
+    }
+    let overlays = with_layer(std::mem::take);
+    rune_kit::root(base, overlays)
+}
+
+/// Asks before signing out, over the page.
+fn sign_out_dialog(dark: bool) {
+    let k = kit(dark);
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(
+            Button::new("Cancel")
+                .on_press(|s: &mut App| s.confirm_sign_out = false)
+                .build(k)
+                .key("signout-cancel"),
+        )
+        .child(
+            Button::new("Sign out")
+                .variant(ButtonVariant::Danger)
+                .on_press(|s: &mut App| s.sign_out())
+                .build(k)
+                .key("signout-confirm"),
+        );
+    with_layer(|layer| {
+        Dialog::new("signout-dialog", "Sign out?")
+            .description("Your downloads stay on this computer and keep playing.")
+            .open(true)
+            .width(380.0)
+            .fit()
+            .on_close(|s: &mut App| s.confirm_sign_out = false)
+            .child(actions)
+            .build(k, layer);
+    });
+}
+
+// --- Shared pieces -------------------------------------------------------------------------------
+
+/// rune-kit's tokens for the system appearance, made once per appearance.
+fn kit(dark: bool) -> &'static Kit {
+    static LIGHT: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
+    static DARK: std::sync::OnceLock<Kit> = std::sync::OnceLock::new();
+    if dark {
+        DARK.get_or_init(|| Kit::neutral(true))
+    } else {
+        LIGHT.get_or_init(|| Kit::neutral(false))
+    }
+}
+
+/// A rune-kit button: the accent-coloured `Submit` for the main action, `Neutral` otherwise.
+fn button(key: impl Into<String>, label: &str, _t: &Theme, primary: bool, dark: bool) -> El {
+    let variant = if primary {
+        ButtonVariant::Submit
+    } else {
+        ButtonVariant::Neutral
+    };
+    Button::new(label)
+        .variant(variant)
+        .build(kit(dark))
+        .key(key)
+}
+
+fn spacer() -> El {
+    el().grow(1.0)
+}
+
+/// The main Play button, with the play icon.
+fn play_button(key: impl Into<String>, label: &str, dark: bool) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Submit)
+        .icon(&icons::PLAY)
+        .build(kit(dark))
+        .key(key)
+}
+
+/// A spinner beside what it's waiting for.
+fn waiting(label: &str, t: &Theme, dark: bool) -> El {
+    row()
+        .gap(8.0)
+        .items_center()
+        .role("status")
+        .label(label.to_owned())
+        .child(Spinner::new().size(14.0).build(kit(dark)))
+        .child(
+            text(label.to_owned())
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        )
+}
+
+/// A picker for a streaming or download quality, as a rune-kit `Select` whose menu is mounted
+/// in the overlay layer. `key` is its element key; `menu` says which setting it changes.
+fn quality_select(s: &App, key: &str, menu: QualityMenu, k: &Kit, placement: Placement) -> El {
+    let (current, title) = match menu {
+        QualityMenu::Stream => (s.settings.stream_quality, "Streaming quality"),
+        QualityMenu::Download => (s.settings.download_quality, "Download quality"),
+    };
+    let labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
+    with_layer(|layer| {
+        Select::new(key, &labels)
+            .label(title)
+            .current(Some(current.label()))
+            .width(170.0)
+            .menu_width(200.0)
+            .placement(placement)
+            .open(s.quality_menu == Some(menu))
+            .on_toggle(move |s: &mut App| s.toggle_quality_menu(menu))
+            .on_close(|s: &mut App| s.quality_menu = None)
+            .on_choose(move |s: &mut App, label: &str, _: &mut Tx| {
+                if let Some(q) = Quality::ALL.into_iter().find(|q| q.label() == label) {
+                    match menu {
+                        QualityMenu::Stream => s.set_stream_quality(q),
+                        QualityMenu::Download => s.set_download_quality(q),
+                    }
+                }
+            })
+            .build(k, layer)
+    })
+}
+
+fn poster_size(item: &BaseItem) -> (f32, f32) {
+    match item.kind.as_str() {
+        "Episode" | "Video" | "CollectionFolder" | "UserView" | "Folder" | "MusicVideo" => {
+            (240.0, 135.0)
+        }
+        "MusicAlbum" | "Audio" | "MusicArtist" | "Playlist" | "AudioBook" => (170.0, 170.0),
+        _ => (160.0, 240.0),
+    }
+}
+
+fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El {
+    let frame = el()
+        .size(w, h)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(t.card)
+        .center();
+    let image = s
+        .poster_path(item)
+        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
+    // The picture on a layer of its own that fades in when it first shows (keyed per item and
+    // size, as the same poster shows at several sizes).
+    let art_key = format!("art/{}/{}x{}", item.id, w.round(), h.round());
+    match image {
+        Some(img) if img.is_ready() && img.error().is_none() => frame.child(
+            el().key(art_key)
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                .transition(Transition::opacity())
+                .a11y_hidden(),
+        ),
+        // Decoding: the same breath as the loading grid. An invisible layer holds the picture,
+        // which is what keeps the image (and its decode) alive until it can fade in.
+        Some(img) if !img.is_ready() => frame.sequence(Sequence::new(&PULSE).repeating()).child(
+            el().key(format!("{art_key}/loading"))
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .opacity(0.0)
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                .a11y_hidden(),
+        ),
+        // Downloading: the same breath, until the file lands and decoding starts.
+        None if s.poster_pending(item) => frame.sequence(Sequence::new(&PULSE).repeating()),
+        // No artwork, it failed, or it can't be fetched offline: the item's initial.
+        _ => {
+            let initial: String = item
+                .name
+                .chars()
+                .next()
+                .map_or_default(|c| c.to_uppercase().collect());
+            frame.child(text(initial).font(HERO).color(t.text_secondary))
+        }
+    }
+}
+
+fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
+    let (width, height) = poster_size(item);
+    let downloaded = s.downloads.get(&item.id).is_some();
+    let mut art = poster(s, item, width, height, scale, t);
+    if downloaded {
+        art = art.child(
+            el().absolute(width - 30.0, 6.0)
+                .size(24.0, 24.0)
+                .radius(12.0)
+                .center()
+                .fill(accent(dark))
+                .a11y_hidden()
+                .child(text("↓").font(type_::LABEL).color(Color::WHITE)),
+        );
+    }
+    if let Some(job) = s.jobs.get(&item.id).filter(|j| j.is_running()) {
+        let fraction = job.fraction().unwrap_or(0.05);
+        art = art.child(
+            el().absolute(0.0, height - 4.0)
+                .size(width, 4.0)
+                .fill(t.control_track)
+                .child(el().w_frac(fraction).h_full().fill(accent(dark))),
+        );
+    }
+    let title = item.display_title();
+    let label = if downloaded {
+        format!("{title}, downloaded")
+    } else {
+        title.clone()
+    };
+    let mut card = col()
+        .key(format!("card/{}", item.id))
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w(width)
+        .gap(6.0)
+        .on_press({
+            let item = item.clone();
+            move |s: &mut App| s.open(&item)
+        })
+        .child(art)
+        .child(
+            text(title)
+                .font(type_::TITLE)
+                .color(t.text)
+                .truncate()
+                .w(width),
+        );
+    if let Some(sub) = item.subtitle() {
+        card = card.child(
+            text(sub)
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .truncate()
+                .w(width),
+        );
+    }
+    card
+}
+
+fn grid(children: impl IntoIterator<Item = El>) -> El {
+    row().w_full().flex_wrap().gap(22.0).children(children)
+}
+
+/// A slow breath for loading placeholders (held still under Reduce Motion).
+static PULSE: [Beat; 3] = [
+    Beat::new(0.0).opacity(0.55).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.8).opacity(1.0).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.6).opacity(0.55),
+];
+
+/// The size of the cards that will fill a folder, guessed from the folder: posters for movies
+/// and shows, squares for music, wide thumbnails for a season's episodes.
+fn expected_card(parent: &BaseItem) -> (f32, f32) {
+    let shape = match (parent.kind.as_str(), parent.collection_type.as_deref()) {
+        ("Season", _) => "Episode",
+        ("MusicAlbum" | "MusicArtist", _) | (_, Some("music")) => "MusicAlbum",
+        (_, Some("homevideos" | "musicvideos")) => "Video",
+        _ => "Movie",
+    };
+    poster_size(&BaseItem {
+        kind: shape.to_owned(),
+        ..BaseItem::default()
+    })
+}
+
+/// Placeholder cards shaped like the ones on their way, breathing in a ripple across the grid.
+/// They show only once loading has taken a moment, so a quick load doesn't flash them.
+fn skeleton_grid(key: &str, (width, height): (f32, f32), count: usize, t: &Theme) -> El {
+    let block = |w: f32, h: f32| el().size(w, h).radius(6.0).fill(t.card);
+    let cards = (0..count).map(|i| {
+        col()
+            .key(format!("{key}/{i}"))
+            .w(width)
+            .gap(8.0)
+            .a11y_hidden()
+            .sequence(Sequence::new(&PULSE).repeating().delay(i as f64 * 0.09))
+            .child(el().size(width, height).radius(8.0).fill(t.card))
+            .child(block(width * 0.75, 12.0))
+            .child(block(width * 0.4, 10.0))
+    });
+    grid(cards)
+        .key(key.to_owned())
+        .role("status")
+        .label("Loading")
+        .transition(Transition::opacity())
+        .enter_delay(0.25)
+}
+
+fn section(title: &str, t: &Theme) -> El {
+    text(title.to_owned())
+        .font(HEADING)
+        .color(t.text)
+        .role("heading")
+}
+
+fn scroll_page(key: &str, content: El) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(content.w_full().padding(28.0).gap(26.0))
+}
+
+/// "Quick Connect code 1 2 3 4 5 6": spaced so a screen reader reads digits, not a number.
+fn spelled_code(code: &str) -> String {
+    let digits: Vec<String> = code.chars().map(String::from).collect();
+    format!("Quick Connect code {}", digits.join(" "))
+}
+
+// --- Sign in -------------------------------------------------------------------------------------
+
+fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
+    let mut card = col()
+        .key("signin")
+        .w(400.0)
+        .padding(28.0)
+        .gap(16.0)
+        .radius(14.0)
+        .fill(t.card)
+        .border(1.0, t.card_border);
+    card = card.child(text("Jellocal").font(HERO).color(t.text).role("heading"));
+    match &s.sign_in {
+        SignIn::Server { checking, error } => {
+            card = card
+                .child(
+                    text("Sign in to your Jellyfin server with Quick Connect.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child({
+                    let mut field = TextField::new("Server address", &s.server_input)
+                        .placeholder("https://jellyfin.example.com")
+                        .on_edit(|s: &mut App| &mut s.server_input)
+                        .on_submit(|s: &mut App, _: &mut Tx| s.submit_server());
+                    if let Some(e) = error {
+                        field = field.error(e.clone());
+                    }
+                    field.build(kit(dark)).key("server-url")
+                });
+            let mut actions = row().w_full().gap(10.0).items_center();
+            if !s.downloads.items.is_empty() {
+                actions = actions.child(
+                    button(
+                        "offline",
+                        &format!("Downloads ({})", s.downloads.items.len()),
+                        t,
+                        false,
+                        dark,
+                    )
+                    .on_press(|s: &mut App| {
+                        s.browse_offline = true;
+                        s.nav = vec![Page::Downloads];
+                    }),
+                );
+            }
+            actions = actions.child(spacer());
+            actions = if *checking {
+                actions.child(waiting("Connecting…", t, dark))
+            } else {
+                actions.child(
+                    button("connect", "Continue", t, true, dark)
+                        .on_press(|s: &mut App| s.submit_server()),
+                )
+            };
+            card = card.child(actions);
+        }
+        SignIn::Code {
+            server_name,
+            code,
+            error,
+            ..
+        } => {
+            card = card
+                .child(
+                    text(format!("Connecting to {server_name}"))
+                        .font(type_::TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text(QC_HOW_TO)
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    el().key("qc-code")
+                        .w_full()
+                        .py(14.0)
+                        .center()
+                        .radius(10.0)
+                        .fill(t.bg)
+                        .role("status")
+                        .label(spelled_code(code))
+                        .child(text(code.clone()).font(CODE.mono()).color(t.text)),
+                );
+            card = match error {
+                Some(e) => card.child(
+                    text(e.clone())
+                        .font(type_::BODY)
+                        .color(danger(dark))
+                        .wrap()
+                        .role("alert"),
+                ),
+                None => card.child(waiting("Waiting for approval…", t, dark)),
+            };
+            card = card.child(
+                row().w_full().child(spacer()).child(
+                    button("qc-cancel", "Back", t, false, dark)
+                        .on_press(|s: &mut App| s.cancel_quick_connect()),
+                ),
+            );
+        }
+    }
+    let mut page = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(16.0)
+        .child(card);
+    if let Some(control) = update_control(s, t, dark) {
+        page = page.child(control);
+    }
+    // An empty band, so the window drags by its top and its controls sit where they do elsewhere.
+    let band = titlebar(insets, t.bg)
+        .key("signin/titlebar")
+        .build(kit(dark));
+    col().w_full().h_full().child(band).child(page)
+}
+
+// --- Shell: header + pages -----------------------------------------------------------------------
+
+fn shell(s: &App, t: &Theme, dark: bool, scale: f32, insets: ChromeInsets) -> El {
+    let page = match s.page() {
+        Page::Home => home(s, t, dark, scale),
+        Page::Folder(item) => folder(s, item, t, dark, scale),
+        Page::Detail(item) => detail(s, item, t, dark, scale),
+        Page::Downloads => downloads_page(s, t, dark, scale),
+        Page::Settings => settings_page(s, t, dark),
+    };
+    col()
+        .w_full()
+        .h_full()
+        .child(header(s, t, dark, insets))
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(page)
+}
+
+fn page_title(s: &App) -> String {
+    match s.page() {
+        Page::Home => s
+            .session
+            .as_ref()
+            .map(|x| x.server_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Jellocal".into()),
+        Page::Folder(i) | Page::Detail(i) => i.name.clone(),
+        Page::Downloads => "Downloads".into(),
+        Page::Settings => "Settings".into(),
+    }
+}
+
+fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
+    let mut bar = titlebar(insets, t.bg).key("header");
+    if s.nav.len() > 1 {
+        bar = bar.leading(
+            IconButton::new(&rune_kit::glyphs::CHEVRON_LEFT)
+                .variant(IconButtonVariant::Ghost)
+                .label("Back")
+                .on_press(|s: &mut App| s.back())
+                .build(kit(dark))
+                .key("back"),
+        );
+        if s.nav.len() > 2 {
+            bar = bar.leading(
+                button("home", "Home", t, false, dark).on_press(|s: &mut App| s.go_home()),
+            );
+        }
+    }
+
+    let mut right = row().gap(10.0).items_center();
+    let bar = bar.tabs(
+        text(page_title(s))
+            .font(HEADING)
+            .color(t.text)
+            .truncate()
+            .role("heading"),
+    );
+    match (&s.connection, s.session.is_some()) {
+        (_, false) => {
+            right = right.child(button("signin", "Sign in", t, true, dark).on_press(
+                |s: &mut App| {
+                    s.browse_offline = false;
+                    s.nav = vec![Page::Home];
+                },
+            ));
+        }
+        (Connection::Online, true) => {
+            right = right.child(pill("Online", tok::accent(4, dark), t));
+        }
+        (Connection::Checking, true) => {
+            right = right.child(pill("Connecting…", t.text_secondary, t));
+        }
+        (Connection::Offline(why), true) => {
+            right = right
+                .child(pill("Offline", tok::accent(3, dark), t).a11y_value(why.clone()))
+                .child(
+                    button("retry", "Retry", t, false, dark).on_press(|s: &mut App| s.refresh()),
+                );
+        }
+    }
+    if s.update_track() == Track::Nightly {
+        right = right.child(pill("Nightly", accent(dark), t));
+    }
+    if let Some(control) = update_control(s, t, dark) {
+        right = right.child(control);
+    }
+    let active = s.jobs.values().filter(|j| j.is_running()).count();
+    let dl_label = if active > 0 {
+        format!("Downloads · {active} active")
+    } else {
+        format!("Downloads ({})", s.downloads.items.len())
+    };
+    right = right.child(
+        button("downloads", &dl_label, t, false, dark).on_press(|s: &mut App| s.open_downloads()),
+    );
+    right = right.child(
+        button("settings", "Settings", t, false, dark).on_press(|s: &mut App| s.open_settings()),
+    );
+    bar.trailing(right).build(kit(dark))
+}
+
+/// The header's update button: install, progress, or restart, depending on where it's at.
+fn update_control(s: &App, t: &Theme, dark: bool) -> Option<El> {
+    let u = &s.updater;
+    let version = u.latest()?;
+    match &u.phase {
+        UpdatePhase::Available | UpdatePhase::InstallFailed(_) if u.can_install() => Some(
+            button("update", &format!("Update to {version}"), t, true, dark)
+                .on_press(|s: &mut App| s.install_update()),
+        ),
+        // A copy its package manager owns: Settings says how to update it.
+        UpdatePhase::Available => Some(
+            button("update", &format!("{version} available"), t, true, dark)
+                .on_press(|s: &mut App| s.open_settings()),
+        ),
+        UpdatePhase::Downloading(percent) => {
+            let label = percent.map_or_else(
+                || format!("Downloading {version}…"),
+                |p| format!("Downloading {version}… {p}%"),
+            );
+            Some(pill(&label, accent(dark), t))
+        }
+        UpdatePhase::Ready => Some(
+            button(
+                "update-restart",
+                &format!("Restart for {version}"),
+                t,
+                true,
+                dark,
+            )
+            .on_press_tx(|s: &mut App, tx: &mut Tx| s.restart_for_update(tx)),
+        ),
+        _ => None,
+    }
+}
+
+fn pill(label: &str, dot: Color, t: &Theme) -> El {
+    row()
+        .role("status")
+        .label(label.to_owned())
+        .gap(6.0)
+        .items_center()
+        .px(10.0)
+        .h(26.0)
+        .radius(13.0)
+        .fill(t.control_off)
+        .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
+        .child(text(label.to_owned()).font(type_::LABEL).color(t.text))
+}
+
+fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
+    let mut content = col();
+    if let Connection::Offline(_) = s.connection {
+        content = content.child(
+            row()
+                .key("offline-banner")
+                .w_full()
+                .padding(16.0)
+                .gap(12.0)
+                .items_center()
+                .radius(10.0)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(4.0)
+                        .child(text("You're offline").font(type_::TITLE).color(t.text))
+                        .child(
+                            text(OFFLINE_BODY)
+                                .font(type_::BODY)
+                                .color(t.text_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    button("banner-retry", "Retry", t, true, dark)
+                        .on_press(|s: &mut App| s.refresh()),
+                ),
+        );
+    }
+    match &s.libraries {
+        Loadable::Ready(libs) => {
+            content = content.child(section("Libraries", t));
+            if libs.is_empty() {
+                content = content.child(
+                    text("Your account has no libraries.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                );
+            } else {
+                content = content.child(grid(libs.iter().map(|l| card(s, l, scale, t, dark))));
+            }
+        }
+        Loadable::Loading if s.session.is_some() => {
+            content = content.child(section("Libraries", t)).child(skeleton_grid(
+                "loading/libraries",
+                (240.0, 135.0),
+                4,
+                t,
+            ));
+        }
+        Loadable::Failed(e) if !matches!(s.connection, Connection::Offline(_)) => {
+            content = content.child(text(e.clone()).font(type_::BODY).color(danger(dark)).wrap());
+        }
+        _ => {}
+    }
+    if !s.downloads.items.is_empty() {
+        let mut recent: Vec<_> = s.downloads.items.values().collect();
+        recent.sort_by_key(|r| std::cmp::Reverse(r.completed_at));
+        content = content
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .child(section("Downloaded", t))
+                    .child(spacer())
+                    .child(
+                        button("see-downloads", "See all", t, false, dark)
+                            .on_press(|s: &mut App| s.open_downloads()),
+                    ),
+            )
+            .child(grid(
+                recent
+                    .into_iter()
+                    .take(12)
+                    .map(|r| card(s, &r.item, scale, t, dark)),
+            ));
+    }
+    scroll_page("page/home", content)
+}
+
+fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
+    let mut content = col();
+    match s.folders.get(&parent.id) {
+        Some(Loadable::Ready(f)) => {
+            if f.items.is_empty() {
+                content = content.child(
+                    text("Nothing here yet.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                );
+            }
+            content = content.child(grid(f.items.iter().map(|i| card(s, i, scale, t, dark))));
+            if f.items.len() < f.total {
+                let p = parent.clone();
+                let label = if f.loading_more {
+                    "Loading more…".to_owned()
+                } else {
+                    format!("Load more ({} of {})", f.items.len(), f.total)
+                };
+                content = content.child(
+                    button("load-more", &label, t, false, dark)
+                        .on_press(move |s: &mut App| s.load_more(&p)),
+                );
+            }
+        }
+        Some(Loadable::Failed(e)) => {
+            let msg = if matches!(s.connection, Connection::Offline(_)) {
+                "This library isn't available offline. Your downloads are under Downloads."
+                    .to_owned()
+            } else {
+                e.clone()
+            };
+            let p = parent.clone();
+            content = content
+                .child(text(msg).font(type_::BODY).color(t.text_secondary).wrap())
+                .child(button("folder-retry", "Retry", t, false, dark).on_press(
+                    move |s: &mut App| {
+                        if s.is_online() {
+                            s.load_folder(&p);
+                        } else {
+                            s.refresh();
+                        }
+                    },
+                ));
+        }
+        _ if !s.is_online() => {
+            content = content.child(
+                text("This library isn't available offline.")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            );
+        }
+        _ => {
+            content = content.child(skeleton_grid(
+                "loading/folder",
+                expected_card(parent),
+                12,
+                t,
+            ));
+        }
+    }
+    scroll_page(&format!("page/folder/{}", parent.id), content)
+}
+
+fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
+    let item = s.best_item(item);
+    let (pw, ph) = match poster_size(&item) {
+        (w, h) if w > h => (360.0, 202.5),
+        (w, h) if (w - h).abs() < f32::EPSILON => (260.0, 260.0),
+        _ => (240.0, 360.0),
+    };
+    let mut meta = Vec::new();
+    if let Some(y) = item.production_year {
+        meta.push(y.to_string());
+    }
+    if let Some(r) = item.runtime_seconds() {
+        meta.push(format_time(r));
+    }
+    let record = s.downloads.get(&item.id);
+    if let Some(rec) = record {
+        meta.push(format!("Downloaded · {}", format_bytes(rec.size)));
+    }
+
+    let resume = record
+        .map(|r| r.position)
+        .filter(|p| *p > 0.0)
+        .or_else(|| item.resume_seconds());
+    let play_label = resume.map_or_else(
+        || "Play".to_owned(),
+        |p| format!("Resume from {}", format_time(p)),
+    );
+    let available = record.is_some() || s.is_online();
+    let opening = s.opening.as_deref() == Some(item.id.as_str());
+    let mut actions = row().gap(10.0).items_center();
+    if opening {
+        actions = actions.child(waiting("Starting…", t, dark));
+    } else if available {
+        let it = item.clone();
+        actions = actions
+            .child(play_button("play", &play_label, dark).on_press(move |s: &mut App| s.play(&it)));
+        if resume.is_some() {
+            let it = item.clone();
+            actions = actions.child(
+                button("play-start", "Play from start", t, false, dark).on_press(
+                    move |s: &mut App| {
+                        let mut fresh = s.best_item(&it);
+                        if let Some(ud) = fresh.user_data.as_mut() {
+                            ud.playback_position_ticks = 0;
+                        }
+                        if let Some(rec) = s.downloads.items.get_mut(&it.id) {
+                            rec.position = 0.0;
+                        }
+                        s.details.insert(fresh.id.clone(), fresh.clone());
+                        s.play(&fresh);
+                    },
+                ),
+            );
+        }
+    } else {
+        actions = actions.child(
+            text("Not downloaded, and the server can't be reached.")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+    }
+    actions = actions.child(download_control(s, &item, t, dark));
+
+    let mut info = col().grow(1.0).min_w(0.0).gap(10.0).max_w(720.0).child(
+        text(item.display_title())
+            .font(HERO)
+            .color(t.text)
+            .wrap()
+            .role("heading"),
+    );
+    if let Some(sub) = item
+        .series_name
+        .clone()
+        .or_else(|| item.album_artist.clone())
+    {
+        info = info.child(text(sub).font(type_::TITLE).color(t.text_secondary));
+    }
+    if !meta.is_empty() {
+        info = info.child(
+            text(meta.join("  ·  "))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    info = info.child(actions.mt(6.0));
+    if let Some(job) = s.jobs.get(&item.id) {
+        info = info.child(job_progress(job, dark));
+    }
+    if let Some(o) = item.overview.as_deref().filter(|o| !o.is_empty()) {
+        info = info.child(
+            text(o.to_owned())
+                .font(OVERVIEW)
+                .color(t.text)
+                .wrap()
+                .mt(8.0),
+        );
+    }
+    let content = row()
+        .gap(28.0)
+        .items_start()
+        .child(poster(s, &item, pw, ph, scale, t))
+        .child(info);
+    scroll_page(&format!("page/detail/{}", item.id), col().child(content))
+}
+
+fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
+    let id = item.id.clone();
+    if s.downloads.get(&item.id).is_some() {
+        return button("dl-delete", "Remove download", t, false, dark)
+            .on_press(move |s: &mut App| s.delete_download(&id));
+    }
+    if let Some(job) = s.jobs.get(&item.id) {
+        return if job.is_running() {
+            button("dl-cancel", "Cancel download", t, false, dark)
+                .on_press(move |s: &mut App| s.cancel_download(&id))
+        } else {
+            let it = item.clone();
+            button("dl-retry", "Retry download", t, false, dark).on_press(move |s: &mut App| {
+                s.jobs.remove(&it.id);
+                s.start_download(&it);
+            })
+        };
+    }
+    if !s.is_online() {
+        return el();
+    }
+    if !s.can_download() {
+        return text("Downloads are turned off for your account.")
+            .font(type_::LABEL)
+            .color(t.text_secondary);
+    }
+    let it = item.clone();
+    let start = Button::new("Download")
+        .icon(&icons::DOWNLOAD)
+        .on_press(move |s: &mut App| s.start_download(&it))
+        .build(kit(dark))
+        .key("dl-start");
+    if item.is_audio() {
+        return start;
+    }
+    row()
+        .gap(6.0)
+        .items_center()
+        .child(start)
+        .child(quality_select(
+            s,
+            "dl-quality",
+            QualityMenu::Download,
+            kit(dark),
+            Placement::BottomStart,
+        ))
+}
+
+fn job_progress(job: &crate::downloads::Job, dark: bool) -> El {
+    if let Some(e) = &job.error {
+        return text(format!("Download failed: {e}"))
+            .font(type_::BODY)
+            .color(danger(dark))
+            .wrap()
+            .role("alert");
+    }
+    let at = if job.quality == Quality::Original {
+        String::new()
+    } else {
+        format!(" at {}", job.quality.label())
+    };
+    let label = match job.total {
+        Some(total) => format!(
+            "Downloading{at} · {} of {}",
+            format_bytes(job.done),
+            format_bytes(total)
+        ),
+        None if job.done == 0 => "Preparing download…".to_owned(),
+        None => format!(
+            "Downloading{at} (converting on the server) · {}",
+            format_bytes(job.done)
+        ),
+    };
+    col()
+        .w_full()
+        .max_w(420.0)
+        .child(Progress::new(job.fraction()).label(label).build(kit(dark)))
+}
+
+fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
+    let mut content = col();
+    if !s.jobs.is_empty() {
+        content = content.child(section("In progress", t));
+        for (id, job) in &s.jobs {
+            let it = job.item.clone();
+            content = content.child(
+                row()
+                    .key(format!("job/{id}"))
+                    .w_full()
+                    .gap(16.0)
+                    .items_center()
+                    .child(poster(
+                        s,
+                        &job.item,
+                        64.0,
+                        64.0 * poster_size(&job.item).1 / poster_size(&job.item).0,
+                        scale,
+                        t,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .child(
+                                text(job.item.display_title())
+                                    .font(type_::TITLE)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(job_progress(job, dark)),
+                    )
+                    .child(download_control(s, &it, t, dark)),
+            );
+        }
+    }
+    if s.downloads.items.is_empty() && s.jobs.is_empty() {
+        content = content.child(
+            col()
+                .gap(6.0)
+                .child(text("Nothing downloaded yet").font(HEADING).color(t.text))
+                .child(
+                    text(NO_DOWNLOADS_BODY)
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+    let total: u64 = s.downloads.items.values().map(|r| r.size).sum();
+    if total > 0 {
+        content = content.child(
+            text(format!(
+                "{} downloaded · {}",
+                s.downloads.items.len(),
+                format_bytes(total)
+            ))
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+        );
+    }
+    for (group, records) in s.downloads.grouped() {
+        content = content.child(section(&group, t));
+        let mut list = col().w_full().gap(4.0);
+        for rec in records {
+            let (pw, ph) = poster_size(&rec.item);
+            let thumb_w = 96.0;
+            let id = rec.item.id.clone();
+            let it = rec.item.clone();
+            let mut info = col().grow(1.0).min_w(0.0).gap(4.0).child(
+                text(rec.item.display_title())
+                    .font(type_::TITLE)
+                    .color(t.text)
+                    .truncate(),
+            );
+            let mut meta = vec![format_bytes(rec.size)];
+            if rec.quality != Quality::Original {
+                meta.push(rec.quality.label().to_owned());
+            }
+            if rec.unavailable(&s.paths) {
+                meta.push(format!(
+                    "unavailable: {} isn't there",
+                    rec.dir(&s.paths).display()
+                ));
+            }
+            if rec.position > 0.0 {
+                meta.push(format!("watched to {}", format_time(rec.position)));
+            }
+            info = info.child(
+                text(meta.join(" · "))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+            list = list.child(
+                row()
+                    .key(format!("dl/{id}"))
+                    .w_full()
+                    .gap(16.0)
+                    .padding(8.0)
+                    .radius(10.0)
+                    .items_center()
+                    .hover_fill(t.hover)
+                    .child(poster(s, &rec.item, thumb_w, thumb_w * ph / pw, scale, t))
+                    .child(info)
+                    .child(
+                        play_button(format!("dl/{id}/play"), "Play", dark)
+                            .on_press(move |s: &mut App| s.play(&it)),
+                    )
+                    .child(
+                        button(format!("dl/{id}/delete"), "Remove", t, false, dark)
+                            .on_press(move |s: &mut App| s.delete_download(&id)),
+                    ),
+            );
+        }
+        content = content.child(list);
+    }
+    scroll_page("page/downloads", content)
+}
+
+fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
+    let k = kit(dark);
+    let current = s.update_track();
+    let tracks = [Track::Stable, Track::Nightly];
+    let track_picker = SegmentedControl::new(
+        &tracks.map(Track::label),
+        tracks.iter().position(|t| *t == current),
+    )
+    .label("Update channel")
+    .description(0, STABLE_BLURB)
+    .description(1, NIGHTLY_BLURB)
+    .on_pick(move |s: &mut App, i: usize, _: &mut Tx| s.set_update_track(tracks[i]))
+    .build(k)
+    .key("update-channel");
+    let mut updates_col = col().gap(12.0).child(section("Updates", t)).child(
+        text(format!("Jellocal {}", updates::current()))
+            .font(type_::BODY)
+            .color(t.text_secondary),
+    );
+    if Updater::enabled() {
+        updates_col = updates_col
+            .child(track_picker)
+            .child(
+                text(if current == Track::Nightly {
+                    NIGHTLY_BLURB
+                } else {
+                    STABLE_BLURB
+                })
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+            )
+            .child(update_status(s, t, dark));
+    } else {
+        updates_col = updates_col.child(
+            text(LOCAL_BUILD_BLURB)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap()
+                .max_w(560.0),
+        );
+    }
+    let mut content = col();
+    if let Some(session) = &s.session {
+        let server = if session.server_name.is_empty() {
+            &session.server_url
+        } else {
+            &session.server_name
+        };
+        content = content.child(
+            col()
+                .gap(12.0)
+                .child(section("Account", t))
+                .child(
+                    text(format!("Signed in as {} on {server}", session.user_name))
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row().child(
+                        button("signout", "Sign out", t, false, dark)
+                            .on_press(|s: &mut App| s.request_sign_out()),
+                    ),
+                ),
+        );
+    }
+    let quality_row = |label: &str, key: &str, menu: QualityMenu| {
+        row()
+            .gap(12.0)
+            .items_center()
+            .child(
+                text(label.to_owned())
+                    .font(type_::BODY)
+                    .color(t.text)
+                    .w(150.0),
+            )
+            .child(quality_select(s, key, menu, k, Placement::BottomStart))
+    };
+    let playback = col()
+        .gap(12.0)
+        .child(section("Playback", t))
+        .child(
+            text(STREAM_QUALITY_BLURB)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(quality_row(
+            "Streaming quality",
+            "stream-quality",
+            QualityMenu::Stream,
+        ))
+        .child(
+            text(DOWNLOAD_QUALITY_BLURB)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(quality_row(
+            "Download quality",
+            "download-quality",
+            QualityMenu::Download,
+        ));
+    scroll_page(
+        "page/settings",
+        content
+            .child(playback)
+            .child(storage_section(s, t, dark))
+            .child(updates_col),
+    )
+}
+
+/// Where downloads are stored, and the controls to change or open it.
+fn storage_section(s: &App, t: &Theme, dark: bool) -> El {
+    let dir = s.settings.downloads_dir(&s.paths);
+    let custom = s.settings.download_dir.is_some();
+    let mut actions = row().gap(8.0).items_center().child(
+        button("download-dir/change", "Change…", t, false, dark)
+            .on_press_tx(|s: &mut App, tx: &mut Tx| s.choose_download_dir(tx)),
+    );
+    let open = dir.clone();
+    actions = actions.child(
+        button("download-dir/open", "Open folder", t, false, dark).on_press_tx(
+            move |s: &mut App, tx: &mut Tx| {
+                if let Err(e) = std::fs::create_dir_all(&open)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| tx.open_path(&open).map_err(|e| format!("{e:?}")))
+                {
+                    s.toast = Some(format!("Couldn't open the folder: {e}"));
+                }
+            },
+        ),
+    );
+    if custom {
+        actions = actions.child(
+            button("download-dir/default", "Use default", t, false, dark)
+                .on_press(|s: &mut App| s.set_download_dir(None)),
+        );
+    }
+    let mut group = col()
+        .gap(12.0)
+        .child(section("Downloads", t))
+        .child(
+            text(STORAGE_BLURB)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            text(dir.display().to_string())
+                .key("download-dir/path")
+                .font(type_::BODY.mono())
+                .color(t.text)
+                .truncate_middle()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(actions);
+    if let Some(to) = &s.moving_downloads {
+        group = group.child(waiting(
+            &format!("Moving your downloads to {}…", to.display()),
+            t,
+            dark,
+        ));
+    }
+    group
+}
+
+const STORAGE_BLURB: &str = "Where downloaded movies, episodes and music are kept. Choosing \
+     another folder moves the ones you already have there.";
+const STREAM_QUALITY_BLURB: &str = "Streaming quality. Original plays the file as it is when this computer can; a lower quality \
+     has the server convert it, for slow connections. Downloads always play from the file.";
+const DOWNLOAD_QUALITY_BLURB: &str = "Download quality. A lower quality makes smaller files, converted by the server as they \
+     download.";
+const STABLE_BLURB: &str = "Tested releases.";
+const NIGHTLY_BLURB: &str =
+    "Built every night from the latest changes, on top of releases. May break.";
+const LOCAL_BUILD_BLURB: &str =
+    "This copy was built locally, so it doesn't update itself. Install a release to get updates.";
+
+/// The update section's status line, actions, how to update a copy the app can't replace, and
+/// what changed since the running version.
+fn update_status(s: &App, t: &Theme, dark: bool) -> El {
+    let u = &s.updater;
+    let mut line = row().key("update-status").gap(12.0).items_center();
+    let status = u.status();
+    if !status.is_empty() {
+        line = line.child(
+            text(status)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .shrink()
+                .wrap(),
+        );
+    }
+    if let Some(control) =
+        update_control(s, t, dark).filter(|_| u.can_install() || u.phase == UpdatePhase::Ready)
+    {
+        line = line.child(control);
+    }
+    if u.can_check() {
+        line = line.child(
+            button("update-check", "Check for updates", t, false, dark)
+                .on_press(|s: &mut App| s.check_for_updates(true)),
+        );
+    }
+    let mut section = col().gap(12.0).child(line);
+    if let Some(available) = &u.available {
+        if let Some(how) = u.install.instructions() {
+            section = section.child(
+                row()
+                    .gap(12.0)
+                    .items_center()
+                    .child(
+                        text(how)
+                            .font(type_::BODY)
+                            .color(t.text_secondary)
+                            .wrap()
+                            .max_w(560.0),
+                    )
+                    .child(
+                        button("update-page", "Open the release page", t, false, dark)
+                            .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_release_page(tx)),
+                    ),
+            );
+        }
+        let changelog = available.changelog();
+        if !changelog.trim().is_empty() {
+            section = section.child(
+                col()
+                    .key("update-changelog")
+                    .max_w(640.0)
+                    .padding(14.0)
+                    .radius(10.0)
+                    .fill(t.card)
+                    .child(
+                        text(changelog)
+                            .font(type_::BODY)
+                            .color(t.text)
+                            .wrap()
+                            .max_lines(30),
+                    ),
+            );
+        }
+    }
+    section
+}
+
+// --- Player --------------------------------------------------------------------------------------
+
+fn player_view(
+    s: &App,
+    np: &crate::app::NowPlaying,
+    t: &Theme,
+    dark: bool,
+    scale: f32,
+    insets: ChromeInsets,
+    full_screen: bool,
+) -> El {
+    let p = &np.player;
+    let status = p.status();
+    let mut stage = el()
+        .key("player/stage")
+        .w_full()
+        .h_full()
+        .center()
+        // A click pauses or resumes; a double click toggles full screen. Rune runs `on_press` for
+        // both clicks of a double click, so playback pauses and resumes and ends where it was.
+        .on_double_press_tx(|_: &mut App, tx: &mut Tx| tx.toggle_full_screen())
+        .on_press(|s: &mut App| {
+            if let Some(np) = &s.playing {
+                np.player.toggle();
+            }
+        });
+    if p.is_audio() {
+        let art = poster(
+            s,
+            &np.item,
+            280.0,
+            280.0 * poster_size(&np.item).1 / poster_size(&np.item).0,
+            scale,
+            t,
+        );
+        stage = stage.child(
+            col()
+                .items_center()
+                .gap(14.0)
+                .child(art)
+                .child(
+                    text(np.item.display_title())
+                        .font(HEADING)
+                        .color(Color::WHITE),
+                )
+                .child(
+                    text(np.item.subtitle().unwrap_or_default())
+                        .font(type_::BODY)
+                        .color(Color::WHITE.alpha(0.7)),
+                ),
+        );
+    } else {
+        stage = p.attach(
+            stage.role("img").label(format!("Video: {}", np.item.name)),
+            SurfaceFit::Fit,
+        );
+    }
+    let overlay_msg = match &status {
+        Status::Loading => Some("Loading…".to_owned()),
+        Status::Failed(e) => Some(format!("Couldn't play this: {e}")),
+        _ => None,
+    };
+    if let Some(msg) = overlay_msg {
+        stage = stage.child(
+            el().absolute(0.0, 0.0).w_full().h_full().center().child(
+                el().px(16.0)
+                    .py(10.0)
+                    .radius(10.0)
+                    .fill(Color::BLACK.alpha(0.6))
+                    .max_w(560.0)
+                    .child(
+                        text(msg)
+                            .font(type_::BODY)
+                            .color(Color::WHITE)
+                            .wrap()
+                            .role("status"),
+                    ),
+            ),
+        );
+    }
+
+    let time = np.scrub.unwrap_or_else(|| p.time());
+    let duration = p
+        .duration()
+        .or_else(|| np.item.runtime_seconds())
+        .unwrap_or(0.0);
+    let playing = p.is_playing();
+    let fg = Color::WHITE;
+    // The player's chrome is black whatever the system appearance, so it takes the dark kit.
+    let pk = kit(true);
+    let ctl = |key: &str, icon: &'static rune::Icon, a11y: &str| {
+        IconButton::new(icon)
+            .variant(IconButtonVariant::Ghost)
+            .label(a11y)
+            .build(pk)
+            .key(key.to_owned())
+    };
+    let level = if p.muted() { 0.0 } else { s.volume };
+    let volume = Slider::new("player/volume", level)
+        .label("Volume")
+        .hide_label()
+        .value_text(format!("{}%", (level * 100.0).round()))
+        .width(90.0)
+        .control_size(ControlSize::Small)
+        .on_change(|s: &mut App, v: f32, _done: bool| s.set_volume(v))
+        .build(pk);
+    let bar = row()
+        .key("player/controls")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(56.0)
+        .px(14.0)
+        .gap(8.0)
+        .items_center()
+        .fill(CHROME)
+        .transition(Transition::opacity())
+        .child(
+            ctl("player/close", &rune_kit::glyphs::CLOSE, "Close player").on_press_tx(
+                |s: &mut App, tx: &mut Tx| {
+                    tx.set_full_screen(false);
+                    s.stop_playback();
+                },
+            ),
+        )
+        .child(
+            ctl(
+                "player/toggle",
+                if playing { &icons::PAUSE } else { &icons::PLAY },
+                if playing { "Pause" } else { "Play" },
+            )
+            .on_press(|s: &mut App| {
+                if let Some(np) = &s.playing {
+                    np.player.toggle();
+                }
+            }),
+        )
+        .child(text(format_time(time)).font(type_::LABEL.mono()).color(fg))
+        .child(scrub_bar(time, duration, s.scrub_width, pk))
+        .child(
+            text(format_time(duration))
+                .font(type_::LABEL.mono())
+                .color(Color::WHITE.alpha(0.7)),
+        )
+        .child(
+            ctl(
+                "player/mute",
+                if p.muted() {
+                    &icons::MUTED
+                } else {
+                    &icons::VOLUME
+                },
+                if p.muted() { "Unmute" } else { "Mute" },
+            )
+            .on_press(|s: &mut App| s.toggle_mute()),
+        )
+        .child(volume)
+        .child(
+            ctl(
+                "player/fullscreen",
+                &icons::FULL_SCREEN,
+                if full_screen {
+                    "Exit full screen"
+                } else {
+                    "Full screen"
+                },
+            )
+            .on_press_tx(|_: &mut App, tx: &mut Tx| tx.toggle_full_screen()),
+        )
+        .child(if np.local {
+            text("Local copy")
+                .font(type_::LABEL)
+                .color(Color::WHITE.alpha(0.6))
+        } else {
+            quality_select(
+                s,
+                "player/quality",
+                QualityMenu::Stream,
+                pk,
+                Placement::TopEnd,
+            )
+        });
+    let title = titlebar(insets, CHROME)
+        .key("player/titlebar")
+        .tabs(
+            text(np.item.display_title())
+                .font(type_::TITLE)
+                .color(fg)
+                .truncate(),
+        )
+        .trailing(
+            text(np.item.subtitle().unwrap_or_default())
+                .font(type_::LABEL)
+                .color(Color::WHITE.alpha(0.6)),
+        )
+        .build(kit(dark))
+        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+        .transition(Transition::opacity());
+    // The video fills the window; the title band and controls float over it and fade out (with
+    // the cursor) after a few seconds of playing untouched. Moving the pointer brings them back.
+    let mut player = el()
+        .key("player")
+        .w_full()
+        .h_full()
+        .fill(Color::BLACK)
+        .cursor(if np.controls {
+            Cursor::Default
+        } else {
+            Cursor::Hidden
+        })
+        .on_pointer_move(|s: &mut App, _| s.show_player_controls())
+        .child(stage);
+    if np.controls {
+        player = player.child(title).child(bar);
+    }
+    player
+}
+
+/// The translucent black the player's bars sit on over the video.
+const CHROME: Color = Color {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.6,
+};
+
+/// The playback position: a rune-kit slider as wide as the room the bar leaves it (measured by
+/// its wrapper). Dragging previews keyframes (`seek_fast`); letting go lands on the exact frame.
+fn scrub_bar(time: f64, duration: f64, width: f32, k: &Kit) -> El {
+    let slider = Slider::new("player/scrub", time as f32)
+        .range(0.0..=duration.max(1e-3) as f32)
+        .label("Playback position")
+        .hide_label()
+        .value_text(format!(
+            "{} of {}",
+            format_time(time),
+            format_time(duration)
+        ))
+        .width(width.max(40.0))
+        .control_size(ControlSize::Small)
+        .on_change_tx(|s: &mut App, v: f32, done: bool, tx: &mut Tx| {
+            let Some(np) = s.playing.as_mut() else { return };
+            let target = f64::from(v);
+            if done {
+                np.scrub = None;
+                np.player.seek(target);
+            } else {
+                np.scrub = Some(target);
+                np.player.seek_fast(target);
+                tx.instant();
+            }
+        })
+        .build(k);
+    row()
+        .key("player/scrub-room")
+        .grow(1.0)
+        .min_w(80.0)
+        .items_center()
+        .on_layout(|s: &mut App, rect: [f32; 4]| s.scrub_width = rect[2])
+        .child(slider)
+}
+
+// --- Keys ----------------------------------------------------------------------------------------
+
+pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.confirm_sign_out && matches!(event.key, Key::Escape) {
+        s.confirm_sign_out = false;
+        return true;
+    }
+    if s.quality_menu.is_some() && matches!(event.key, Key::Escape) {
+        s.quality_menu = None;
+        return true;
+    }
+    if s.playing.is_some() {
+        s.show_player_controls();
+    }
+    if let Some(np) = &s.playing {
+        let p = &np.player;
+        match &event.key {
+            Key::Text(c) if c == " " || c == "k" => p.toggle(),
+            Key::Left => p.seek(p.time() - 10.0),
+            Key::Right => p.seek(p.time() + 30.0),
+            Key::Up => {
+                let up = s.volume + 0.1;
+                s.set_volume(up);
+            }
+            Key::Down => {
+                let down = s.volume - 0.1;
+                s.set_volume(down);
+            }
+            Key::Text(c) if c == "m" => s.toggle_mute(),
+            Key::Text(c) if c == "f" => tx.toggle_full_screen(),
+            Key::Escape => {
+                tx.set_full_screen(false);
+                s.stop_playback();
+            }
+            _ => return false,
+        }
+        return true;
+    }
+    match &event.key {
+        Key::Escape if s.confirm_sign_out => s.confirm_sign_out = false,
+        Key::Escape if s.nav.len() > 1 => s.back(),
+        _ => return false,
+    }
+    true
+}

@@ -1,0 +1,244 @@
+//! Offline downloads. Each runs on its own thread (a film can take a long time) and reports
+//! through a callback, so this module knows nothing about the UI.
+//!
+//! The file is written to `<id>.<ext>.part` and renamed when complete, so a half-written file is
+//! never mistaken for an offline copy. A download of the original file resumes from the `.part`
+//! with an HTTP range request; a server-converted one starts over.
+
+use crate::artwork;
+use crate::jellyfin::{BaseItem, Client, Quality};
+use crate::store::{DownloadRecord, Paths, now_secs};
+use crate::util::best_effort;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Progress { done: u64, total: Option<u64> },
+    Finished(Box<DownloadRecord>),
+    Failed(String),
+    Cancelled,
+}
+
+/// A running download, as the UI tracks it.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub item: BaseItem,
+    pub quality: Quality,
+    pub done: u64,
+    pub total: Option<u64>,
+    pub error: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    pub fn new(item: BaseItem, quality: Quality) -> Self {
+        Self {
+            item,
+            quality,
+            done: 0,
+            total: None,
+            error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.filter(|t| *t > 0)?;
+        Some((self.done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    pub const fn is_running(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// Downloads `item` to the media directory. Blocks; call on a dedicated thread.
+/// What to download, and where.
+pub struct Request<'a> {
+    pub client: &'a Client,
+    pub paths: &'a Paths,
+    /// The folder the media goes in (artwork stays in the app's data folder).
+    pub dir: &'a Path,
+    pub server_id: &'a str,
+    pub item: &'a BaseItem,
+    pub quality: Quality,
+}
+
+pub fn run(req: &Request<'_>, cancel: &AtomicBool, emit: &dyn Fn(Event)) {
+    match download(req, cancel, emit) {
+        Ok(Some(record)) => emit(Event::Finished(Box::new(record))),
+        Ok(None) => emit(Event::Cancelled),
+        Err(e) => emit(Event::Failed(e)),
+    }
+}
+
+fn download(
+    req: &Request<'_>,
+    cancel: &AtomicBool,
+    emit: &dyn Fn(Event),
+) -> Result<Option<DownloadRecord>, String> {
+    let Request {
+        client,
+        paths,
+        dir,
+        server_id,
+        item,
+        quality,
+    } = *req;
+    // Asked at the original's bitrate: a capped download is converted whatever the source is.
+    let info = client
+        .playback_info(&item.id, Quality::Original)
+        .map_err(|e| e.to_string())?;
+    let (url, ext, expected) = client
+        .download_url(item, &info, quality)
+        .map_err(|e| e.to_string())?;
+    let converted = expected.is_none();
+    let final_path = Paths::media_file_in(dir, &item.id, &ext);
+    let part = final_path.with_extension(format!("{ext}.part"));
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Couldn't use the downloads folder {}: {e}", dir.display()))?;
+
+    let existing = if converted {
+        0
+    } else {
+        std::fs::metadata(&part).map_or(0, |m| m.len())
+    };
+    let (reader, len, partial) = client
+        .open(&url, Some(existing))
+        .map_err(|e| e.to_string())?;
+    let resuming = partial && existing > 0;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(resuming)
+        .truncate(!resuming)
+        .open(&part)
+        .map_err(|e| e.to_string())?;
+    let mut done = if resuming { existing } else { 0 };
+    let total = expected.or_else(|| len.map(|l| l + done));
+    emit(Event::Progress { done, total });
+
+    let mut reader = reader;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut last_emit = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            // A converted file can't be resumed, so its partial file is useless.
+            if converted {
+                best_effort("removing a cancelled download", std::fs::remove_file(&part));
+            }
+            return Ok(None);
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Download interrupted: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Couldn't write the file: {e}"))?;
+        done += n as u64;
+        if last_emit.elapsed() > Duration::from_millis(250) {
+            last_emit = Instant::now();
+            emit(Event::Progress { done, total });
+        }
+    }
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    if let Some(total) = total.filter(|_| !converted)
+        && done < total
+    {
+        return Err(format!(
+            "Download ended early ({done} of {total} bytes). Try again to resume."
+        ));
+    }
+    std::fs::rename(&part, &final_path).map_err(|e| e.to_string())?;
+    // Apple's players show no picture for HEVC tagged `hev1`, which a remux from Matroska gives.
+    if cfg!(target_os = "macos") && matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+        best_effort(
+            "tagging HEVC for Apple",
+            crate::mp4::tag_hevc_for_apple(&final_path),
+        );
+    }
+
+    // Keep the poster with the download so the offline shelf has artwork.
+    let image = item.primary_image_tag().and_then(|tag| {
+        let target = paths.image_file(&item.id, tag);
+        if target.is_file()
+            || artwork::fetch(
+                client,
+                &client.image_url(&item.id, tag, artwork::POSTER_HEIGHT),
+                &target,
+            )
+            .is_ok()
+        {
+            target.file_name().map(|n| n.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    });
+
+    Ok(Some(DownloadRecord {
+        item: item.clone(),
+        server_id: server_id.to_owned(),
+        file: final_path
+            .file_name()
+            .map_or_default(|n| n.to_string_lossy().into_owned()),
+        size: done,
+        image,
+        position: item.resume_seconds().unwrap_or(0.0),
+        completed_at: now_secs(),
+        quality,
+        dir: Some(dir.to_path_buf()),
+        // In step with the server as it was when the download began.
+        played: item.user_data.as_ref().is_some_and(|u| u.played),
+        position_at: item
+            .user_data
+            .as_ref()
+            .and_then(|u| u.last_played_date.as_deref())
+            .and_then(crate::util::parse_rfc3339)
+            .unwrap_or(0),
+        pending_sync: false,
+    }))
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_sizes() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn job_fraction_needs_a_total() {
+        let mut job = Job::new(BaseItem::default(), Quality::Original);
+        assert_eq!(job.fraction(), None);
+        job.total = Some(200);
+        job.done = 50;
+        assert_eq!(job.fraction(), Some(0.25));
+    }
+}

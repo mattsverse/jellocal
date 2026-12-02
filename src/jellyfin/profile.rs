@@ -1,0 +1,161 @@
+//! What this build can decode, told to Jellyfin as a `DeviceProfile` so the server picks direct
+//! play or a transcode it knows we can open.
+//!
+//! - macOS plays through `AVFoundation`: MP4/MOV with H.264/HEVC, and HLS. No Matroska.
+//! - Windows plays through Media Foundation: MP4/MOV/MKV with H.264/HEVC.
+//! - Linux plays through `GStreamer`, which takes nearly any container and codec when the usual
+//!   plugin sets (good, bad, ugly, libav) are installed.
+
+use serde_json::{Value, json};
+
+/// Containers this platform's player opens from a local file or a progressive HTTP stream.
+pub const fn local_containers() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &[
+            "mp4", "m4v", "mov", "mp3", "aac", "m4a", "m4b", "flac", "wav", "aiff", "aif", "ogg",
+            "alac",
+        ]
+    } else if cfg!(target_os = "windows") {
+        &[
+            "mp4", "m4v", "mov", "mkv", "mp3", "aac", "m4a", "m4b", "flac", "wav", "wma",
+        ]
+    } else {
+        &[
+            "mkv", "webm", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mpegts", "wmv", "asf", "flv",
+            "ogv", "3gp", "mp3", "aac", "m4a", "m4b", "flac", "wav", "ogg", "oga", "opus", "wma",
+            "aiff", "aif", "alac",
+        ]
+    }
+}
+
+/// The container a transcoded *file* (an offline download Jellyfin has to convert) is written in.
+pub const fn download_transcode_container() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "mp4"
+    } else {
+        "mkv"
+    }
+}
+
+/// The extension to use for a source in `container` (which may list several): the first of this
+/// platform's containers it names, so `"mov,mp4,m4a"` saves as `.mp4`.
+pub fn preferred_ext(container: &str) -> Option<&'static str> {
+    let listed: Vec<String> = container
+        .split(',')
+        .map(|c| c.trim().to_ascii_lowercase())
+        .collect();
+    local_containers()
+        .iter()
+        .copied()
+        .find(|c| listed.iter().any(|l| l == c))
+}
+
+/// Whether Jellyfin's `container` field (which may list several, `"mov,mp4,m4a"`) names one
+/// we open.
+pub fn container_is_local(container: &str) -> bool {
+    container
+        .split(',')
+        .map(str::trim)
+        .any(|c| local_containers().contains(&c.to_ascii_lowercase().as_str()))
+}
+
+/// A progressive H.264/AAC Matroska stream, for players that open MKV over HTTP.
+fn mkv_transcode() -> Value {
+    json!({
+        "Container": "mkv",
+        "Type": "Video",
+        "Protocol": "http",
+        "VideoCodec": "h264",
+        "AudioCodec": "aac",
+        "Context": "Streaming",
+        "MaxAudioChannels": "2",
+    })
+}
+
+pub fn device_profile() -> Value {
+    let (video_direct, audio_codecs, transcode) = if cfg!(target_os = "macos") {
+        (
+            json!({
+                "Container": "mp4,m4v,mov",
+                "Type": "Video",
+                "VideoCodec": "h264,hevc",
+                "AudioCodec": "aac,ac3,eac3,mp3,alac,flac",
+            }),
+            "aac,mp3,alac,flac",
+            // AVPlayer seeks HLS natively, so streams that need converting arrive as HLS.
+            json!({
+                "Container": "ts",
+                "Type": "Video",
+                "Protocol": "hls",
+                "VideoCodec": "h264",
+                "AudioCodec": "aac",
+                "Context": "Streaming",
+                "MaxAudioChannels": "2",
+                "BreakOnNonKeyFrames": true,
+            }),
+        )
+    } else if cfg!(target_os = "windows") {
+        (
+            json!({
+                "Container": "mp4,m4v,mov,mkv",
+                "Type": "Video",
+                "VideoCodec": "h264,hevc",
+                "AudioCodec": "aac,ac3,eac3,mp3,flac",
+            }),
+            "aac,mp3,flac,wma",
+            mkv_transcode(),
+        )
+    } else {
+        (
+            // No codec lists: GStreamer decodes whatever its installed plugins cover.
+            json!({"Container": local_containers().join(","), "Type": "Video"}),
+            "",
+            mkv_transcode(),
+        )
+    };
+    let mut audio_direct = json!({"Container": local_containers().join(","), "Type": "Audio"});
+    if !audio_codecs.is_empty() {
+        audio_direct["AudioCodec"] = json!(audio_codecs);
+    }
+    json!({
+        "Name": "Jellocal",
+        "MaxStreamingBitrate": 120_000_000,
+        "MaxStaticBitrate": 120_000_000,
+        "DirectPlayProfiles": [video_direct, audio_direct],
+        "TranscodingProfiles": [
+            transcode,
+            {
+                "Container": "mp3",
+                "Type": "Audio",
+                "Protocol": "http",
+                "AudioCodec": "mp3",
+                "Context": "Streaming",
+                "MaxAudioChannels": "2",
+            },
+        ],
+        "ContainerProfiles": [],
+        "CodecProfiles": [],
+        "SubtitleProfiles": [],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mp4_plays_everywhere_and_multi_container_strings_match() {
+        assert!(container_is_local("mp4"));
+        assert!(container_is_local("mov,mp4,m4a,3gp,3g2,mj2"));
+        assert!(!container_is_local("nonsense"));
+        assert_eq!(preferred_ext("mov,mp4,m4a,3gp,3g2,mj2"), Some("mp4"));
+        assert_eq!(preferred_ext("nonsense"), None);
+    }
+
+    #[test]
+    fn profile_has_direct_and_transcode_entries() {
+        let p = device_profile();
+        assert_eq!(p["DirectPlayProfiles"].as_array().unwrap().len(), 2);
+        assert_eq!(p["TranscodingProfiles"][0]["Type"], "Video");
+    }
+}

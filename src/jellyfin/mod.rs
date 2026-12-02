@@ -1,0 +1,899 @@
+//! A small blocking Jellyfin client. Every call runs off the UI thread.
+
+pub mod profile;
+pub mod quality;
+pub mod types;
+
+pub use quality::Quality;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use std::io::Read;
+use std::time::Duration;
+pub use types::*;
+
+pub const CLIENT_NAME: &str = "Jellocal";
+pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    /// The server couldn't be reached at all (DNS, refused, timeout). Offline mode keys off this.
+    Unreachable(String),
+    /// The token was rejected; the user has to sign in again.
+    Unauthorized,
+    Forbidden,
+    Status(u16),
+    Other(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(e) => write!(f, "Server unreachable: {e}"),
+            Self::Unauthorized => write!(f, "Your session has expired. Sign in again."),
+            Self::Forbidden => write!(f, "The server doesn't allow this for your account."),
+            Self::Status(code) => write!(f, "The server answered HTTP {code}"),
+            Self::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<ureq::Error> for ApiError {
+    fn from(e: ureq::Error) -> Self {
+        match e {
+            ureq::Error::StatusCode(401) => Self::Unauthorized,
+            ureq::Error::StatusCode(403) => Self::Forbidden,
+            ureq::Error::StatusCode(code) => Self::Status(code),
+            ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Tls(_) => Self::Unreachable(e.to_string()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// The audio bitrate an original-quality conversion is re-encoded at when its audio can't be
+/// copied (Opus or DTS into MP4, say).
+const ORIGINAL_AUDIO_BITRATE: u32 = 320_000;
+
+/// `key=value&...` with each value percent-encoded.
+fn query_string(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Jellyfin answers in `PascalCase`, but some endpoints (and newer servers) use camelCase, so keys
+/// are normalised to `PascalCase` before decoding.
+fn decode<T: DeserializeOwned>(mut value: serde_json::Value) -> ApiResult<T> {
+    pascalize(&mut value);
+    serde_json::from_value(value)
+        .map_err(|e| ApiError::Other(format!("Unexpected answer from the server: {e}")))
+}
+
+fn pascalize(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                pascalize(&mut v);
+                let mut chars = k.chars();
+                let key = match chars.next() {
+                    Some(first) if first.is_ascii_lowercase() => {
+                        first.to_ascii_uppercase().to_string() + chars.as_str()
+                    }
+                    _ => k,
+                };
+                map.insert(key, v);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(pascalize),
+        _ => {}
+    }
+}
+
+/// Normalises what a user typed into a base URL: adds `http://` when no scheme is given and
+/// drops trailing slashes and a pasted `/web/...` suffix.
+pub fn normalize_server_url(input: &str) -> Option<String> {
+    let mut url = input.trim().to_owned();
+    if url.is_empty() {
+        return None;
+    }
+    if !url.contains("://") {
+        url = format!("http://{url}");
+    }
+    if let Some(idx) = url.find("/web") {
+        let after = &url[idx + 4..];
+        if after.is_empty()
+            || after.starts_with('/')
+            || after.starts_with('#')
+            || after.starts_with('?')
+        {
+            url.truncate(idx);
+        }
+    }
+    while url.ends_with('/') {
+        url.pop();
+    }
+    Some(url)
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pub base: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub token: Option<String>,
+    pub user_id: Option<String>,
+    agent: ureq::Agent,
+    /// No overall deadline: a download may take hours. Connect and per-read timeouts still apply.
+    stream_agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new(base: String, device_id: String) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
+            .build()
+            .new_agent();
+        let stream_agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(120)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
+            .user_agent(format!("{CLIENT_NAME}/{CLIENT_VERSION}"))
+            .build()
+            .new_agent();
+        let device_name = hostname();
+        Self {
+            base,
+            device_id,
+            device_name,
+            token: None,
+            user_id: None,
+            agent,
+            stream_agent,
+        }
+    }
+
+    pub fn with_session(mut self, user_id: String, token: String) -> Self {
+        self.user_id = Some(user_id);
+        self.token = Some(token);
+        self
+    }
+
+    fn user_id(&self) -> ApiResult<&str> {
+        self.user_id.as_deref().ok_or(ApiError::Unauthorized)
+    }
+
+    /// The `Authorization: MediaBrowser ...` header Jellyfin identifies clients and devices by.
+    pub fn auth_header(&self) -> String {
+        let quote = |s: &str| s.replace('"', "'");
+        let token = self
+            .token
+            .as_ref()
+            .map_or_default(|t| format!(", Token=\"{t}\""));
+        format!(
+            "MediaBrowser Client=\"{CLIENT_NAME}\", Device=\"{}\", DeviceId=\"{}\", \
+             Version=\"{CLIENT_VERSION}\"{token}",
+            quote(&self.device_name),
+            quote(&self.device_id),
+        )
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> ApiResult<T> {
+        let mut req = self
+            .agent
+            .get(self.url(path))
+            .header("Authorization", self.auth_header())
+            .header("Accept", "application/json");
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        decode(req.call()?.body_mut().read_json::<serde_json::Value>()?)
+    }
+
+    fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: serde_json::Value,
+    ) -> ApiResult<T> {
+        let mut req = self
+            .agent
+            .post(self.url(path))
+            .header("Authorization", self.auth_header())
+            .header("Accept", "application/json");
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        decode(
+            req.send_json(body)?
+                .body_mut()
+                .read_json::<serde_json::Value>()?,
+        )
+    }
+
+    fn post_no_content(&self, path: &str, body: serde_json::Value) -> ApiResult<()> {
+        self.agent
+            .post(self.url(path))
+            .header("Authorization", self.auth_header())
+            .send_json(body)?;
+        Ok(())
+    }
+
+    pub fn public_info(&self) -> ApiResult<PublicSystemInfo> {
+        self.get("/System/Info/Public", &[])
+    }
+
+    pub fn quick_connect_enabled(&self) -> ApiResult<bool> {
+        self.get("/QuickConnect/Enabled", &[])
+    }
+
+    pub fn quick_connect_initiate(&self) -> ApiResult<QuickConnectResult> {
+        let mut resp = self
+            .agent
+            .post(self.url("/QuickConnect/Initiate"))
+            .header("Authorization", self.auth_header())
+            .send_empty()?;
+        decode(resp.body_mut().read_json::<serde_json::Value>()?)
+    }
+
+    pub fn quick_connect_state(&self, secret: &str) -> ApiResult<QuickConnectResult> {
+        self.get("/QuickConnect/Connect", &[("secret", secret)])
+    }
+
+    pub fn authenticate_with_quick_connect(&self, secret: &str) -> ApiResult<AuthenticationResult> {
+        self.post(
+            "/Users/AuthenticateWithQuickConnect",
+            &[],
+            json!({ "Secret": secret }),
+        )
+    }
+
+    pub fn current_user(&self) -> ApiResult<UserDto> {
+        self.get("/Users/Me", &[])
+    }
+
+    pub fn logout(&self) -> ApiResult<()> {
+        self.agent
+            .post(self.url("/Sessions/Logout"))
+            .header("Authorization", self.auth_header())
+            .send_empty()?;
+        Ok(())
+    }
+
+    /// The user's top-level libraries.
+    pub fn views(&self) -> ApiResult<Vec<BaseItem>> {
+        let user = self.user_id()?;
+        let res: ItemsResult = self.get("/UserViews", &[("userId", user)])?;
+        Ok(res.items)
+    }
+
+    pub fn item(&self, id: &str) -> ApiResult<BaseItem> {
+        let user = self.user_id()?;
+        self.get(
+            &format!("/Items/{id}"),
+            &[("userId", user), ("fields", "Overview,MediaSources")],
+        )
+    }
+
+    /// The children of `parent`, shaped by what it is: a library root lists its movies, series or
+    /// albums recursively (as Jellyfin's own clients do), a series its seasons, a season its
+    /// episodes, an album its tracks, and anything else its direct children.
+    pub fn children(
+        &self,
+        parent: &BaseItem,
+        start: usize,
+        limit: usize,
+    ) -> ApiResult<ItemsResult> {
+        let user = self.user_id()?;
+        let start_s = start.to_string();
+        let limit_s = limit.to_string();
+        let mut q: Vec<(&str, &str)> = vec![
+            ("userId", user),
+            ("startIndex", &start_s),
+            ("limit", &limit_s),
+            ("fields", "Overview,PrimaryImageAspectRatio"),
+            ("enableImageTypes", "Primary"),
+            ("imageTypeLimit", "1"),
+        ];
+        let ordered = matches!(
+            parent.kind.as_str(),
+            "Series" | "Season" | "MusicAlbum" | "Playlist"
+        );
+        q.push((
+            "sortBy",
+            if ordered {
+                "ParentIndexNumber,IndexNumber,SortName"
+            } else {
+                "SortName"
+            },
+        ));
+        let parent_id = parent.id.clone();
+        match (parent.kind.as_str(), parent.collection_type.as_deref()) {
+            ("MusicArtist", _) => {
+                q.push(("artistIds", &parent_id));
+                q.push(("includeItemTypes", "MusicAlbum"));
+                q.push(("recursive", "true"));
+            }
+            (_, Some("movies")) => {
+                q.push(("parentId", &parent_id));
+                q.push(("includeItemTypes", "Movie"));
+                q.push(("recursive", "true"));
+            }
+            (_, Some("tvshows")) => {
+                q.push(("parentId", &parent_id));
+                q.push(("includeItemTypes", "Series"));
+                q.push(("recursive", "true"));
+            }
+            (_, Some("music")) => {
+                q.push(("parentId", &parent_id));
+                q.push(("includeItemTypes", "MusicAlbum"));
+                q.push(("recursive", "true"));
+            }
+            _ => q.push(("parentId", &parent_id)),
+        }
+        self.get("/Items", &q)
+    }
+
+    /// Asks the server how to play `item_id` with this platform's device profile.
+    /// The user's data (position, played, last played) for `ids`, in one request.
+    pub fn user_data(&self, ids: &[String]) -> ApiResult<Vec<BaseItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let user = self.user_id()?;
+        let ids = ids.join(",");
+        let res: ItemsResult = self.get(
+            "/Items",
+            &[("userId", user), ("ids", &ids), ("fields", "UserData")],
+        )?;
+        Ok(res.items)
+    }
+
+    /// Sets where the user is in `item_id`, whether it's played, and when that happened (so a
+    /// position recorded offline keeps the time it was watched, not when it synced).
+    pub fn set_user_data(
+        &self,
+        item_id: &str,
+        position_secs: f64,
+        played: bool,
+        at_unix: u64,
+    ) -> ApiResult<()> {
+        let user = self.user_id()?;
+        self.agent
+            .post(self.url(&format!("/UserItems/{item_id}/UserData")))
+            .query("userId", user)
+            .header("Authorization", self.auth_header())
+            .send_json(json!({
+                "PlaybackPositionTicks": (position_secs.max(0.0) * TICKS_PER_SECOND) as i64,
+                "Played": played,
+                "LastPlayedDate": crate::util::rfc3339(at_unix),
+            }))?;
+        Ok(())
+    }
+
+    /// Asks the server how to play `item_id` at `quality`: direct play when the source is under
+    /// its bitrate and this platform opens it, else a transcode within it.
+    pub fn playback_info(
+        &self,
+        item_id: &str,
+        quality: Quality,
+    ) -> ApiResult<PlaybackInfoResponse> {
+        let user = self.user_id()?.to_owned();
+        let body = json!({
+            "UserId": user,
+            "DeviceProfile": profile::device_profile(),
+            "MaxStreamingBitrate": quality.max_bitrate(),
+            "EnableDirectPlay": true,
+            "EnableDirectStream": true,
+            "EnableTranscoding": true,
+            "AutoOpenLiveStream": true,
+        });
+        self.post(
+            &format!("/Items/{item_id}/PlaybackInfo"),
+            &[("userId", &user)],
+            body,
+        )
+    }
+
+    fn token_query(&self) -> String {
+        // Media URLs go to the platform player, which can't always send our headers (HLS segment
+        // requests in particular), so the token rides in the query string as Jellyfin's own
+        // clients do.
+        let token = self.token.as_deref().unwrap_or_default();
+        format!(
+            "api_key={}&ApiKey={}",
+            urlencoding::encode(token),
+            urlencoding::encode(token)
+        )
+    }
+
+    /// The URL to stream `item` from, using the source the server chose.
+    pub fn stream_url(
+        &self,
+        item: &BaseItem,
+        info: &PlaybackInfoResponse,
+        quality: Quality,
+    ) -> ApiResult<StreamChoice> {
+        let source = info
+            .media_sources
+            .first()
+            .ok_or_else(|| ApiError::Other("The server offered no playable source".into()))?;
+        let session = info.play_session_id.clone().unwrap_or_default();
+        if source.supports_direct_play || source.supports_direct_stream {
+            let container = source.container.as_deref().unwrap_or("mp4");
+            let ext = profile::preferred_ext(container)
+                .or_else(|| container.split(',').next())
+                .unwrap_or("mp4");
+            let kind = if item.is_audio() { "Audio" } else { "Videos" };
+            let query = query_string(&[
+                ("static", "true"),
+                ("mediaSourceId", &source.id),
+                ("deviceId", &self.device_id),
+                ("playSessionId", &session),
+            ]);
+            let url = format!(
+                "{}/{kind}/{}/stream.{ext}?{query}&{}",
+                self.base,
+                item.id,
+                self.token_query()
+            );
+            return Ok(StreamChoice {
+                url,
+                media_source_id: source.id.clone(),
+                play_session_id: session,
+                method: "DirectPlay",
+            });
+        }
+        if let Some(path) = &source.transcoding_url {
+            // The server sets the bitrate from MaxStreamingBitrate; the size cap rides along
+            // (the width is what Jellyfin sizes by, see `quality`).
+            let path = match (quality.cap(), quality.max_width()) {
+                (Some((_, height)), Some(width))
+                    if !path.to_ascii_lowercase().contains("maxwidth=") =>
+                {
+                    let sep = if path.contains('?') { '&' } else { '?' };
+                    format!("{path}{sep}MaxWidth={width}&MaxHeight={height}")
+                }
+                _ => path.clone(),
+            };
+            // The server's URL usually carries the token already; a repeated `ApiKey` is refused.
+            let lower = path.to_ascii_lowercase();
+            let url = if lower.contains("apikey=") || lower.contains("api_key=") {
+                format!("{}{path}", self.base)
+            } else {
+                let sep = if path.contains('?') { '&' } else { '?' };
+                format!("{}{path}{sep}{}", self.base, self.token_query())
+            };
+            return Ok(StreamChoice {
+                url,
+                media_source_id: source.id.clone(),
+                play_session_id: session,
+                method: "Transcode",
+            });
+        }
+        Err(ApiError::Other(
+            "This item can't be played on this device".into(),
+        ))
+    }
+
+    /// The URL an offline copy is downloaded from, and the file extension to save it as. A source
+    /// this platform opens is downloaded as the original file; anything else is converted by the
+    /// server into a container this platform plays.
+    pub fn download_url(
+        &self,
+        item: &BaseItem,
+        info: &PlaybackInfoResponse,
+        quality: Quality,
+    ) -> ApiResult<(String, String, Option<u64>)> {
+        let source = info
+            .media_sources
+            .first()
+            .ok_or_else(|| ApiError::Other("The server offered no source to download".into()))?;
+        let container = source.container.clone().unwrap_or_default();
+        let keep_original = quality == Quality::Original || item.is_audio();
+        if keep_original && source.supports_direct_play && profile::container_is_local(&container) {
+            let ext = profile::preferred_ext(&container)
+                .unwrap_or("mp4")
+                .to_owned();
+            let url = format!(
+                "{}/Items/{}/Download?{}",
+                self.base,
+                item.id,
+                self.token_query()
+            );
+            return Ok((url, ext, source.size));
+        }
+        if item.is_audio() {
+            let query = query_string(&[
+                ("static", "false"),
+                ("mediaSourceId", &source.id),
+                ("audioCodec", "mp3"),
+                ("audioBitRate", "320000"),
+                ("deviceId", &self.device_id),
+            ]);
+            let url = format!(
+                "{}/Audio/{}/stream.mp3?{query}&{}",
+                self.base,
+                item.id,
+                self.token_query()
+            );
+            return Ok((url, "mp3".into(), None));
+        }
+        let ext = profile::download_transcode_container();
+        let session = uuid::Uuid::new_v4().simple().to_string();
+        let mut params = vec![
+            ("static", "false".to_owned()),
+            ("container", ext.to_owned()),
+            ("mediaSourceId", source.id.clone()),
+            ("audioCodec", "aac".to_owned()),
+            ("deviceId", self.device_id.clone()),
+            ("playSessionId", session),
+        ];
+        if let (Some((_, height)), Some(width), Some(video)) =
+            (quality.cap(), quality.max_width(), quality.video_bitrate())
+        {
+            // A smaller copy: re-encoded to H.264 within the cap.
+            params.push(("videoCodec", "h264".to_owned()));
+            params.push(("videoBitRate", video.to_string()));
+            params.push(("audioBitRate", quality::AUDIO_BITRATE.to_string()));
+            params.push(("maxAudioChannels", "2".to_owned()));
+            params.push(("maxWidth", width.to_string()));
+            params.push(("maxHeight", height.to_string()));
+        } else {
+            // The original in a container this platform opens: H.264 or HEVC video is copied
+            // as it is (a remux), and anything that must be re-encoded gets the original's
+            // budget. Without a bitrate, Jellyfin re-encodes at a tiny default (an HEVC film
+            // came out 416×234), so one is always sent.
+            params.push(("videoCodec", "h264,hevc".to_owned()));
+            params.push(("videoBitRate", quality::ORIGINAL_BITRATE.to_string()));
+            params.push(("audioBitRate", ORIGINAL_AUDIO_BITRATE.to_string()));
+            params.push(("AllowVideoStreamCopy", "true".to_owned()));
+            params.push(("AllowAudioStreamCopy", "true".to_owned()));
+        }
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let query = query_string(&pairs);
+        let url = format!(
+            "{}/Videos/{}/stream.{ext}?{query}&{}",
+            self.base,
+            item.id,
+            self.token_query()
+        );
+        Ok((url, ext.into(), None))
+    }
+
+    /// Opens a streaming GET (downloads, images). Returns the body reader, its length when
+    /// known, and whether the server answered a range request.
+    pub fn open(
+        &self,
+        url: &str,
+        range_from: Option<u64>,
+    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
+        let mut req = self
+            .stream_agent
+            .get(url)
+            .header("Authorization", self.auth_header());
+        if let Some(from) = range_from.filter(|f| *f > 0) {
+            req = req.header("Range", format!("bytes={from}-"));
+        }
+        let resp = req.call()?;
+        let partial = resp.status().as_u16() == 206;
+        let len = resp.body().content_length();
+        Ok((Box::new(resp.into_body().into_reader()), len, partial))
+    }
+
+    pub fn image_url(&self, item_id: &str, tag: &str, max_height: u32) -> String {
+        format!(
+            "{}/Items/{item_id}/Images/Primary?tag={}&maxHeight={max_height}&quality=90",
+            self.base,
+            urlencoding::encode(tag)
+        )
+    }
+
+    pub fn report_start(
+        &self,
+        item_id: &str,
+        choice: &StreamChoice,
+        position: f64,
+    ) -> ApiResult<()> {
+        self.post_no_content(
+            "/Sessions/Playing",
+            Self::progress_body(item_id, choice, position, false),
+        )
+    }
+
+    pub fn report_progress(
+        &self,
+        item_id: &str,
+        choice: &StreamChoice,
+        position: f64,
+        paused: bool,
+    ) -> ApiResult<()> {
+        self.post_no_content(
+            "/Sessions/Playing/Progress",
+            Self::progress_body(item_id, choice, position, paused),
+        )
+    }
+
+    pub fn report_stopped(
+        &self,
+        item_id: &str,
+        choice: &StreamChoice,
+        position: f64,
+    ) -> ApiResult<()> {
+        self.post_no_content(
+            "/Sessions/Playing/Stopped",
+            Self::progress_body(item_id, choice, position, false),
+        )
+    }
+
+    fn progress_body(
+        item_id: &str,
+        choice: &StreamChoice,
+        position: f64,
+        paused: bool,
+    ) -> serde_json::Value {
+        json!({
+            "ItemId": item_id,
+            "MediaSourceId": choice.media_source_id,
+            "PlaySessionId": choice.play_session_id,
+            "PositionTicks": (position.max(0.0) * TICKS_PER_SECOND) as i64,
+            "IsPaused": paused,
+            "CanSeek": true,
+            "PlayMethod": choice.method,
+        })
+    }
+}
+
+/// How an item is being played, kept for progress reports.
+#[derive(Clone, Debug)]
+pub struct StreamChoice {
+    pub url: String,
+    pub media_source_id: String,
+    pub play_session_id: String,
+    /// `DirectPlay`, `Transcode`, or (for downloaded files) `DirectPlay` with no server session.
+    pub method: &'static str,
+}
+
+/// This computer's name, as Jellyfin's device list shows it. Looked up once (it may run
+/// `hostname`); call `warm_hostname` at startup so the UI thread never waits on it.
+pub fn hostname() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(lookup_hostname).clone()
+}
+
+pub fn warm_hostname() {
+    crate::util::best_effort(
+        "looking up the host name",
+        std::thread::Builder::new()
+            .name("hostname".into())
+            .spawn(|| {
+                hostname();
+            }),
+    );
+}
+
+fn lookup_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Desktop".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_server_urls() {
+        assert_eq!(
+            normalize_server_url("jelly.local:8096").as_deref(),
+            Some("http://jelly.local:8096")
+        );
+        assert_eq!(
+            normalize_server_url("https://media.example.com/").as_deref(),
+            Some("https://media.example.com")
+        );
+        assert_eq!(
+            normalize_server_url("https://media.example.com/web/#/home.html").as_deref(),
+            Some("https://media.example.com")
+        );
+        assert_eq!(
+            normalize_server_url("https://example.com/jellyfin/web/").as_deref(),
+            Some("https://example.com/jellyfin")
+        );
+        assert_eq!(
+            normalize_server_url("https://example.com/webby").as_deref(),
+            Some("https://example.com/webby")
+        );
+        assert_eq!(normalize_server_url("   "), None);
+    }
+
+    #[test]
+    fn decodes_camel_case_answers() {
+        let info: PublicSystemInfo =
+            decode(serde_json::json!({"serverName": "Home", "version": "12.4.0", "id": "abc"}))
+                .unwrap();
+        assert_eq!(info.server_name, "Home");
+        let items: ItemsResult = decode(serde_json::json!({
+            "items": [{"id": "1", "name": "A", "type": "Movie", "imageTags": {"primary": "t"}}],
+            "totalRecordCount": 1,
+        }))
+        .unwrap();
+        assert_eq!(items.items[0].kind, "Movie");
+        assert_eq!(items.items[0].primary_image_tag(), Some("t"));
+    }
+
+    #[test]
+    fn auth_header_names_the_device_and_token() {
+        let c =
+            Client::new("http://x".into(), "dev-1".into()).with_session("u".into(), "tok".into());
+        let h = c.auth_header();
+        assert!(h.starts_with("MediaBrowser Client=\"Jellocal\""));
+        assert!(h.contains("DeviceId=\"dev-1\""));
+        assert!(h.ends_with("Token=\"tok\""));
+    }
+
+    #[test]
+    fn direct_play_streams_the_static_file() {
+        let c =
+            Client::new("http://srv".into(), "dev".into()).with_session("u".into(), "tok".into());
+        let item = BaseItem {
+            id: "i1".into(),
+            kind: "Movie".into(),
+            ..Default::default()
+        };
+        let info = PlaybackInfoResponse {
+            media_sources: vec![MediaSourceInfo {
+                id: "ms".into(),
+                container: Some("mp4".into()),
+                supports_direct_play: true,
+                ..Default::default()
+            }],
+            play_session_id: Some("ps".into()),
+            error_code: None,
+        };
+        let choice = c.stream_url(&item, &info, Quality::Original).unwrap();
+        assert!(
+            choice
+                .url
+                .starts_with("http://srv/Videos/i1/stream.mp4?static=true&mediaSourceId=ms"),
+            "{}",
+            choice.url
+        );
+        assert!(choice.url.contains("api_key=tok"));
+        assert_eq!(choice.method, "DirectPlay");
+        let (dl, ext, _) = c.download_url(&item, &info, Quality::Original).unwrap();
+        assert!(dl.starts_with("http://srv/Items/i1/Download?"));
+        assert_eq!(ext, "mp4");
+    }
+
+    #[test]
+    fn transcodes_use_the_server_url_and_downloads_convert() {
+        let c =
+            Client::new("http://srv".into(), "dev".into()).with_session("u".into(), "tok".into());
+        let item = BaseItem {
+            id: "i1".into(),
+            kind: "Movie".into(),
+            ..Default::default()
+        };
+        let info = PlaybackInfoResponse {
+            media_sources: vec![MediaSourceInfo {
+                id: "ms".into(),
+                container: Some("avi_unknown".into()),
+                supports_transcoding: true,
+                transcoding_url: Some("/videos/i1/master.m3u8?MediaSourceId=ms".into()),
+                ..Default::default()
+            }],
+            play_session_id: None,
+            error_code: None,
+        };
+        let choice = c.stream_url(&item, &info, Quality::Original).unwrap();
+        assert!(
+            choice
+                .url
+                .starts_with("http://srv/videos/i1/master.m3u8?MediaSourceId=ms&api_key=tok"),
+            "{}",
+            choice.url
+        );
+        let signed = PlaybackInfoResponse {
+            media_sources: vec![MediaSourceInfo {
+                transcoding_url: Some("/videos/i1/master.m3u8?ApiKey=srvtok".into()),
+                ..info.media_sources[0].clone()
+            }],
+            ..info.clone()
+        };
+        assert_eq!(
+            c.stream_url(&item, &signed, Quality::Original).unwrap().url,
+            "http://srv/videos/i1/master.m3u8?ApiKey=srvtok",
+            "a token isn't added twice"
+        );
+        let (dl, ext, size) = c.download_url(&item, &info, Quality::Original).unwrap();
+        assert_eq!(ext, profile::download_transcode_container());
+        assert!(dl.contains("static=false"));
+        assert_eq!(size, None);
+        // An original that has to change container copies H.264/HEVC as it is and never falls
+        // back to the server's tiny default bitrate.
+        assert!(dl.contains("videoCodec=h264%2Chevc"), "{dl}");
+        assert!(dl.contains("videoBitRate=120000000"), "{dl}");
+        assert!(dl.contains("AllowVideoStreamCopy=true"), "{dl}");
+        assert!(
+            !dl.contains("maxWidth") && !dl.contains("maxAudioChannels"),
+            "{dl}"
+        );
+    }
+
+    #[test]
+    fn capped_quality_converts_downloads_and_caps_transcodes() {
+        let c =
+            Client::new("http://srv".into(), "dev".into()).with_session("u".into(), "tok".into());
+        let item = BaseItem {
+            id: "i1".into(),
+            kind: "Movie".into(),
+            ..Default::default()
+        };
+        let direct = PlaybackInfoResponse {
+            media_sources: vec![MediaSourceInfo {
+                id: "ms".into(),
+                container: Some("mp4".into()),
+                supports_direct_play: true,
+                ..Default::default()
+            }],
+            play_session_id: None,
+            error_code: None,
+        };
+        let (url, _, size) = c.download_url(&item, &direct, Quality::Hd720).unwrap();
+        assert!(
+            url.contains("static=false"),
+            "a capped download is converted: {url}"
+        );
+        assert!(url.contains("videoBitRate=3808000"), "{url}");
+        assert!(url.contains("maxWidth=1280&maxHeight=720"), "{url}");
+        assert_eq!(size, None, "a conversion's size isn't known ahead");
+        let (original, _, _) = c.download_url(&item, &direct, Quality::Original).unwrap();
+        assert!(
+            original.contains("/Download?"),
+            "the original is the file: {original}"
+        );
+
+        let transcode = PlaybackInfoResponse {
+            media_sources: vec![MediaSourceInfo {
+                id: "ms".into(),
+                transcoding_url: Some(
+                    "/videos/i1/master.m3u8?VideoBitrate=4000000&ApiKey=t".into(),
+                ),
+                ..Default::default()
+            }],
+            play_session_id: None,
+            error_code: None,
+        };
+        let capped = c.stream_url(&item, &transcode, Quality::Hd720).unwrap().url;
+        assert!(capped.ends_with("&MaxWidth=1280&MaxHeight=720"), "{capped}");
+        let original = c
+            .stream_url(&item, &transcode, Quality::Original)
+            .unwrap()
+            .url;
+        assert!(!original.contains("MaxHeight"), "{original}");
+    }
+}

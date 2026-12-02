@@ -1,0 +1,252 @@
+//! End-to-end checks against a real Jellyfin server. Skipped unless these are set:
+//!
+//! - `JELLOCAL_TEST_SERVER`: the server's base URL
+//! - `JELLOCAL_TEST_ADMIN_TOKEN`: an administrator token, used to approve the Quick Connect code
+//!   as a signed-in device would
+//!
+//! The server needs at least one movie library. `scripts/test-server.sh` sets one up in Docker.
+
+use crate::downloads::{self, Event};
+use crate::jellyfin::{ApiError, BaseItem, Client, Quality};
+use crate::store::{DownloadIndex, Paths};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+fn env() -> Option<(String, String)> {
+    Some((
+        std::env::var("JELLOCAL_TEST_SERVER").ok()?,
+        std::env::var("JELLOCAL_TEST_ADMIN_TOKEN").ok()?,
+    ))
+}
+
+/// Signs in through Quick Connect, approving the code with the admin token.
+fn quick_connect(server: &str, admin_token: &str) -> Client {
+    let client = Client::new(server.to_owned(), format!("test-{}", uuid::Uuid::new_v4()));
+    assert!(client.public_info().is_ok());
+    assert!(
+        client.quick_connect_enabled().unwrap(),
+        "Quick Connect must be enabled on the test server"
+    );
+    let qc = client.quick_connect_initiate().unwrap();
+    assert_eq!(qc.code.len(), 6, "code: {:?}", qc.code);
+    assert!(
+        !client
+            .quick_connect_state(&qc.secret)
+            .unwrap()
+            .authenticated
+    );
+
+    let admin = Client::new(server.to_owned(), "jellocal-test-admin".into())
+        .with_session(String::new(), admin_token.to_owned());
+    ureq::post(format!("{server}/QuickConnect/Authorize?code={}", qc.code))
+        .header("Authorization", admin.auth_header())
+        .send_empty()
+        .expect("approve code");
+
+    assert!(
+        client
+            .quick_connect_state(&qc.secret)
+            .unwrap()
+            .authenticated
+    );
+    let auth = client.authenticate_with_quick_connect(&qc.secret).unwrap();
+    assert_ne!(auth.access_token, "", "Quick Connect gave a token");
+    assert!(
+        auth.user.policy.is_some(),
+        "the user's policy says whether downloads are allowed"
+    );
+    client.with_session(auth.user.id, auth.access_token)
+}
+
+fn find_movies(client: &Client) -> Vec<BaseItem> {
+    let views = client.views().unwrap();
+    let movies = views
+        .iter()
+        .find(|v| v.collection_type.as_deref() == Some("movies"))
+        .expect("a movies library");
+    let res = client.children(movies, 0, 50).unwrap();
+    assert_eq!(res.items.len(), res.total_record_count);
+    res.items
+}
+
+#[test]
+fn quick_connect_browse_play_and_download() {
+    let Some((server, admin)) = env() else {
+        eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
+        return;
+    };
+    let client = quick_connect(&server, &admin);
+    let movies = find_movies(&client);
+    assert_ne!(movies.len(), 0, "the movie library has items");
+
+    for movie in &movies {
+        let info = client.playback_info(&movie.id, Quality::Original).unwrap();
+        let choice = client.stream_url(movie, &info, Quality::Original).unwrap();
+        eprintln!(
+            "{} ({:?}) -> {} {}",
+            movie.name, movie.container, choice.method, choice.url
+        );
+        // The stream URL must be fetchable with just the token in its query string, as the
+        // platform player fetches it without our headers.
+        let resp = ureq::get(&choice.url)
+            .header("Range", "bytes=0-1023")
+            .call()
+            .expect("stream url answers");
+        assert!(resp.status().is_success(), "status {}", resp.status());
+        client.report_start(&movie.id, &choice, 0.0).unwrap();
+        client
+            .report_progress(&movie.id, &choice, 1.0, false)
+            .unwrap();
+        client.report_stopped(&movie.id, &choice, 1.0).unwrap();
+    }
+
+    // Download every movie into a scratch data directory.
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().to_path_buf(),
+    };
+    let mut index = DownloadIndex::default();
+    for movie in &movies {
+        let events = Mutex::new(Vec::new());
+        downloads::run(
+            &downloads::Request {
+                client: &client,
+                paths: &paths,
+                dir: &paths.media_dir(),
+                server_id: "server",
+                item: movie,
+                quality: Quality::Original,
+            },
+            &AtomicBool::new(false),
+            &|e| events.lock().unwrap().push(e),
+        );
+        let events = events.into_inner().unwrap();
+        let Some(Event::Finished(record)) = events.last().cloned() else {
+            panic!("{}: {:?}", movie.name, events.last())
+        };
+        let file = record.path(&paths);
+        let size = std::fs::metadata(&file).unwrap().len();
+        eprintln!(
+            "downloaded {} -> {} ({size} bytes)",
+            movie.name, record.file
+        );
+        assert!(size > 1000);
+        assert_eq!(record.size, size);
+        assert!(
+            record.image.is_some(),
+            "the poster is kept with the download"
+        );
+        index.items.insert(movie.id.clone(), *record);
+    }
+    index.save(&paths).unwrap();
+    let reloaded = DownloadIndex::load(&paths);
+    assert_eq!(reloaded.items.len(), movies.len());
+
+    // Offline: a client pointed at a dead address reports Unreachable, which drives offline mode,
+    // while the downloads stay playable from disk.
+    let dead =
+        Client::new("http://127.0.0.1:9".into(), "x".into()).with_session("u".into(), "t".into());
+    assert!(matches!(dead.views(), Err(ApiError::Unreachable(_))));
+    for movie in &movies {
+        assert!(reloaded.local_path(&paths, &movie.id).is_some());
+    }
+
+    client.logout().unwrap();
+    assert!(matches!(client.views(), Err(ApiError::Unauthorized)));
+}
+
+/// A capped quality transcodes a stream within its bitrate and height, and converts a download
+/// to it. Skipped unless the test server is configured (see the top of this file).
+#[test]
+fn capped_quality_transcodes_streams_and_downloads() {
+    let Some((server, admin)) = env() else {
+        eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
+        return;
+    };
+    let client = quick_connect(&server, &admin);
+    let movies = find_movies(&client);
+    // The MP4 plays directly at the original quality, so a cap is what makes it transcode.
+    let movie = movies
+        .iter()
+        .find(|m| m.name.starts_with("Test Pattern"))
+        .expect("the test MP4");
+
+    let original = client.playback_info(&movie.id, Quality::Original).unwrap();
+    let choice = client
+        .stream_url(movie, &original, Quality::Original)
+        .unwrap();
+    assert_eq!(choice.method, "DirectPlay", "the original plays as it is");
+
+    let capped = client.playback_info(&movie.id, Quality::Sd480).unwrap();
+    let choice = client.stream_url(movie, &capped, Quality::Sd480).unwrap();
+    eprintln!(
+        "480p stream: {}",
+        choice.url.split("ApiKey").next().unwrap_or_default()
+    );
+    assert_eq!(
+        choice.method, "Transcode",
+        "over the cap, the server transcodes"
+    );
+    assert!(
+        choice.url.contains("MaxWidth=854&MaxHeight=480"),
+        "{}",
+        choice.url
+    );
+    let playlist = ureq::get(&choice.url)
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(
+        playlist.contains("RESOLUTION=85"),
+        "the playlist is 480p: {playlist}"
+    );
+    let bitrate: u64 = choice
+        .url
+        .split(['?', '&'])
+        .find_map(|p| p.strip_prefix("VideoBitrate="))
+        .and_then(|v| v.parse().ok())
+        .expect("a video bitrate");
+    assert!(bitrate <= 1_500_000, "within the cap: {bitrate}");
+    let resp = ureq::get(&choice.url).call().expect("the stream answers");
+    assert!(resp.status().is_success());
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().to_path_buf(),
+    };
+    let events = Mutex::new(Vec::new());
+    downloads::run(
+        &downloads::Request {
+            client: &client,
+            paths: &paths,
+            dir: &paths.media_dir(),
+            server_id: "server",
+            item: movie,
+            quality: Quality::Sd360,
+        },
+        &AtomicBool::new(false),
+        &|e| {
+            events.lock().unwrap().push(e);
+        },
+    );
+    let events = events.into_inner().unwrap();
+    let Some(Event::Finished(record)) = events.last().cloned() else {
+        panic!("{:?}", events.last())
+    };
+    assert_eq!(record.quality, Quality::Sd360);
+    let file = record.path(&paths);
+    eprintln!("360p download: {} bytes at {}", record.size, file.display());
+    println!("JELLOCAL_360P_FILE={}", file.display());
+    // Keep it for inspection (ffprobe) after the test.
+    std::fs::copy(
+        &file,
+        std::env::temp_dir().join(format!(
+            "jellocal-360p.{}",
+            file.extension().unwrap().to_string_lossy()
+        )),
+    )
+    .unwrap();
+    client.logout().unwrap();
+}

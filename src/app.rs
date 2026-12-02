@@ -1,0 +1,1378 @@
+//! App state and the flows that change it: connecting, Quick Connect, browsing, playing
+//! (local copy first), downloading, and falling back to offline mode.
+//!
+//! Network work runs off the UI thread and lands back through `AppHandle::update`.
+
+use crate::artwork::Artwork;
+use crate::downloads::{self, Job};
+use crate::jellyfin::{ApiError, BaseItem, Client, Quality, StreamChoice, normalize_server_url};
+use crate::player::{MediaPlayer, Source, Status};
+use crate::store::{
+    self, DownloadIndex, DownloadRecord, Paths, PendingDownload, Session, Settings,
+};
+use crate::sync;
+use crate::updater::{Phase, Updater};
+use crate::updates::{self, Track};
+use crate::util::best_effort;
+use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub const PAGE_SIZE: usize = 200;
+const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
+    An administrator can enable it in Dashboard → General.";
+const PROGRESS_REPORT_SECS: f64 = 10.0;
+/// How long the player's controls stay up with nothing happening, while playing.
+pub const CONTROLS_IDLE: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// No session yet, or reading the stored token.
+    Checking,
+    Online,
+    /// The server can't be reached; downloads still play.
+    Offline(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Loadable<T> {
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub items: Vec<BaseItem>,
+    pub total: usize,
+    pub loading_more: bool,
+}
+
+/// Which quality the open quality list sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QualityMenu {
+    Stream,
+    Download,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Folder(BaseItem),
+    Detail(BaseItem),
+    Downloads,
+    Settings,
+}
+
+pub enum SignIn {
+    /// Typing the server address.
+    Server {
+        checking: bool,
+        error: Option<String>,
+    },
+    /// Showing the Quick Connect code while waiting for approval on another device.
+    Code {
+        server_name: String,
+        code: String,
+        cancel: Arc<AtomicBool>,
+        error: Option<String>,
+    },
+}
+
+pub struct NowPlaying {
+    pub item: BaseItem,
+    pub player: MediaPlayer,
+    /// Set when streaming (or when a local copy is reported to the server).
+    pub choice: Option<StreamChoice>,
+    pub local: bool,
+    pub scrub: Option<f64>,
+    pub last_report: f64,
+    pub last_time: f64,
+    pub last_status: Option<Status>,
+    /// Whether the title band and controls show over the video. They fade out after
+    /// [`CONTROLS_IDLE`] without the pointer moving or a key, while playing.
+    pub controls: bool,
+    /// When the pointer last moved over the player or a key was pressed.
+    pub active_at: Instant,
+}
+
+pub struct App {
+    pub paths: Paths,
+    pub device_id: String,
+    pub handle: AppHandle<Self>,
+    pub images: Option<ImageCache>,
+    pub waker: Option<Waker>,
+    pub artwork: Artwork,
+    pub art_rev: u64,
+
+    pub session: Option<Session>,
+    pub client: Option<Client>,
+    pub connection: Connection,
+
+    pub server_input: TextEdit,
+    pub sign_in: SignIn,
+
+    pub nav: Vec<Page>,
+    pub libraries: Loadable<Vec<BaseItem>>,
+    pub folders: HashMap<String, Loadable<Folder>>,
+    pub details: HashMap<String, BaseItem>,
+
+    pub downloads: DownloadIndex,
+    pub jobs: BTreeMap<String, Job>,
+
+    pub playing: Option<NowPlaying>,
+    /// A starting stream, so a second click doesn't open two.
+    pub opening: Option<String>,
+    pub toast: Option<String>,
+    pub confirm_sign_out: bool,
+    /// Signed out but looking at downloads.
+    pub browse_offline: bool,
+    pub scrub_width: f32,
+    /// Playback volume, 0 to 1, kept from one item to the next.
+    pub volume: f32,
+    pub updater: Updater,
+    /// The quality list open over the player's or a download's quality button.
+    pub quality_menu: Option<QualityMenu>,
+    pub settings: Settings,
+    pub toast_since: Option<f64>,
+    /// The folder existing downloads are moving to, while they move.
+    pub moving_downloads: Option<PathBuf>,
+    /// Whether the display is being kept awake (while something plays).
+    pub keep_awake: bool,
+}
+
+impl App {
+    pub fn new(paths: Paths, handle: AppHandle<Self>) -> Self {
+        let device_id = store::load_or_create_device_id(&paths);
+        let session = Session::load(&paths);
+        let downloads = DownloadIndex::load(&paths);
+        let server_input = TextEdit::new(session.as_ref().map_or_default(|s| s.server_url.clone()));
+        Self {
+            device_id,
+            handle,
+            images: None,
+            waker: None,
+            artwork: Artwork::default(),
+            art_rev: 0,
+            client: None,
+            connection: Connection::Checking,
+            server_input,
+            sign_in: SignIn::Server {
+                checking: false,
+                error: None,
+            },
+            nav: vec![Page::Home],
+            libraries: Loadable::Loading,
+            folders: HashMap::new(),
+            details: HashMap::new(),
+            downloads,
+            jobs: BTreeMap::new(),
+            playing: None,
+            opening: None,
+            toast: None,
+            confirm_sign_out: false,
+            browse_offline: false,
+            scrub_width: 1.0,
+            volume: 1.0,
+            updater: Updater::new(),
+            quality_menu: None,
+            settings: Settings::load(&paths),
+            toast_since: None,
+            keep_awake: false,
+            moving_downloads: None,
+            session,
+            paths,
+        }
+    }
+
+    pub fn page(&self) -> &Page {
+        self.nav.last().unwrap_or(&Page::Home)
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.connection == Connection::Online
+            && self.client.as_ref().is_some_and(|c| c.token.is_some())
+    }
+
+    pub fn setup(&mut self, waker: Waker) {
+        // A decoded image re-runs the view (not only repaints), so a poster's loading pulse
+        // gives way to the picture as soon as it's there.
+        let handle = self.handle.clone();
+        self.images = Some(ImageCache::new(Arc::new(move || {
+            // Animated: a commit from background work lands at once otherwise, and the poster
+            // would pop in instead of fading.
+            handle.update_if(|_, tx| {
+                tx.animated();
+                true
+            });
+        })));
+        self.waker = Some(waker);
+    }
+
+    /// The update track in use: the one picked in Settings, or the build's own.
+    pub fn update_track(&self) -> Track {
+        self.settings
+            .update_channel
+            .unwrap_or_else(crate::updater::default_track)
+    }
+
+    /// Checks for a new release after `delay`, then again every few hours.
+    pub fn schedule_update_check(&self, delay: Duration) {
+        if !Updater::enabled() {
+            return;
+        }
+        let handle = self.handle.clone();
+        let spawned = rune::task::spawn_after("update-check", delay, move || {
+            handle.update(|s, _| {
+                s.check_for_updates(false);
+                s.schedule_update_check(updates::CHECK_EVERY);
+            });
+        });
+        best_effort("scheduling an update check", spawned);
+    }
+
+    /// Asks GitHub for a newer release on the chosen track. `manual` when the user asked, which
+    /// shows the result even when there's nothing new.
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if !Updater::enabled() || !self.updater.can_check() {
+            return;
+        }
+        let quiet_since = self.updater.phase.clone();
+        self.updater.phase = Phase::Checking { manual };
+        let handle = self.handle.clone();
+        let track = self.update_track();
+        spawn("update-check", move || {
+            let result = updates::check(updates::current(), track).map_err(|e| e.to_string());
+            handle.update(move |s, _| {
+                // A check for a track the user has since left says nothing now.
+                if track != s.update_track() {
+                    return;
+                }
+                if let Err(e) = &result {
+                    eprintln!("jellocal: update check failed: {e}");
+                    if !manual && s.updater.available.is_none() {
+                        // A background check that failed leaves things as they were.
+                        s.updater.phase = quiet_since;
+                        return;
+                    }
+                }
+                s.updater.checked(result);
+            });
+        });
+    }
+
+    /// Switches the update track, saves it, and checks the new track straight away.
+    pub fn set_update_track(&mut self, track: Track) {
+        if track == self.update_track() {
+            return;
+        }
+        self.settings.update_channel = Some(track);
+        best_effort("saving settings", self.settings.save(&self.paths));
+        if self.updater.can_check() {
+            self.updater.available = None;
+            self.updater.phase = Phase::Idle;
+            self.check_for_updates(true);
+        }
+    }
+
+    /// Sets the quality remote streams play at, and replays the stream on screen at it from
+    /// where it is now. A local copy keeps playing as it is.
+    pub fn set_stream_quality(&mut self, quality: Quality) {
+        self.quality_menu = None;
+        if quality == self.settings.stream_quality {
+            return;
+        }
+        self.settings.stream_quality = quality;
+        best_effort("saving settings", self.settings.save(&self.paths));
+        if let Some(np) = self.playing.as_ref().filter(|np| !np.local) {
+            let (item, at) = (np.item.clone(), np.player.time());
+            np.player.pause();
+            self.open_stream(item, Some(at));
+        }
+    }
+
+    /// Sets the quality new downloads are made at.
+    pub fn set_download_quality(&mut self, quality: Quality) {
+        self.quality_menu = None;
+        self.settings.download_quality = quality;
+        best_effort("saving settings", self.settings.save(&self.paths));
+    }
+
+    pub fn toggle_quality_menu(&mut self, menu: QualityMenu) {
+        self.quality_menu = if self.quality_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+    }
+
+    pub fn open_settings(&mut self) {
+        if self.page() != &Page::Settings {
+            self.nav.push(Page::Settings);
+        }
+    }
+
+    /// Downloads, checks and installs the release on offer; it runs once the app restarts.
+    pub fn install_update(&mut self) {
+        if !self.updater.can_install() {
+            return;
+        }
+        let Some(available) = self.updater.available.clone() else {
+            return;
+        };
+        let install = self.updater.install.clone();
+        self.updater.phase = Phase::Downloading(None);
+        let handle = self.handle.clone();
+        let spawned = std::thread::Builder::new()
+            .name("update-install".into())
+            .spawn(move || {
+                let progress_handle = handle.clone();
+                let result = updates::install(&available, &install, move |percent| {
+                    progress_handle.update(move |s, _| {
+                        if matches!(s.updater.phase, Phase::Downloading(_)) {
+                            s.updater.phase = Phase::Downloading(Some(percent));
+                        }
+                    });
+                });
+                handle.update(move |s, _| {
+                    s.updater.phase = match result {
+                        Ok(()) => Phase::Ready,
+                        Err(e) => Phase::InstallFailed(e.to_string()),
+                    };
+                });
+            });
+        if let Err(e) = spawned {
+            self.updater.phase = Phase::InstallFailed(e.to_string());
+        }
+    }
+
+    /// Opens the release's page, for copies that can't update themselves.
+    pub fn open_release_page(&self, tx: &mut Tx) {
+        if let Some(available) = &self.updater.available {
+            best_effort(
+                "opening the release page",
+                tx.open_url(&available.latest.page),
+            );
+        }
+    }
+
+    /// Reopens the app on the installed version and quits this one.
+    pub fn restart_for_update(&mut self, tx: &mut Tx) {
+        if self.updater.phase != Phase::Ready {
+            return;
+        }
+        match updates::relaunch(&self.updater.install) {
+            Ok(()) => {
+                self.stop_playback();
+                tx.quit();
+            }
+            Err(e) => {
+                self.toast = Some(format!("Couldn't restart: {e}. Quit and reopen Jellocal."));
+            }
+        }
+    }
+
+    /// Restores the saved session: reads the token off the UI thread and checks the server.
+    pub fn resume_session(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.connection = Connection::Checking;
+        let handle = self.handle.clone();
+        let device_id = self.device_id.clone();
+        spawn("resume-session", move || {
+            let token = session.token();
+            handle.update(move |s, _| {
+                if let Some(token) = token {
+                    s.client = Some(
+                        Client::new(session.server_url.clone(), device_id)
+                            .with_session(session.user_id, token),
+                    );
+                    s.refresh();
+                } else {
+                    // The token is gone (keychain cleared): sign in again, keeping downloads.
+                    s.session = None;
+                    s.sign_in = SignIn::Server {
+                        checking: false,
+                        error: Some("Your saved sign-in couldn't be read. Sign in again.".into()),
+                    };
+                }
+            });
+        });
+    }
+
+    /// (Re)loads the libraries; also the "retry" when offline.
+    pub fn refresh(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.connection = Connection::Checking;
+        self.libraries = Loadable::Loading;
+        self.artwork.retry_failed();
+        let handle = self.handle.clone();
+        spawn("libraries", move || {
+            let res = client.views();
+            // The admin may have changed the download permission since sign-in.
+            let policy = res
+                .is_ok()
+                .then(|| client.current_user().ok())
+                .flatten()
+                .and_then(|u| u.policy);
+            handle.update(move |s, _| match res {
+                Ok(views) => {
+                    if let (Some(policy), Some(session)) = (policy, s.session.as_mut()) {
+                        session.can_download = policy.enable_content_downloading;
+                    }
+                    s.connection = Connection::Online;
+                    s.libraries = Loadable::Ready(views);
+                    s.resume_pending_downloads();
+                    s.sync_positions();
+                    s.folders.clear();
+                    // Reload whatever folder is on screen.
+                    if let Page::Folder(item) = s.page().clone() {
+                        s.load_folder(&item);
+                    }
+                }
+                Err(e) => s.on_api_error(e),
+            });
+        });
+    }
+
+    fn on_api_error(&mut self, e: ApiError) {
+        match e {
+            ApiError::Unauthorized => {
+                self.sign_out_local();
+                self.sign_in = SignIn::Server {
+                    checking: false,
+                    error: Some(e.to_string()),
+                };
+            }
+            ApiError::Unreachable(why) => {
+                self.connection = Connection::Offline(why);
+                self.libraries = Loadable::Failed("Offline".into());
+            }
+            other => {
+                self.connection = Connection::Online;
+                self.toast = Some(other.to_string());
+                if matches!(self.libraries, Loadable::Loading) {
+                    self.libraries = Loadable::Failed(other.to_string());
+                }
+            }
+        }
+    }
+
+    // --- Sign in -------------------------------------------------------------------------------
+
+    pub fn submit_server(&mut self) {
+        let Some(url) = normalize_server_url(&self.server_input.text) else {
+            self.sign_in = SignIn::Server {
+                checking: false,
+                error: Some("Enter your server's address".into()),
+            };
+            return;
+        };
+        self.sign_in = SignIn::Server {
+            checking: true,
+            error: None,
+        };
+        let client = Client::new(url, self.device_id.clone());
+        let handle = self.handle.clone();
+        spawn("connect", move || {
+            let res = (|| {
+                let info = client.public_info().map_err(|e| match e {
+                    ApiError::Unreachable(_) | ApiError::Status(404) => {
+                        "No Jellyfin server answered at that address".to_owned()
+                    }
+                    other => other.to_string(),
+                })?;
+                if !client.quick_connect_enabled().unwrap_or(false) {
+                    return Err(QUICK_CONNECT_OFF.to_owned());
+                }
+                let qc = client.quick_connect_initiate().map_err(|e| e.to_string())?;
+                Ok((info, qc))
+            })();
+            handle.update(move |s, _| match res {
+                Ok((info, qc)) => {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    s.sign_in = SignIn::Code {
+                        server_name: info.server_name.clone(),
+                        code: qc.code.clone(),
+                        cancel: Arc::clone(&cancel),
+                        error: None,
+                    };
+                    poll_quick_connect(
+                        s.handle.clone(),
+                        s.paths.clone(),
+                        client,
+                        info,
+                        qc.secret,
+                        cancel,
+                    );
+                }
+                Err(e) => {
+                    s.sign_in = SignIn::Server {
+                        checking: false,
+                        error: Some(e),
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn cancel_quick_connect(&mut self) {
+        if let SignIn::Code { cancel, .. } = &self.sign_in {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.sign_in = SignIn::Server {
+            checking: false,
+            error: None,
+        };
+    }
+
+    pub const fn request_sign_out(&mut self) {
+        self.confirm_sign_out = true;
+    }
+
+    pub fn sign_out(&mut self) {
+        self.confirm_sign_out = false;
+        if let Some(client) = self.client.clone().filter(|_| self.is_online()) {
+            spawn("logout", move || {
+                best_effort("signing out on the server", client.logout());
+            });
+        }
+        self.sign_out_local();
+    }
+
+    /// Forgets the session but keeps downloads: they still play.
+    fn sign_out_local(&mut self) {
+        self.stop_playback();
+        Session::clear(&self.paths);
+        self.session = None;
+        self.client = None;
+        self.connection = Connection::Checking;
+        self.libraries = Loadable::Loading;
+        self.folders.clear();
+        self.details.clear();
+        self.nav = vec![Page::Home];
+        self.sign_in = SignIn::Server {
+            checking: false,
+            error: None,
+        };
+    }
+
+    // --- Browsing ------------------------------------------------------------------------------
+
+    pub fn open(&mut self, item: &BaseItem) {
+        if item.is_playable() {
+            self.nav.push(Page::Detail(item.clone()));
+            self.load_detail(item);
+        } else {
+            self.nav.push(Page::Folder(item.clone()));
+            if !matches!(self.folders.get(&item.id), Some(Loadable::Ready(_))) {
+                self.load_folder(item);
+            }
+        }
+    }
+
+    pub fn open_downloads(&mut self) {
+        if self.page() != &Page::Downloads {
+            self.nav.push(Page::Downloads);
+        }
+    }
+
+    pub fn go_home(&mut self) {
+        self.nav.truncate(1);
+    }
+
+    pub fn back(&mut self) {
+        if self.nav.len() > 1 {
+            self.nav.pop();
+        }
+    }
+
+    pub fn load_folder(&mut self, parent: &BaseItem) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        self.folders.insert(parent.id.clone(), Loadable::Loading);
+        let handle = self.handle.clone();
+        let parent = parent.clone();
+        spawn("folder", move || {
+            let res = client.children(&parent, 0, PAGE_SIZE);
+            handle.update(move |s, _| match res {
+                Ok(r) => {
+                    s.folders.insert(
+                        parent.id.clone(),
+                        Loadable::Ready(Folder {
+                            items: r.items,
+                            total: r.total_record_count,
+                            loading_more: false,
+                        }),
+                    );
+                }
+                Err(ApiError::Unreachable(why)) => {
+                    s.folders
+                        .insert(parent.id.clone(), Loadable::Failed("Offline".into()));
+                    s.connection = Connection::Offline(why);
+                }
+                Err(e) => {
+                    s.folders
+                        .insert(parent.id.clone(), Loadable::Failed(e.to_string()));
+                }
+            });
+        });
+    }
+
+    pub fn load_more(&mut self, parent: &BaseItem) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        let Some(Loadable::Ready(folder)) = self.folders.get_mut(&parent.id) else {
+            return;
+        };
+        if folder.loading_more || folder.items.len() >= folder.total {
+            return;
+        }
+        folder.loading_more = true;
+        let start = folder.items.len();
+        let handle = self.handle.clone();
+        let parent = parent.clone();
+        spawn("folder-more", move || {
+            let res = client.children(&parent, start, PAGE_SIZE);
+            handle.update(move |s, _| {
+                let Some(Loadable::Ready(folder)) = s.folders.get_mut(&parent.id) else {
+                    return;
+                };
+                folder.loading_more = false;
+                match res {
+                    Ok(r) => {
+                        folder.items.extend(r.items);
+                        folder.total = r.total_record_count;
+                    }
+                    Err(e) => s.toast = Some(e.to_string()),
+                }
+            });
+        });
+    }
+
+    /// Refreshes an item's details (overview, resume position) when online.
+    fn load_detail(&self, item: &BaseItem) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        let handle = self.handle.clone();
+        let id = item.id.clone();
+        spawn("detail", move || {
+            if let Ok(full) = client.item(&id) {
+                handle.update(move |s, _| {
+                    s.details.insert(full.id.clone(), full);
+                });
+            }
+        });
+    }
+
+    /// The freshest copy of `item` known: server details, then the download's saved metadata.
+    pub fn best_item(&self, item: &BaseItem) -> BaseItem {
+        self.details
+            .get(&item.id)
+            .cloned()
+            .or_else(|| self.downloads.get(&item.id).map(|r| r.item.clone()))
+            .unwrap_or_else(|| item.clone())
+    }
+
+    /// Whether `item`'s poster is still on its way: it has one, it isn't cached, and it can
+    /// still arrive (the server is reachable and fetching it hasn't failed).
+    pub fn poster_pending(&self, item: &BaseItem) -> bool {
+        item.primary_image_tag()
+            .is_some_and(|tag| self.is_online() && !self.artwork.failed(&self.paths, &item.id, tag))
+    }
+
+    /// The poster for an item, fetched in the background if not cached yet.
+    pub fn poster_path(&self, item: &BaseItem) -> Option<PathBuf> {
+        if let Some(name) = self.downloads.get(&item.id).and_then(|r| r.image.clone()) {
+            let path = self.paths.images_dir().join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let tag = item.primary_image_tag()?;
+        let handle = self.handle.clone();
+        let client = self.client.as_ref().filter(|_| self.is_online());
+        self.artwork
+            .poster(&self.paths, client, &item.id, tag, move || {
+                handle.update(|s, _| s.art_rev += 1);
+            })
+    }
+
+    // --- Playback ------------------------------------------------------------------------------
+
+    /// Plays `item`, preferring the downloaded copy, so it plays with or without the server.
+    pub fn play(&mut self, item: &BaseItem) {
+        let item = self.best_item(item);
+        let waker = self.waker.clone();
+        if let Some(path) = self.downloads.local_path(&self.paths, &item.id) {
+            let start = self
+                .downloads
+                .get(&item.id)
+                .map(|r| r.position)
+                .filter(|p| *p > 0.0)
+                .or_else(|| item.resume_seconds())
+                .unwrap_or(0.0);
+            let player = MediaPlayer::open(&Source::File(path), item.is_audio(), start, waker);
+            let choice = self.is_online().then(|| StreamChoice {
+                url: String::new(),
+                media_source_id: item.id.clone(),
+                play_session_id: String::new(),
+                method: "DirectPlay",
+            });
+            self.start_playing(item, player, choice, true, start);
+            return;
+        }
+        self.open_stream(item, None);
+    }
+
+    /// Streams `item` at the chosen quality from `start` (or where the server says it was left).
+    fn open_stream(&mut self, item: BaseItem, start: Option<f64>) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            self.toast = Some("This isn't downloaded, and the server can't be reached.".into());
+            return;
+        };
+        if self.opening.as_deref() == Some(&item.id) {
+            return;
+        }
+        self.opening = Some(item.id.clone());
+        let quality = self.settings.stream_quality;
+        let handle = self.handle.clone();
+        spawn("open-stream", move || {
+            let res = client
+                .playback_info(&item.id, quality)
+                .and_then(|info| client.stream_url(&item, &info, quality));
+            handle.update(move |s, _| {
+                if s.opening.as_deref() != Some(&item.id) {
+                    return;
+                }
+                s.opening = None;
+                match res {
+                    Ok(choice) => {
+                        let start = start.or_else(|| item.resume_seconds()).unwrap_or(0.0);
+                        let player = MediaPlayer::open(
+                            &Source::Url(choice.url.clone()),
+                            item.is_audio(),
+                            start,
+                            s.waker.clone(),
+                        );
+                        s.start_playing(item, player, Some(choice), false, start);
+                    }
+                    Err(e) => s.on_api_error(e),
+                }
+            });
+        });
+    }
+
+    fn start_playing(
+        &mut self,
+        item: BaseItem,
+        player: MediaPlayer,
+        choice: Option<StreamChoice>,
+        local: bool,
+        start: f64,
+    ) {
+        self.stop_playback();
+        player.set_volume(self.volume);
+        if let (Some(client), Some(choice)) = (
+            self.client.clone().filter(|_| self.is_online()),
+            choice.clone(),
+        ) {
+            let id = item.id.clone();
+            spawn("report-start", move || {
+                best_effort(
+                    "reporting playback start",
+                    client.report_start(&id, &choice, start),
+                );
+            });
+        }
+        self.playing = Some(NowPlaying {
+            item,
+            player,
+            choice,
+            local,
+            scrub: None,
+            last_report: start,
+            last_time: start,
+            last_status: None,
+            controls: true,
+            active_at: Instant::now(),
+        });
+    }
+
+    /// Brings the player's controls back (pointer moved, key pressed) and restarts their timer.
+    pub fn show_player_controls(&mut self) {
+        if let Some(np) = self.playing.as_mut() {
+            np.active_at = Instant::now();
+            np.controls = true;
+        }
+    }
+
+    /// Sets the volume (0 to 1) for this and later items. Raising it above zero unmutes, as
+    /// dragging a volume slider does in other players.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(np) = &self.playing {
+            np.player.set_volume(self.volume);
+            if self.volume > 0.0 && np.player.muted() {
+                np.player.set_muted(false);
+            }
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        if let Some(np) = &self.playing {
+            np.player.set_muted(!np.player.muted());
+        }
+    }
+
+    pub fn stop_playback(&mut self) {
+        let Some(np) = self.playing.take() else {
+            return;
+        };
+        let position = np.player.time();
+        let finished = np.player.status() == Status::Ended
+            || np.player.duration().is_some_and(|d| position > d * 0.95);
+        let saved = if finished { 0.0 } else { position };
+        // Only a playback that got going says where the user is: a file that failed to open, or
+        // one closed before it started, must not reset the position (and sync that).
+        let watched = !matches!(np.player.status(), Status::Failed(_) | Status::Loading)
+            && (position > 0.5 || finished);
+        if let Some(rec) = self
+            .downloads
+            .items
+            .get_mut(&np.item.id)
+            .filter(|_| watched)
+        {
+            rec.position = saved;
+            rec.played = finished;
+            // Recorded here and flagged for the server, which may not have heard (offline).
+            rec.position_at = store::now_secs();
+            rec.pending_sync = true;
+            if let Some(ud) = rec.item.user_data.as_mut() {
+                ud.playback_position_ticks = (saved * crate::jellyfin::TICKS_PER_SECOND) as i64;
+            }
+            best_effort(
+                "saving the resume position",
+                self.downloads.save(&self.paths),
+            );
+        }
+        if let Some(d) = self.details.get_mut(&np.item.id).filter(|_| watched) {
+            let ud = d.user_data.get_or_insert_with(Default::default);
+            ud.playback_position_ticks = (saved * crate::jellyfin::TICKS_PER_SECOND) as i64;
+        }
+        if let (Some(client), Some(choice)) =
+            (self.client.clone().filter(|_| self.is_online()), np.choice)
+        {
+            let id = np.item.id.clone();
+            spawn("report-stop", move || {
+                best_effort(
+                    "reporting playback stop",
+                    client.report_stopped(&id, &choice, position),
+                );
+            });
+        }
+        drop(np.player);
+        if np.local {
+            self.sync_positions();
+        }
+    }
+
+    /// Runs every frame while something plays: progress reports and redraws for the time label.
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let online = self.is_online();
+        let client = self.client.clone();
+        // Keep the display awake while something plays, and let it sleep again after.
+        let playing_now = self
+            .playing
+            .as_ref()
+            .is_some_and(|np| np.player.is_playing());
+        if playing_now != self.keep_awake {
+            self.keep_awake = playing_now;
+            tx.set_keep_awake(playing_now);
+        }
+        let menu_open = self.quality_menu.is_some();
+        let Some(np) = self.playing.as_mut() else {
+            return false;
+        };
+        let status = np.player.status();
+        let time = np.player.time();
+        // Fade the controls out once nothing has happened for a while, unless something needs
+        // them: a pause, an open menu, a drag along the scrub bar.
+        let idle = np.active_at.elapsed() >= CONTROLS_IDLE;
+        let busy = !np.player.is_playing() || menu_open || np.scrub.is_some();
+        let hide = np.controls && idle && !busy;
+        let reveal = !np.controls && busy;
+        if hide || reveal {
+            np.controls = reveal;
+            if reveal {
+                np.active_at = Instant::now();
+            }
+            // A poll's changes land at once unless asked otherwise; these should fade.
+            tx.animated();
+        }
+        if np.player.is_playing() || status == Status::Loading {
+            tx.wake_after(Duration::from_millis(250));
+        }
+        if online
+            && (time - np.last_report).abs() >= PROGRESS_REPORT_SECS
+            && let (Some(client), Some(choice)) = (client, np.choice.clone())
+        {
+            np.last_report = time;
+            let id = np.item.id.clone();
+            let paused = !np.player.is_playing();
+            spawn("report-progress", move || {
+                best_effort(
+                    "reporting playback progress",
+                    client.report_progress(&id, &choice, time, paused),
+                );
+            });
+        }
+        // Redraw when the shown second (or the status) changes, not on every frame.
+        let changed = hide
+            || reveal
+            || time as i64 != np.last_time as i64
+            || np.last_status.as_ref() != Some(&status);
+        if changed {
+            np.last_time = time;
+            np.last_status = Some(status);
+        }
+        changed
+    }
+
+    // --- Downloads -----------------------------------------------------------------------------
+
+    pub fn start_download(&mut self, item: &BaseItem) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            self.toast = Some("Connect to the server to download.".into());
+            return;
+        };
+        if self.jobs.get(&item.id).is_some_and(Job::is_running)
+            || self.downloads.get(&item.id).is_some()
+        {
+            return;
+        }
+        // A retry picks up the saved request, so it keeps its quality and its `.part`.
+        let pending = self
+            .downloads
+            .pending
+            .get(&item.id)
+            .cloned()
+            .unwrap_or_else(|| PendingDownload {
+                item: self.best_item(item),
+                quality: self.settings.download_quality,
+                dir: self.settings.downloads_dir(&self.paths),
+            });
+        self.downloads
+            .pending
+            .insert(item.id.clone(), pending.clone());
+        best_effort("saving downloads", self.downloads.save(&self.paths));
+        self.spawn_download(client, pending);
+    }
+
+    /// Picks up the downloads that were going when the app last quit (or failed since). An
+    /// original's download continues from its `.part`; a converted one starts over.
+    pub fn resume_pending_downloads(&mut self) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        let pending: Vec<PendingDownload> = self.downloads.pending.values().cloned().collect();
+        for p in pending {
+            if self.downloads.get(&p.item.id).is_some() {
+                // Finished after all (the app quit as it landed).
+                self.downloads.pending.remove(&p.item.id);
+                best_effort("saving downloads", self.downloads.save(&self.paths));
+            } else if !self.jobs.contains_key(&p.item.id) {
+                self.spawn_download(client.clone(), p);
+            }
+        }
+    }
+
+    fn spawn_download(&mut self, client: Client, pending: PendingDownload) {
+        let server_id = self
+            .session
+            .as_ref()
+            .map_or_default(|s| s.server_id.clone());
+        let job = Job::new(pending.item.clone(), pending.quality);
+        let cancel = Arc::clone(&job.cancel);
+        self.jobs.insert(pending.item.id.clone(), job);
+        let handle = self.handle.clone();
+        let paths = self.paths.clone();
+        let spawned = std::thread::Builder::new()
+            .name("download".into())
+            .spawn(move || {
+                let id = pending.item.id.clone();
+                let request = downloads::Request {
+                    client: &client,
+                    paths: &paths,
+                    dir: &pending.dir,
+                    server_id: &server_id,
+                    item: &pending.item,
+                    quality: pending.quality,
+                };
+                downloads::run(&request, &cancel, &|event| {
+                    let id = id.clone();
+                    handle.update(move |s, _| s.on_download_event(&id, event));
+                });
+            });
+        if let Err(e) = spawned {
+            self.toast = Some(format!("Couldn't start the download: {e}"));
+        }
+    }
+
+    /// Deletes half-written files no unfinished download will continue, off the UI thread.
+    pub fn clean_up_partials(&self) {
+        let mut dirs = vec![
+            self.paths.media_dir(),
+            self.settings.downloads_dir(&self.paths),
+        ];
+        dirs.extend(self.downloads.items.values().map(|r| r.dir(&self.paths)));
+        dirs.extend(self.downloads.pending.values().map(|p| p.dir.clone()));
+        dirs.sort();
+        dirs.dedup();
+        let pending = self.downloads.pending.clone();
+        spawn("clean-partials", move || {
+            let removed = store::remove_stray_partials(&dirs, &pending);
+            if removed > 0 {
+                eprintln!("jellocal: removed {removed} leftover partial download file(s)");
+            }
+        });
+    }
+
+    /// Brings watched positions in step with the server: local changes it hasn't heard about
+    /// (an offline watch) are pushed, and newer ones from elsewhere are taken, whichever side
+    /// changed last (see `sync`).
+    pub fn sync_positions(&self) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        let snapshot: Vec<(String, DownloadRecord)> = self
+            .downloads
+            .items
+            .iter()
+            .map(|(id, r)| (id.clone(), r.clone()))
+            .collect();
+        if snapshot.is_empty() {
+            return;
+        }
+        let handle = self.handle.clone();
+        spawn("sync-positions", move || {
+            let ids: Vec<String> = snapshot.iter().map(|(id, _)| id.clone()).collect();
+            let server = match client.user_data(&ids) {
+                Ok(items) => items,
+                Err(e) => return eprintln!("jellocal: position sync failed: {e}"),
+            };
+            let mut pushed = Vec::new();
+            let mut adopted = Vec::new();
+            for (id, rec) in &snapshot {
+                let Some(data) = server
+                    .iter()
+                    .find(|i| &i.id == id)
+                    .and_then(|i| i.user_data.clone())
+                else {
+                    continue;
+                };
+                match sync::decide(rec, &data) {
+                    sync::Decision::Push => {
+                        let at = rec.position_at.max(1);
+                        match client.set_user_data(id, rec.position, rec.played, at) {
+                            Ok(()) => pushed.push((id.clone(), rec.position_at)),
+                            Err(e) => eprintln!("jellocal: couldn't sync {id}: {e}"),
+                        }
+                    }
+                    sync::Decision::Adopt {
+                        position,
+                        played,
+                        at,
+                    } => {
+                        adopted.push((id.clone(), rec.position_at, position, played, at));
+                    }
+                    sync::Decision::Nothing => {}
+                }
+            }
+            if pushed.is_empty() && adopted.is_empty() {
+                return;
+            }
+            handle.update(move |s, _| {
+                // Only what hasn't changed here since the snapshot (it may be playing again).
+                for (id, was_at) in pushed {
+                    if let Some(rec) = s
+                        .downloads
+                        .items
+                        .get_mut(&id)
+                        .filter(|r| r.position_at == was_at)
+                    {
+                        rec.pending_sync = false;
+                    }
+                }
+                for (id, was_at, position, played, at) in adopted {
+                    if let Some(rec) = s
+                        .downloads
+                        .items
+                        .get_mut(&id)
+                        .filter(|r| r.position_at == was_at)
+                    {
+                        rec.position = position;
+                        rec.played = played;
+                        rec.position_at = at;
+                        rec.pending_sync = false;
+                        let ud = rec.item.user_data.get_or_insert_with(Default::default);
+                        ud.playback_position_ticks =
+                            (position * crate::jellyfin::TICKS_PER_SECOND) as i64;
+                        ud.played = played;
+                        s.details.remove(&id);
+                    }
+                }
+                best_effort("saving downloads", s.downloads.save(&s.paths));
+            });
+        });
+    }
+
+    /// Opens the system's folder picker for where downloads go.
+    pub fn choose_download_dir(&self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "Choose where downloads are stored".into(),
+            directory: Some(self.settings.downloads_dir(&self.paths)),
+            ..FileDialogOptions::default()
+        };
+        tx.open_folder(options, |s: &mut Self, picked, _| match picked {
+            Ok(Some(dir)) => s.set_download_dir(Some(dir)),
+            Ok(None) => {}
+            Err(e) => s.toast = Some(format!("Couldn't open the folder picker: {e}")),
+        });
+    }
+
+    /// Stores downloads in `dir` from now on (`None`: the default folder), and moves the ones
+    /// already downloaded there in the background.
+    pub fn set_download_dir(&mut self, dir: Option<PathBuf>) {
+        let target = dir.clone().unwrap_or_else(|| self.paths.media_dir());
+        if target == self.settings.downloads_dir(&self.paths) || self.moving_downloads.is_some() {
+            return;
+        }
+        if let Err(e) = check_writable(&target) {
+            self.toast = Some(format!(
+                "Can't store downloads in {}: {e}",
+                target.display()
+            ));
+            return;
+        }
+        self.settings.download_dir = dir;
+        best_effort("saving settings", self.settings.save(&self.paths));
+
+        // Downloads elsewhere (and reachable) move along; one on an unplugged drive stays put.
+        let to_move: Vec<(String, PathBuf, String)> = self
+            .downloads
+            .items
+            .iter()
+            .filter(|(_, r)| r.dir(&self.paths) != target && !r.unavailable(&self.paths))
+            .map(|(id, r)| (id.clone(), r.path(&self.paths), r.file.clone()))
+            .collect();
+        if to_move.is_empty() {
+            return;
+        }
+        self.moving_downloads = Some(target.clone());
+        let handle = self.handle.clone();
+        spawn("move-downloads", move || {
+            let mut moved = Vec::new();
+            let mut failed = Vec::new();
+            for (id, from, file) in to_move {
+                match store::move_file(&from, &target.join(&file)) {
+                    Ok(()) => moved.push(id),
+                    Err(e) => failed.push(format!("{file}: {e}")),
+                }
+            }
+            handle.update(move |s, _| {
+                s.moving_downloads = None;
+                for id in &moved {
+                    if let Some(rec) = s.downloads.items.get_mut(id) {
+                        rec.dir = Some(target.clone());
+                    }
+                }
+                best_effort("saving downloads", s.downloads.save(&s.paths));
+                let count = |n: usize| {
+                    if n == 1 {
+                        "1 download".to_owned()
+                    } else {
+                        format!("{n} downloads")
+                    }
+                };
+                s.toast = Some(if failed.is_empty() {
+                    format!("Moved {} to {}", count(moved.len()), target.display())
+                } else {
+                    format!(
+                        "Moved {}; {} couldn't move ({})",
+                        count(moved.len()),
+                        count(failed.len()),
+                        failed.join(", ")
+                    )
+                });
+            });
+        });
+    }
+
+    fn on_download_event(&mut self, id: &str, event: downloads::Event) {
+        match event {
+            downloads::Event::Progress { done, total } => {
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.done = done;
+                    job.total = total;
+                }
+            }
+            downloads::Event::Finished(record) => {
+                self.jobs.remove(id);
+                self.downloads.pending.remove(id);
+                let name = record.item.name.clone();
+                self.downloads.items.insert(id.to_owned(), *record);
+                if let Err(e) = self.downloads.save(&self.paths) {
+                    self.toast = Some(format!("Downloaded, but the index couldn't be saved: {e}"));
+                } else {
+                    self.toast = Some(format!("“{name}” is available offline"));
+                }
+            }
+            downloads::Event::Failed(e) => {
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.error = Some(e);
+                }
+            }
+            downloads::Event::Cancelled => {
+                self.jobs.remove(id);
+                self.downloads.pending.remove(id);
+                best_effort("saving downloads", self.downloads.save(&self.paths));
+            }
+        }
+    }
+
+    pub fn cancel_download(&mut self, id: &str) {
+        if let Some(job) = self.jobs.get(id) {
+            job.cancel.store(true, Ordering::Relaxed);
+            if !job.is_running() {
+                self.jobs.remove(id);
+            }
+        }
+        // Cancelled for good: it won't come back on the next launch.
+        if self.downloads.pending.remove(id).is_some() {
+            best_effort("saving downloads", self.downloads.save(&self.paths));
+        }
+    }
+
+    pub fn delete_download(&mut self, id: &str) {
+        if self
+            .playing
+            .as_ref()
+            .is_some_and(|np| np.item.id == id && np.local)
+        {
+            self.stop_playback();
+        }
+        if let Err(e) = self.downloads.remove(&self.paths, id) {
+            self.toast = Some(format!("Couldn't delete the file: {e}"));
+        }
+    }
+
+    pub fn can_download(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.can_download)
+    }
+}
+
+/// Polls Quick Connect every two seconds until approved, cancelled, or expired (Jellyfin keeps a
+/// code for ten minutes), then finishes signing in.
+fn poll_quick_connect(
+    handle: AppHandle<App>,
+    paths: Paths,
+    client: Client,
+    info: crate::jellyfin::PublicSystemInfo,
+    secret: String,
+    cancel: Arc<AtomicBool>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("quick-connect".into())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(600);
+            let fail = |msg: String| {
+                handle.update(move |s, _| {
+                    if let SignIn::Code { error, .. } = &mut s.sign_in {
+                        *error = Some(msg);
+                    }
+                });
+            };
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if Instant::now() > deadline {
+                    return fail("This code expired. Go back and start again.".into());
+                }
+                match client.quick_connect_state(&secret) {
+                    Ok(state) if state.authenticated => break,
+                    // Not approved yet, or a blip in the connection: keep waiting.
+                    Ok(_) | Err(ApiError::Unreachable(_)) => {}
+                    Err(e) => return fail(e.to_string()),
+                }
+            }
+            let auth = match client.authenticate_with_quick_connect(&secret) {
+                Ok(a) => a,
+                Err(e) => return fail(e.to_string()),
+            };
+            let can_download = auth
+                .user
+                .policy
+                .as_ref()
+                .is_none_or(|p| p.enable_content_downloading);
+            let server_id = if auth.server_id.is_empty() {
+                info.id.clone()
+            } else {
+                auth.server_id.clone()
+            };
+            let session = Session {
+                server_url: client.base.clone(),
+                server_id,
+                server_name: info.server_name.clone(),
+                user_id: auth.user.id.clone(),
+                user_name: auth.user.name.clone(),
+                can_download,
+                token_fallback: None,
+            };
+            let token = auth.access_token.clone();
+            let save_err = session.clone().save(&paths, &token).err();
+            let signed_in = client.clone().with_session(auth.user.id, token);
+            handle.update(move |s, _| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(e) = save_err {
+                    s.toast = Some(format!("Signed in, but the session couldn't be saved: {e}"));
+                }
+                s.session = Some(session);
+                s.client = Some(signed_in);
+                s.sign_in = SignIn::Server {
+                    checking: false,
+                    error: None,
+                };
+                s.nav = vec![Page::Home];
+                s.refresh();
+            });
+        });
+    best_effort("starting Quick Connect", spawned);
+}
+
+/// Fails unless files can be written in `dir` (making it if needed).
+fn check_writable(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(".jellocal-write-test");
+    std::fs::write(&probe, b"")?;
+    std::fs::remove_file(probe)
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
+    if rune::task::spawn(name, work).is_err() {
+        eprintln!("jellocal: no thread available for {name}");
+    }
+}

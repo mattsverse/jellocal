@@ -1,0 +1,16 @@
+# `lefthook install` once (lefthook comes from mise.toml) to run these before each commit.
+pre-commit:
+  parallel: true
+  commands:
+    fmt:
+      glob: "*.rs"
+      run: cargo fmt --check
+    clippy:
+      glob: "*.{rs,toml}"
+      run: cargo clippy --all-targets --locked -- -D warnings
+
+# Releases are cut by release-please from conventional commits (feat:, fix:, ...).
+commit-msg:
+  commands:
+    conventional:
+      run: cog verify --file {1}
