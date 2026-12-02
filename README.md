@@ -1,0 +1,177 @@
+# Jellocal
+
+A desktop Jellyfin client built with [Rune](https://github.com/anomalyco/rune). Sign in with Quick
+Connect, browse your libraries, stream, and download for offline use. A downloaded item always
+plays from the local file, whether or not the server is reachable.
+
+## Running
+
+```sh
+cargo run --release
+```
+
+Data (session, downloads, artwork) lives in the platform data directory (`~/Library/Application
+Support/jellocal`, `%APPDATA%\jellocal`, `~/.local/share/jellocal`), or in `$JELLOCAL_DATA_DIR`. The
+access token is kept in the OS credential store (Keychain, Credential Manager, Secret Service).
+
+### Platform notes
+
+| | Playback engine | Plays directly | Otherwise |
+|---|---|---|---|
+| macOS | AVFoundation (Rune `Player`) | MP4/MOV, H.264/HEVC | Server transcodes to HLS |
+| Windows | Media Foundation (Rune `Player`) | MP4/MOV/MKV, H.264/HEVC | Server transcodes to MKV (H.264/AAC) |
+| Linux | GStreamer, drawn into a Rune `NativeSurface` | Whatever the installed plugins decode | Server transcodes to MKV |
+
+Rune's player has no Linux backend yet, so Linux uses GStreamer. Building needs its development
+headers, and playback needs the plugin sets:
+
+- Debian/Ubuntu: `apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev`
+- Fedora: `dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel`
+- Arch: `pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav libxkbcommon wayland`
+
+Downloads keep the original file when this platform can open it; otherwise the server converts it
+(MP4 on macOS, MKV elsewhere). A converted download can't resume after an interruption and shows
+no total size, since the server doesn't know the size ahead of time.
+
+Quick Connect must be enabled on the server (Dashboard → General). Downloading respects the
+account's "Allow media downloading" permission.
+
+### Where downloads go
+
+Settings → Downloads picks the folder (the system folder picker; Rune's `native-file-dialog`
+feature). It defaults to `media/` in the data directory. Choosing another folder moves the
+downloads already there in the background (a rename on one disk, a copy across disks), and
+each download remembers its folder: one on a drive that's unplugged is kept, shown as
+unavailable, and plays again once the drive is back.
+
+### Downloads that outlive the app, and watched positions
+
+A download in progress is saved in `downloads.json` and picks up again the next time the app
+reaches the server: an original's download continues from its `.part` file with an HTTP range
+request; a converted one (any quality below Original) starts over, as the server converts it
+afresh. Half-written files nothing will continue are deleted at launch.
+
+Watching a download records the position with the time it changed. When the server can be
+reached (at launch, on Retry, and after watching), each download's position is compared with the
+server's: whichever changed last wins. A newer local one, such as one watched offline, is sent
+with the time it was watched (so Jellyfin shows when it happened, not when it synced); a newer
+server one, watched further on another device, becomes the download's resume point. Finishing it
+marks it played.
+
+### Original downloads on macOS
+
+macOS's player can't open Matroska, so an *Original* download of an `.mkv` is repackaged by the
+server into MP4: H.264 or HEVC video is copied as it is (no quality lost), and only what must
+change (Opus or DTS audio, say) is converted, at a generous bitrate. HEVC copied this way is
+tagged `hev1`, which Apple's players show no picture for, so the app renames that one tag to
+`hvc1` when the download finishes (as `ffmpeg -tag:v hvc1` would). A server's *Internet streaming
+bitrate limit* still applies to these conversions when you reach it remotely; on Windows and
+Linux, Matroska plays directly and the file is downloaded as it is.
+
+### Quality
+
+Streams and downloads each have a quality: Original, or a cap from 1080p at 20 Mbps down to 360p
+at 720 kbps (Settings → Playback, the player's quality button, and the button beside Download).
+A capped stream transcodes only when the source is over the cap; a capped download is always
+converted. Jellyfin sizes transcodes by width, so the cap is sent as a 16:9 width and a height.
+
+## Packaging
+
+Releases follow [Postden](https://github.com/mattsverse/postden)'s scheme, with its scripts.
+
+```sh
+mise run bundle -- --universal   # dist/Jellocal.app for Apple silicon and Intel (ad hoc signed)
+mise run package -- x86_64-unknown-linux-gnu   # dist/jellocal-<v>-<target>.tar.gz, and on Linux .deb/.rpm
+mise run icons                   # re-render assets/icons/icon.svg into the .icns and Linux PNGs
+```
+
+The Info.plist comes from `assets/macos/Info.plist`. It lets media and local-network requests
+through App Transport Security, since Jellyfin servers are often plain `http://` on the LAN.
+CI signs, notarizes and staples the app and its `.dmg` with `scripts/sign-macos.sh`. Linux
+packages (`assets/linux/nfpm.yaml`) depend on GStreamer and its plugins.
+
+## Releases, nightlies and updates
+
+**Stable.** Commit with conventional messages (the lefthook `commit-msg` hook checks them).
+release-please keeps a release PR on `main`; merging it creates a draft release and its tag,
+and `.github/workflows/release.yml` builds every platform from that tag, attaches the assets with
+a `SHA256SUMS`, and publishes the release. A published release's assets never change.
+
+**Nightly.** `.github/workflows/nightly.yml` tags `main` as `v<next patch>-nightly.<commit time>`
+when it has changed since the last nightly and release, builds it the same way as a
+pre-release, and keeps only the newest two nightlies.
+
+**Updates.** Release builds check GitHub's releases every six hours and on demand (Settings →
+Updates), on the **Stable** or **Nightly** track. Nightly also offers the nightlies leading up to
+the next release; going back to Stable from a nightly waits for that release rather than going
+back. The download is checked against the release's `SHA256SUMS`; on macOS the new app must
+also pass `codesign --verify`, Gatekeeper (notarized) and come from the same Developer ID team
+as the running one, then it replaces the `.app` and restarts. Linux and Windows archives replace
+the binary. A `.deb`/`.rpm` install is left to the package manager, and builds from source never
+update.
+
+### One-time repository setup
+
+Repository secrets, the same as Postden's:
+
+- `RELEASE_PLEASE_TOKEN`: a token that can open PRs and create releases (a fine-grained PAT
+  with contents and pull-request write access). Unlike the default token, its PRs and releases
+  trigger the other workflows.
+- `APPLE_CERTIFICATE_P12` (a *Developer ID Application* certificate and key, base64),
+  `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_SPECIFIC_PASSWORD`.
+  Releases need them: macOS updates only install a notarized app from the same team.
+
+## How it's put together
+
+- `src/jellyfin/`: blocking API client, response types, and the per-platform device profile that
+  tells the server what we can decode.
+- `src/store.rs`: session, download index, on-disk layout.
+- `src/downloads.rs`: download worker (`.part` file, range resume, poster kept with the media).
+- `src/artwork.rs`: poster fetch and disk cache (Rune has no native HTTP image loader).
+- `src/player/`: one playback API over Rune's `Player` and the Linux GStreamer backend.
+- `src/updates/`: finding releases on GitHub, versions and tracks, and putting an update in
+  place (ported from Postden's `postden-update`); `src/updater.rs`: the update state the UI shows.
+- `scripts/`: `release.py` (versions and tags), `bundle-macos.sh`, `sign-macos.sh`,
+  `package.sh`, `icons.sh`.
+- `src/app.rs`: state and flows; `src/ui.rs`: views and keys.
+
+## Keys
+
+In the player: Space or K play/pause, ←/→ back 10 s / forward 30 s, ↑/↓ volume, M mute,
+F full screen, Esc close. Elsewhere Esc goes back.
+
+## Linting and formatting
+
+Clippy runs as strict as it's useful to be: `all`, `pedantic`, `nursery` and `cargo` are errors,
+plus a picked set of `restriction` lints (no `unwrap`/`expect`/`panic` outside tests, no bare
+`#[allow]`: exceptions use `#[expect(..., reason = "...")]`). The few lints turned off are listed
+with reasons in `Cargo.toml`. Formatting is rustfmt's default (100 columns).
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings
+lefthook install   # run both before each commit
+```
+
+The GStreamer backend only compiles on Linux, so lint it there too.
+
+## Testing
+
+```sh
+cargo test                                   # unit tests
+eval "$(scripts/test-server.sh)" && cargo test   # plus a live run against a Jellyfin in Docker
+JELLOCAL_TEST_UPDATE_REPOSITORY=mattsverse/postden cargo test live_tests   # the updater, against real releases
+python3 -m unittest discover -s scripts -p 'test_*.py'
+```
+
+The live test signs in with Quick Connect (approving the code as an admin), browses, resolves
+stream URLs, reports playback, downloads every movie, and checks offline detection.
+
+Rune debug builds can be driven headlessly, which is how the UI flows were checked:
+
+```sh
+JELLOCAL_DATA_DIR=/tmp/jl ./target/debug/jellocal --realtime --script flow.json --snap out.png --at 10
+```
+
+Headless runs decode video frames with a still-image generator, which can't open HLS, so a
+transcoded stream only shows in a real window. `cargo run --example play_url -- <url>` plays a
+single URL in a window for that.

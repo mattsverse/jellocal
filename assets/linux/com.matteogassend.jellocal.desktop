@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Jellocal
+GenericName=Media Player
+Comment=Jellyfin client with offline downloads
+Exec=jellocal
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=jellyfin;media;video;movies;tv;offline;
+Icon=com.matteogassend.jellocal

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Jellocal</string>
+  <key>CFBundleDisplayName</key><string>Jellocal</string>
+  <key>CFBundleIdentifier</key><string>com.matteogassend.jellocal</string>
+  <key>CFBundleExecutable</key><string>jellocal</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <!-- Jellyfin servers are often plain http on the local network: let media and local
+       requests through App Transport Security, and say why on the local network prompt. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsForMedia</key><true/>
+    <key>NSAllowsLocalNetworking</key><true/>
+  </dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Jellocal connects to your Jellyfin server on the local network to browse and play your media.</string>
+</dict>
+</plist>

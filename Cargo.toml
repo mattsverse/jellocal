@@ -1,0 +1,139 @@
+[package]
+name = "jellocal"
+version = "0.1.0"
+edition = "2024"
+description = "A Jellyfin client with offline downloads and local-first playback"
+license = "MIT"
+publish = false
+readme = "README.md"
+keywords = ["jellyfin", "media", "player", "offline", "rune"]
+categories = ["multimedia::video", "gui"]
+
+[features]
+# Rune's headless CLI (--snap, --script, --tree) in release builds; debug builds always have it.
+tooling = ["rune/tooling"]
+
+[dependencies]
+# `native-file-dialog`: the folder picker for where downloads go.
+rune = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb", features = ["native-file-dialog"] }
+# The window titlebar band (`shell::WindowTitlebar`), clear of the window's own controls.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+urlencoding = "2"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+# SHA-256 of update downloads (already in the tree through rustls).
+ring = "0.17"
+
+# Rune's player has no Linux backend, so Linux decodes with GStreamer and pushes frames into a
+# Rune `NativeSurface` (see src/player/gst.rs).
+# Update archives: a .tar.gz on Linux, a .zip on Windows (see src/updates/install/archive.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+gstreamer = "0.24"
+gstreamer-app = "0.24"
+gstreamer-video = "0.24"
+
+[target.'cfg(windows)'.dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Windows won't overwrite a running .exe; this moves it aside and deletes it later.
+self-replace = "1.5"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Cargo does not inherit Rune's patches, so they are repeated here at the same rev.
+# When bumping the rev, re-read Rune's root Cargo.toml for the current list.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb" }
+
+# Lints are strict: every Clippy group meant for general use is an error, plus the `restriction`
+# lints that fit this app. (Clippy advises against enabling `restriction` wholesale; several of its
+# lints contradict each other.) Allows below say why each is off.
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "deny", priority = -1 }
+let_underscore_drop = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+
+# restriction, picked
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+as_underscore = "deny"
+clone_on_ref_ptr = "deny"
+dbg_macro = "deny"
+empty_drop = "deny"
+empty_structs_with_brackets = "deny"
+exit = "deny"
+expect_used = "deny"
+filetype_is_file = "deny"
+float_cmp_const = "deny"
+fn_to_numeric_cast_any = "deny"
+format_push_string = "deny"
+get_unwrap = "deny"
+if_then_some_else_none = "deny"
+infinite_loop = "deny"
+lossy_float_literal = "deny"
+map_with_unused_argument_over_ranges = "deny"
+mem_forget = "deny"
+missing_assert_message = "deny"
+mixed_read_write_in_expression = "deny"
+multiple_inherent_impl = "deny"
+mutex_atomic = "deny"
+needless_raw_strings = "deny"
+panic = "deny"
+print_stdout = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_type_annotations = "deny"
+renamed_function_params = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+same_name_method = "deny"
+semicolon_inside_block = "deny"
+str_to_string = "deny"
+string_lit_chars_any = "deny"
+suspicious_xor_used_as_pow = "deny"
+tests_outside_test_module = "deny"
+todo = "deny"
+try_err = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unnecessary_safety_comment = "deny"
+unnecessary_self_imports = "deny"
+unneeded_field_pattern = "deny"
+unreachable = "deny"
+unused_result_ok = "deny"
+unwrap_used = "deny"
+verbose_file_reads = "deny"
+
+# Off, with reasons
+# Rune and gstreamer pull several versions of common crates (windows-sys, bitflags, ...);
+# not ours to fix.
+multiple_crate_versions = "allow"
+# A binary crate: its pub items aren't an API, so `# Errors`/`# Panics` sections add nothing.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# Rune views are long builder chains; splitting them hurts more than it helps.
+too_many_lines = "allow"
+# Pixel/time maths converts between f32, f64, u32 and u64 on purpose, on bounded values.
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"

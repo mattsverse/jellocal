@@ -1,0 +1,3 @@
+# Conventional commits, checked by `cog verify` in the lefthook commit-msg hook.
+# Versions and changelogs are made by release-please, not cocogitto.
+ignore_merge_commits = true

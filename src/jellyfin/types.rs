@@ -1,0 +1,195 @@
+//! The subset of Jellyfin's API shapes this client reads. Jellyfin serialises `PascalCase` and
+//! omits most fields when empty, so everything optional defaults.
+
+use serde::{Deserialize, Serialize};
+
+pub const TICKS_PER_SECOND: f64 = 10_000_000.0;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PublicSystemInfo {
+    pub server_name: String,
+    pub version: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct QuickConnectResult {
+    pub secret: String,
+    pub code: String,
+    pub authenticated: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct AuthenticationResult {
+    pub user: UserDto,
+    pub access_token: String,
+    pub server_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UserDto {
+    pub id: String,
+    pub name: String,
+    pub policy: Option<UserPolicy>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UserPolicy {
+    pub enable_content_downloading: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ItemsResult {
+    pub items: Vec<BaseItem>,
+    pub total_record_count: usize,
+}
+
+/// A library, folder, movie, series, episode, album or track.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct BaseItem {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub collection_type: Option<String>,
+    pub is_folder: bool,
+    pub overview: Option<String>,
+    pub production_year: Option<i32>,
+    pub run_time_ticks: Option<i64>,
+    pub series_name: Option<String>,
+    pub series_id: Option<String>,
+    pub season_name: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub index_number: Option<i32>,
+    pub parent_index_number: Option<i32>,
+    pub media_type: Option<String>,
+    pub container: Option<String>,
+    pub image_tags: std::collections::HashMap<String, String>,
+    pub user_data: Option<UserItemData>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UserItemData {
+    pub playback_position_ticks: i64,
+    pub played: bool,
+    /// When it was last played, in RFC 3339 (absent if never).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_played_date: Option<String>,
+}
+
+impl BaseItem {
+    /// Movies, episodes, music videos, plain videos and audio tracks play; everything else browses.
+    pub fn is_playable(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "Movie" | "Episode" | "Video" | "MusicVideo" | "Audio" | "AudioBook"
+        )
+    }
+
+    pub fn is_audio(&self) -> bool {
+        self.media_type.as_deref() == Some("Audio")
+            || matches!(self.kind.as_str(), "Audio" | "AudioBook")
+    }
+
+    pub fn runtime_seconds(&self) -> Option<f64> {
+        self.run_time_ticks
+            .filter(|t| *t > 0)
+            .map(|t| t as f64 / TICKS_PER_SECOND)
+    }
+
+    pub fn resume_seconds(&self) -> Option<f64> {
+        let ticks = self.user_data.as_ref()?.playback_position_ticks;
+        (ticks > 0).then(|| ticks as f64 / TICKS_PER_SECOND)
+    }
+
+    pub fn primary_image_tag(&self) -> Option<&str> {
+        self.image_tags.get("Primary").map(String::as_str)
+    }
+
+    /// "S1E3 · Name" for episodes, "3. Name" for tracks, the name otherwise.
+    pub fn display_title(&self) -> String {
+        match (
+            self.kind.as_str(),
+            self.parent_index_number,
+            self.index_number,
+        ) {
+            ("Episode", Some(s), Some(e)) => format!("S{s}E{e} · {}", self.name),
+            ("Episode", None, Some(e)) => format!("E{e} · {}", self.name),
+            ("Audio", _, Some(n)) => format!("{n}. {}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// A short secondary line: the series for an episode, the artist for a track, the year.
+    pub fn subtitle(&self) -> Option<String> {
+        match self.kind.as_str() {
+            "Episode" => self.series_name.clone(),
+            "Audio" | "MusicAlbum" => self.album_artist.clone(),
+            _ => self.production_year.map(|y| y.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PlaybackInfoResponse {
+    pub media_sources: Vec<MediaSourceInfo>,
+    pub play_session_id: Option<String>,
+    pub error_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaSourceInfo {
+    pub id: String,
+    pub container: Option<String>,
+    pub size: Option<u64>,
+    pub supports_direct_play: bool,
+    pub supports_direct_stream: bool,
+    pub supports_transcoding: bool,
+    pub transcoding_url: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_an_episode_and_formats_its_title() {
+        let item: BaseItem = serde_json::from_value(serde_json::json!({
+            "Id": "abc", "Name": "Pilot", "Type": "Episode", "IsFolder": false,
+            "IndexNumber": 1, "ParentIndexNumber": 2, "SeriesName": "Show",
+            "RunTimeTicks": 18_000_000_000_i64,
+            "ImageTags": {"Primary": "tag1"},
+            "UserData": {"PlaybackPositionTicks": 600_000_000, "Played": false},
+        }))
+        .unwrap();
+        assert!(item.is_playable());
+        assert!(!item.is_audio());
+        assert_eq!(item.display_title(), "S2E1 · Pilot");
+        assert_eq!(item.subtitle().as_deref(), Some("Show"));
+        assert_eq!(item.runtime_seconds(), Some(1800.0));
+        assert_eq!(item.resume_seconds(), Some(60.0));
+        assert_eq!(item.primary_image_tag(), Some("tag1"));
+    }
+
+    #[test]
+    fn folders_do_not_play() {
+        let item: BaseItem = serde_json::from_value(serde_json::json!({
+            "Id": "x", "Name": "Shows", "Type": "CollectionFolder",
+            "IsFolder": true, "CollectionType": "tvshows",
+        }))
+        .unwrap();
+        assert!(!item.is_playable());
+        assert_eq!(item.collection_type.as_deref(), Some("tvshows"));
+    }
+}

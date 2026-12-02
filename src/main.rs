@@ -1,0 +1,83 @@
+//! Jellocal: a Jellyfin client that downloads media for offline use and plays the local copy
+//! first, with or without the server.
+
+#![forbid(unsafe_code)]
+
+mod app;
+mod artwork;
+mod downloads;
+mod icons;
+mod jellyfin;
+mod mp4;
+mod player;
+mod store;
+mod sync;
+mod ui;
+mod updater;
+mod updates;
+mod util;
+
+#[cfg(test)]
+mod live_tests;
+
+use app::App;
+use rune::{AppSpec, Tx, Waker};
+use std::time::Duration;
+
+const TOAST_SECS: f64 = 5.0;
+
+fn setup(s: &mut App, waker: Waker) {
+    s.setup(waker);
+}
+
+fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = s.poll(tx);
+    match (&s.toast, s.toast_since) {
+        (Some(_), None) => {
+            s.toast_since = Some(now);
+            tx.wake_after(Duration::from_secs_f64(TOAST_SECS));
+        }
+        (Some(_), Some(since)) if now - since >= TOAST_SECS => {
+            s.toast = None;
+            s.toast_since = None;
+            changed = true;
+        }
+        (None, Some(_)) => s.toast_since = None,
+        _ => {}
+    }
+    changed
+}
+
+#[expect(
+    clippy::unreachable,
+    reason = "`App::init` below builds the state; Rune never calls the spec's initializer"
+)]
+fn replaced_by_init() -> App {
+    unreachable!("the state is built by App::init")
+}
+
+fn main() {
+    let spec = AppSpec {
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(ui::on_key),
+        ..AppSpec::new("Jellocal", (1100.0, 720.0), replaced_by_init, ui::view)
+    };
+    // The app draws its own titlebar (ui::TITLEBAR_HEIGHT tall): Rune keeps the window's
+    // controls over it, the traffic lights on macOS and caption buttons on Windows and GNOME.
+    let app = rune::App::new(spec).titlebar(rune::Titlebar::new(ui::TITLEBAR_HEIGHT));
+    let handle = app.handle();
+    jellyfin::warm_hostname();
+    let paths = store::Paths::from_env();
+    let ready = handle.clone();
+    app.media_keys()
+        .init(move || App::new(paths, handle))
+        .on_ready(move |_| {
+            ready.update(|s, _| {
+                s.resume_session();
+                s.clean_up_partials();
+                s.schedule_update_check(Duration::from_secs(5));
+            });
+        })
+        .run();
+}
