@@ -123,6 +123,30 @@ pub fn normalize_server_url(input: &str) -> Option<String> {
     Some(url)
 }
 
+/// What [`Client::open`] got back.
+pub enum Opened {
+    Body(Stream),
+    /// The range asked for starts at or past the end (HTTP 416): there's nothing more to read.
+    /// `total` is the file's size, when the server says.
+    PastEnd {
+        total: Option<u64>,
+    },
+}
+
+pub struct Stream {
+    pub reader: Box<dyn Read + Send>,
+    /// Whether this is the rest of the file from the asked-for byte (HTTP 206), not all of it.
+    pub partial: bool,
+    /// The whole file's size, as this response gives it (not what the library has on record,
+    /// which can be stale).
+    pub total: Option<u64>,
+}
+
+/// The complete length in a `Content-Range` header: `bytes 0-99/1000` or `bytes */1000`.
+fn content_range_total(header: &str) -> Option<u64> {
+    header.rsplit_once('/')?.1.trim().parse().ok()
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub base: String,
@@ -600,22 +624,50 @@ impl Client {
 
     /// Opens a streaming GET (downloads, images). Returns the body reader, its length when
     /// known, and whether the server answered a range request.
-    pub fn open(
-        &self,
-        url: &str,
-        range_from: Option<u64>,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
+    /// Opens `url` for reading, from byte `range_from` when given (and the server honours it).
+    pub fn open(&self, url: &str, range_from: Option<u64>) -> ApiResult<Opened> {
+        let from = range_from.filter(|f| *f > 0);
         let mut req = self
             .stream_agent
             .get(url)
             .header("Authorization", self.auth_header());
-        if let Some(from) = range_from.filter(|f| *f > 0) {
+        if let Some(from) = from {
             req = req.header("Range", format!("bytes={from}-"));
         }
-        let resp = req.call()?;
-        let partial = resp.status().as_u16() == 206;
-        let len = resp.body().content_length();
-        Ok((Box::new(resp.into_body().into_reader()), len, partial))
+        // Statuses are checked here, as a 416's `Content-Range` says how big the file is.
+        let resp = req.config().http_status_as_error(false).build().call()?;
+        let status = resp.status().as_u16();
+        let range_total = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(content_range_total);
+        match status {
+            416 if from.is_some() => Ok(Opened::PastEnd { total: range_total }),
+            200..=299 => {
+                let partial = status == 206;
+                let len = resp.body().content_length();
+                let total = if partial {
+                    range_total.or_else(|| len.zip(from).map(|(l, f)| l + f))
+                } else {
+                    len
+                };
+                Ok(Opened::Body(Stream {
+                    reader: Box::new(resp.into_body().into_reader()),
+                    partial,
+                    total,
+                }))
+            }
+            code => Err(ureq::Error::StatusCode(code).into()),
+        }
+    }
+
+    /// [`Client::open`], for a whole file: no range, so never [`Opened::PastEnd`].
+    pub fn open_body(&self, url: &str) -> ApiResult<Stream> {
+        match self.open(url, None)? {
+            Opened::Body(stream) => Ok(stream),
+            Opened::PastEnd { .. } => Err(ApiError::Status(416)),
+        }
     }
 
     pub fn image_url(&self, item_id: &str, tag: &str, max_height: u32) -> String {
@@ -728,6 +780,17 @@ fn lookup_hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_total_from_content_range() {
+        assert_eq!(content_range_total("bytes 0-99/1000"), Some(1000));
+        assert_eq!(
+            content_range_total("bytes */1881119857"),
+            Some(1_881_119_857)
+        );
+        assert_eq!(content_range_total("bytes 0-99/*"), None);
+        assert_eq!(content_range_total("garbage"), None);
+    }
 
     #[test]
     fn normalizes_server_urls() {

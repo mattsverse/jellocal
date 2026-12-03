@@ -6,7 +6,7 @@
 //! with an HTTP range request; a server-converted one starts over.
 
 use crate::artwork;
-use crate::jellyfin::{BaseItem, Client, Quality};
+use crate::jellyfin::{BaseItem, Client, Opened, Quality, Stream};
 use crate::store::{DownloadRecord, Paths, now_secs};
 use crate::util::best_effort;
 use std::io::{Read, Write};
@@ -106,32 +106,32 @@ fn download(
     } else {
         std::fs::metadata(&part).map_or(0, |m| m.len())
     };
-    // A `.part` as long as the file (or longer) has nothing left to fetch, and asking for the
-    // bytes after its end gets HTTP 416. A whole one only needs its rename; anything else is
-    // stale (the file changed on the server), so it starts over.
-    if let Some(size) = expected.filter(|&size| existing > 0 && existing >= size) {
-        if existing == size {
-            return finish(req, &part, &final_path, &ext, size).map(Some);
+    // The size the server sends is what counts: the library's record of it (`expected`) can be
+    // off by a few bytes, or more when the file has changed since the last scan.
+    let stream = match client
+        .open(&url, Some(existing))
+        .map_err(|e| e.to_string())?
+    {
+        Opened::Body(stream) => stream,
+        // Nothing past the `.part`'s end: it's the whole file, and only needs its rename.
+        Opened::PastEnd { total } if total.is_none_or(|t| t == existing) => {
+            return finish(req, &part, &final_path, &ext, existing).map(Some);
         }
-        best_effort(
-            "removing a stale partial download",
-            std::fs::remove_file(&part),
-        );
-        existing = 0;
-    }
-    let opened = match client.open(&url, Some(existing)) {
-        // The server's file no longer matches the `.part`: start again from the top.
-        Err(crate::jellyfin::ApiError::Status(416)) if existing > 0 => {
+        // Longer than the file: it's stale (the file changed on the server), so start over.
+        Opened::PastEnd { .. } => {
             best_effort(
                 "removing a stale partial download",
                 std::fs::remove_file(&part),
             );
             existing = 0;
-            client.open(&url, None)
+            client.open_body(&url).map_err(|e| e.to_string())?
         }
-        other => other,
     };
-    let (reader, len, partial) = opened.map_err(|e| e.to_string())?;
+    let Stream {
+        reader,
+        partial,
+        total: sent_total,
+    } = stream;
     let resuming = partial && existing > 0;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -141,7 +141,8 @@ fn download(
         .open(&part)
         .map_err(|e| e.to_string())?;
     let mut done = if resuming { existing } else { 0 };
-    let total = expected.or_else(|| len.map(|l| l + done));
+    // For the progress bar, the library's record will do when the response gives no size.
+    let total = sent_total.or(expected);
     emit(Event::Progress { done, total });
 
     let mut reader = reader;
@@ -171,7 +172,9 @@ fn download(
     }
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
-    if let Some(total) = total.filter(|_| !converted)
+    // Whether it all arrived, though, only the response can say. (A converted file's size is
+    // never known ahead.)
+    if let Some(total) = sent_total.filter(|_| !converted)
         && done < total
     {
         return Err(format!(

@@ -69,9 +69,10 @@ impl Artwork {
 
 /// Fetches `url` into `target` synchronously (also used to keep a download's poster).
 pub fn fetch(client: &Client, url: &str, target: &std::path::Path) -> Result<(), String> {
-    let (reader, _, _) = client.open(url, None).map_err(|e| e.to_string())?;
+    let stream = client.open_body(url).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    reader
+    stream
+        .reader
         .take(MAX_IMAGE_BYTES)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
