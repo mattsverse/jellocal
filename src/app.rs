@@ -6,7 +6,7 @@
 use crate::artwork::Artwork;
 use crate::downloads::{self, Job};
 use crate::jellyfin::{ApiError, BaseItem, Client, Quality, StreamChoice, normalize_server_url};
-use crate::player::{MediaPlayer, Source, Status};
+use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
 use crate::store::{
     self, DownloadIndex, DownloadRecord, Paths, PendingDownload, Session, Settings,
 };
@@ -53,11 +53,19 @@ pub struct Folder {
     pub loading_more: bool,
 }
 
-/// Which quality the open quality list sets.
+/// Which quality a quality list sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityMenu {
     Stream,
     Download,
+}
+
+/// A list open over the button that opened it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Quality(QualityMenu),
+    /// The player's speeds.
+    Speed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +108,8 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
+    /// The speed it plays at.
+    pub speed: Speed,
     pub last_report: f64,
     pub last_time: f64,
     pub last_status: Option<Status>,
@@ -150,8 +160,8 @@ pub struct App {
     /// Playback volume, 0 to 1, kept from one item to the next.
     pub volume: f32,
     pub updater: Updater,
-    /// The quality list open over the player's or a download's quality button.
-    pub quality_menu: Option<QualityMenu>,
+    /// The list open over the player's quality or speed button, or a download's quality button.
+    pub menu: Option<Menu>,
     pub settings: Settings,
     pub toast_since: Option<f64>,
     /// The folder existing downloads are moving to, while they move.
@@ -200,7 +210,7 @@ impl App {
             scrub_width: 1.0,
             volume: 1.0,
             updater: Updater::new(),
-            quality_menu: None,
+            menu: None,
             full_screen: Cell::new(false),
             settings: Settings::load(&paths),
             toast_since: None,
@@ -304,28 +314,28 @@ impl App {
     /// Sets the quality remote streams play at, and replays the stream on screen at it from
     /// where it is now. A local copy keeps playing as it is.
     pub fn set_stream_quality(&mut self, quality: Quality) {
-        self.quality_menu = None;
+        self.menu = None;
         if quality == self.settings.stream_quality {
             return;
         }
         self.settings.stream_quality = quality;
         best_effort("saving settings", self.settings.save(&self.paths));
         if let Some(np) = self.playing.as_ref().filter(|np| !np.local) {
-            let (item, at) = (np.item.clone(), np.player.time());
+            let (item, at, speed) = (np.item.clone(), np.player.time(), np.speed);
             np.player.pause();
-            self.open_stream(item, Some(at));
+            self.open_stream(item, Some(at), speed);
         }
     }
 
     /// Sets the quality new downloads are made at.
     pub fn set_download_quality(&mut self, quality: Quality) {
-        self.quality_menu = None;
+        self.menu = None;
         self.settings.download_quality = quality;
         best_effort("saving settings", self.settings.save(&self.paths));
     }
 
-    pub fn toggle_quality_menu(&mut self, menu: QualityMenu) {
-        self.quality_menu = if self.quality_menu == Some(menu) {
+    pub fn toggle_menu(&mut self, menu: Menu) {
+        self.menu = if self.menu == Some(menu) {
             None
         } else {
             Some(menu)
@@ -799,6 +809,7 @@ impl App {
     pub fn play(&mut self, item: &BaseItem) {
         let item = self.best_item(item);
         let waker = self.waker.clone();
+        let speed = self.starting_speed(&item);
         if let Some(path) = self.downloads.local_path(&self.paths, &item.id) {
             let start = self
                 .downloads
@@ -814,14 +825,24 @@ impl App {
                 play_session_id: String::new(),
                 method: "DirectPlay",
             });
-            self.start_playing(item, player, choice, true, start);
+            self.start_playing(item, player, choice, true, start, speed);
             return;
         }
-        self.open_stream(item, None);
+        self.open_stream(item, None, speed);
     }
 
-    /// Streams `item` at the chosen quality from `start` (or where the server says it was left).
-    fn open_stream(&mut self, item: BaseItem, start: Option<f64>) {
+    /// The speed `item` starts at (see `Settings::starting_speed`).
+    fn starting_speed(&self, item: &BaseItem) -> Speed {
+        if SPEED_SUPPORTED {
+            self.settings.starting_speed(item.is_audio())
+        } else {
+            Speed::NORMAL
+        }
+    }
+
+    /// Streams `item` at the chosen quality and `speed`, from `start` (or where the server says
+    /// it was left).
+    fn open_stream(&mut self, item: BaseItem, start: Option<f64>, speed: Speed) {
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             self.toast = Some("This isn't downloaded, and the server can't be reached.".into());
             return;
@@ -850,7 +871,7 @@ impl App {
                             start,
                             s.waker.clone(),
                         );
-                        s.start_playing(item, player, Some(choice), false, start);
+                        s.start_playing(item, player, Some(choice), false, start, speed);
                     }
                     Err(e) => s.on_api_error(e),
                 }
@@ -865,9 +886,13 @@ impl App {
         choice: Option<StreamChoice>,
         local: bool,
         start: f64,
+        speed: Speed,
     ) {
         self.stop_playback();
         player.set_volume(self.volume);
+        if speed != Speed::NORMAL {
+            player.set_speed(speed);
+        }
         if let (Some(client), Some(choice)) = (
             self.client.clone().filter(|_| self.is_online()),
             choice.clone(),
@@ -886,6 +911,7 @@ impl App {
             choice,
             local,
             scrub: None,
+            speed,
             last_report: start,
             last_time: start,
             last_status: None,
@@ -911,6 +937,35 @@ impl App {
             if self.volume > 0.0 && np.player.muted() {
                 np.player.set_muted(false);
             }
+        }
+    }
+
+    /// Plays at `speed`. For audio it's kept for later items too (see `starting_speed`).
+    pub fn set_speed(&mut self, speed: Speed) {
+        self.menu = None;
+        let Some(np) = self.playing.as_mut().filter(|_| SPEED_SUPPORTED) else {
+            return;
+        };
+        if speed == np.speed {
+            return;
+        }
+        np.speed = speed;
+        np.player.set_speed(speed);
+        if np.player.is_audio() && self.settings.audio_speed != speed {
+            self.settings.audio_speed = speed;
+            best_effort("saving settings", self.settings.save(&self.paths));
+        }
+    }
+
+    /// One step faster (`up`) or slower than now.
+    pub fn step_speed(&mut self, up: bool) {
+        if let Some(np) = &self.playing {
+            let speed = if up {
+                np.speed.faster()
+            } else {
+                np.speed.slower()
+            };
+            self.set_speed(speed);
         }
     }
 
@@ -985,7 +1040,7 @@ impl App {
             self.keep_awake = playing_now;
             tx.set_keep_awake(playing_now);
         }
-        let menu_open = self.quality_menu.is_some();
+        let menu_open = self.menu.is_some();
         let Some(np) = self.playing.as_mut() else {
             return false;
         };
@@ -1009,7 +1064,7 @@ impl App {
             tx.wake_after(Duration::from_millis(250));
         }
         if online
-            && (time - np.last_report).abs() >= PROGRESS_REPORT_SECS
+            && progress_due(time, np.last_report, np.speed)
             && let (Some(client), Some(choice)) = (client, np.choice.clone())
         {
             np.last_report = time;
@@ -1504,8 +1559,31 @@ fn remove_partials(dir: &std::path::Path, id: &str) {
     }
 }
 
+/// Whether the server should hear the position again: every [`PROGRESS_REPORT_SECS`] of real
+/// time (so every twenty seconds of the media at 2×), or after a seek of that much.
+fn progress_due(time: f64, last_report: f64, speed: Speed) -> bool {
+    (time - last_report).abs() >= PROGRESS_REPORT_SECS * f64::from(speed.factor())
+}
+
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
     if rune::task::spawn(name, work).is_err() {
         eprintln!("jellocal: no thread available for {name}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Speed, progress_due};
+
+    #[test]
+    fn progress_reports_keep_a_real_time_pace() {
+        assert!(progress_due(10.0, 0.0, Speed::NORMAL), "10 s at 1×");
+        assert!(!progress_due(10.0, 0.0, Speed::from(200)), "only 5 s at 2×");
+        assert!(progress_due(20.0, 0.0, Speed::from(200)), "10 s at 2×");
+        assert!(progress_due(5.0, 0.0, Speed::from(50)), "10 s at 0.5×");
+        assert!(
+            progress_due(0.0, 300.0, Speed::from(200)),
+            "a seek back reports"
+        );
     }
 }

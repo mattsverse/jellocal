@@ -68,6 +68,16 @@ tagged `hev1`, which Apple's players show no picture for, so the app renames tha
 bitrate limit* still applies to these conversions when you reach it remotely; on Windows and
 Linux, Matroska plays directly and the file is downloaded as it is.
 
+### Speed
+
+The player's speed button (and < / >) plays from 0.5× to 2× in quarter steps, keeping the
+pitch: `AVFoundation` stretches the sound on macOS, and `GStreamer`'s `scaletempo` (in the good
+plugins) on Linux. Audio keeps its speed from one item to the next, and across restarts, since
+audiobooks and podcasts are usually all heard at one speed; video starts at 1× each time, as a
+speed picked for one lecture rarely suits the next film. The position, the scrub bar and the
+progress the server sees stay in the media's own time. Windows has no speed control: Rune's
+Media Foundation player plays sound only at 1×, so anything faster or slower would be silent.
+
 ### Quality
 
 Streams and downloads each have a quality: Original, or a cap from 1080p at 20 Mbps down to 360p
@@ -138,7 +148,7 @@ Repository secrets, the same as Postden's:
 ## Keys
 
 In the player: Space or K play/pause, ←/→ back 10 s / forward 30 s, ↑/↓ volume, M mute,
-F full screen, Esc close. Elsewhere Esc goes back.
+< / > slower / faster, F full screen, Esc close. Elsewhere Esc goes back.
 
 ## Linting and formatting
 

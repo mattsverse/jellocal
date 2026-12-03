@@ -4,8 +4,16 @@
 
 #[cfg(target_os = "linux")]
 mod gst;
+mod speed;
+
+pub use speed::Speed;
 
 use rune::{El, SurfaceFit, Waker};
+
+/// Whether this platform's engine can change the playback speed. Rune's Windows backend plays
+/// sound only at 1× (its audio output stops whenever the clock runs at any other rate), so a
+/// faster or slower item would play silently there; the control is left out instead.
+pub const SPEED_SUPPORTED: bool = cfg!(not(windows));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -125,6 +133,14 @@ impl MediaPlayer {
     }
     pub fn set_muted(&self, m: bool) {
         self.inner.set_muted(m);
+    }
+    /// Plays at `speed` from now on, keeping the pitch: `AVFoundation` and `GStreamer`'s
+    /// `scaletempo` stretch the sound rather than resample it. Positions and the duration stay in
+    /// the media's own seconds. Does nothing where [`SPEED_SUPPORTED`] is false.
+    pub fn set_speed(&self, speed: Speed) {
+        if SPEED_SUPPORTED {
+            self.inner.set_rate(speed.factor());
+        }
     }
 
     /// Draws the video into `el`.
