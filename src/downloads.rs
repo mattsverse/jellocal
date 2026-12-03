@@ -6,7 +6,7 @@
 //! with an HTTP range request; a server-converted one starts over.
 
 use crate::artwork;
-use crate::jellyfin::{BaseItem, Client, MediaSourceInfo, Opened, Quality, Stream};
+use crate::jellyfin::{BaseItem, Client, Markers, MediaSourceInfo, Opened, Quality, Stream};
 use crate::store::{DownloadRecord, Paths, now_secs};
 use crate::subtitles::{self, Track};
 use crate::util::best_effort;
@@ -285,11 +285,22 @@ fn finish(
 
     let subtitles = source.map_or_default(|source| save_subtitles(client, dir, &item.id, source));
 
+    // Chapters and skippable segments, so they work offline too. Without them (an older server,
+    // a blip) the download still plays; the player fills them in the next time it's online.
+    let markers = client.markers(&item.id).unwrap_or_else(|e| {
+        eprintln!("jellocal: fetching chapters and segments failed: {e}");
+        Markers::default()
+    });
+    let mut item = BaseItem {
+        media_sources: kept,
+        ..item.clone()
+    };
+    if !markers.chapters.is_empty() {
+        item.chapters = markers.chapters;
+    }
+
     Ok(DownloadRecord {
-        item: BaseItem {
-            media_sources: kept,
-            ..item.clone()
-        },
+        segments: markers.segments,
         server_id: server_id.to_owned(),
         file: final_path
             .file_name()
@@ -311,6 +322,7 @@ fn finish(
         pending_sync: false,
         audio,
         subtitles,
+        item,
     })
 }
 

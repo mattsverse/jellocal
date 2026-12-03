@@ -78,6 +78,16 @@ speed picked for one lecture rarely suits the next film. The position, the scrub
 progress the server sees stay in the media's own time. Windows has no speed control: Rune's Media
 Foundation player plays sound only at 1×, so anything faster or slower would be silent.
 
+### Chapters, intros and credits
+
+An item's chapters show as marks on the scrub bar and in the player's chapter list. On Jellyfin
+10.10 and later, media segments (intros, recaps, credits, previews and commercials, as a plugin
+such as Intro Skipper marks them) bring up a "Skip intro" (etc.) button while playback is inside
+one; Settings → Intros and credits sets each kind to show the button, skip by itself, or do
+nothing. Older servers have no segments, and everything else works as before. Both are saved
+with a download, so they work offline; a download made before this is filled in the next time
+it plays with the server reachable.
+
 ### Quality
 
 Streams and downloads each have a quality: Original, or a cap from 1080p at 20 Mbps down to 360p
@@ -174,8 +184,9 @@ Repository secrets, the same as Postden's:
 
 ## Keys
 
-In the player: Space or K play/pause, ←/→ back 10 s / forward 30 s, ↑/↓ volume, M mute,
-< / > slower / faster, F full screen, Esc close. Elsewhere Esc goes back.
+In the player: Space or K play/pause, ←/→ back 10 s / forward 30 s, Shift+←/→ or Page Up/Down
+previous/next chapter, ↑/↓ volume, M mute, < / > slower / faster, F full screen, Esc close.
+Elsewhere Esc goes back.
 
 ## Linting and formatting
 

@@ -4,11 +4,12 @@
 //! Network work runs off the UI thread and lands back through `AppHandle::update`.
 
 use crate::artwork::Artwork;
+use crate::chapters::{self, Chapter, SegmentAction};
 use crate::downloads::{self, Job};
 use crate::jellyfin::audio::{self, AudioTrack};
 use crate::jellyfin::{
-    ApiError, BaseItem, Client, MediaSourceInfo, Quality, StreamChoice, Tracks,
-    normalize_server_url, profile,
+    ApiError, BaseItem, Client, Markers, MediaSegment, MediaSourceInfo, Quality, SegmentKind,
+    StreamChoice, Tracks, normalize_server_url, profile,
 };
 use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
 use crate::store::{
@@ -183,6 +184,25 @@ pub struct NowPlaying {
     /// When the pointer last moved over the player or a key was pressed.
     pub active_at: Instant,
     pub subtitles: Subtitles,
+    /// Its intros, credits and the like (its chapters are in `item`).
+    pub segments: Vec<MediaSegment>,
+    /// The segments (by index) skipped by themselves already, which aren't skipped again.
+    pub auto_skipped: Vec<usize>,
+    /// The segment playback was in at the last poll, to redraw as it enters or leaves one.
+    pub last_segment: Option<usize>,
+    /// Whether the chapter list is open.
+    pub chapters_menu: bool,
+}
+
+impl NowPlaying {
+    /// The item's chapters, in order, as far as its length.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        let duration = self
+            .player
+            .duration()
+            .or_else(|| self.item.runtime_seconds());
+        chapters::chapters(&self.item.chapters, duration)
+    }
 }
 
 pub struct App {
@@ -1238,6 +1258,15 @@ impl App {
         if speed != Speed::NORMAL {
             player.set_speed(speed);
         }
+        // A download's segments play straight away; the server's (and its chapters) follow.
+        let segments = if local {
+            self.downloads
+                .get(&item.id)
+                .map_or_else(Vec::new, |r| r.segments.clone())
+        } else {
+            Vec::new()
+        };
+        self.load_markers(&item.id);
         if let (Some(client), Some(choice)) = (
             self.client.clone().filter(|_| self.is_online()),
             choice.clone(),
@@ -1264,8 +1293,94 @@ impl App {
             controls: true,
             active_at: Instant::now(),
             subtitles,
+            segments,
+            auto_skipped: Vec::new(),
+            last_segment: None,
+            chapters_menu: false,
         });
         self.load_cues();
+    }
+
+    /// Fetches the chapters and segments of `item_id` for the player, when online, and keeps them
+    /// with its download (one from before they were saved, or since changed on the server).
+    fn load_markers(&self, item_id: &str) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        let handle = self.handle.clone();
+        let id = item_id.to_owned();
+        spawn("markers", move || {
+            let markers = match client.markers(&id) {
+                Ok(m) => m,
+                Err(e) => return eprintln!("jellocal: fetching chapters and segments failed: {e}"),
+            };
+            handle.update(move |s, _| s.on_markers(&id, markers));
+        });
+    }
+
+    fn on_markers(&mut self, id: &str, markers: Markers) {
+        if let Some(np) = self.playing.as_mut().filter(|np| np.item.id == id) {
+            if np.segments != markers.segments {
+                // Indices into the old list mean nothing in the new one.
+                np.auto_skipped.clear();
+                np.last_segment = None;
+                np.segments.clone_from(&markers.segments);
+            }
+            if !markers.chapters.is_empty() {
+                np.item.chapters.clone_from(&markers.chapters);
+            }
+        }
+        if let Some(rec) = self.downloads.items.get_mut(id) {
+            let chapters = !markers.chapters.is_empty() && rec.item.chapters != markers.chapters;
+            if chapters || rec.segments != markers.segments {
+                if chapters {
+                    rec.item.chapters = markers.chapters;
+                }
+                rec.segments = markers.segments;
+                best_effort("saving downloads", self.downloads.save(&self.paths));
+            }
+        }
+    }
+
+    /// Jumps past the intro, credits or other segment the skip button is showing for.
+    pub fn skip_segment(&self) {
+        let Some(np) = self.playing.as_ref() else {
+            return;
+        };
+        if let Some(segment) = chapters::button(&np.segments, self.settings.skip, np.player.time())
+        {
+            np.player.seek(segment.end_seconds());
+        }
+    }
+
+    /// Goes to the next chapter, or back to this one's start (the one before's, near it).
+    pub fn step_chapter(&self, forward: bool) {
+        let Some(np) = self.playing.as_ref() else {
+            return;
+        };
+        let list = np.chapters();
+        let time = np.player.time();
+        let target = if forward {
+            chapters::next_start(&list, time)
+        } else {
+            chapters::previous_start(&list, time)
+        };
+        if let Some(target) = target {
+            np.player.seek(target);
+        }
+    }
+
+    /// Plays from `seconds` (a chapter picked from the list).
+    pub fn jump_to(&mut self, seconds: f64) {
+        if let Some(np) = self.playing.as_mut() {
+            np.chapters_menu = false;
+            np.player.seek(seconds);
+        }
+    }
+
+    pub fn set_segment_action(&mut self, kind: SegmentKind, action: SegmentAction) {
+        self.settings.skip.set(kind, action);
+        best_effort("saving settings", self.settings.save(&self.paths));
     }
 
     /// Brings the player's controls back (pointer moved, key pressed) and restarts their timer.
@@ -1416,6 +1531,7 @@ impl App {
         }
         let menu_open = self.menu.is_some();
         self.settle_asked_speed();
+        let skip = self.settings.skip;
         let Some(np) = self.playing.as_mut() else {
             return false;
         };
@@ -1424,7 +1540,7 @@ impl App {
         // Fade the controls out once nothing has happened for a while, unless something needs
         // them: a pause, an open menu, a drag along the scrub bar.
         let idle = np.active_at.elapsed() >= CONTROLS_IDLE;
-        let busy = !np.player.is_playing() || menu_open || np.scrub.is_some();
+        let busy = !np.player.is_playing() || menu_open || np.chapters_menu || np.scrub.is_some();
         let hide = np.controls && idle && !busy;
         let reveal = !np.controls && busy;
         if hide || reveal {
@@ -1448,6 +1564,17 @@ impl App {
                 .map_or(0.25, |at| (at - time).clamp(0.02, 0.25));
             tx.wake_after(Duration::from_secs_f64(until_cue));
         }
+        // Segments set to skip by themselves, once each, and only once playback is under way (a
+        // loading player's time is not yet where it will start).
+        if status == Status::Playing
+            && np.scrub.is_none()
+            && let Some((index, to)) =
+                chapters::auto_skip(&np.segments, skip, time, &np.auto_skipped)
+        {
+            np.auto_skipped.push(index);
+            np.player.seek(to);
+        }
+        let segment = chapters::active(&np.segments, time);
         if online
             && progress_due(time, np.last_report, np.player.speed())
             && let (Some(client), Some(choice)) = (client, np.choice.clone())
@@ -1466,11 +1593,13 @@ impl App {
         let changed = hide
             || reveal
             || line_changed
+            || segment != np.last_segment
             || time as i64 != np.last_time as i64
             || np.last_status.as_ref() != Some(&status);
         if changed {
             np.last_time = time;
             np.last_status = Some(status);
+            np.last_segment = segment;
         }
         changed
     }

@@ -5,6 +5,7 @@
 
 mod app;
 mod artwork;
+mod chapters;
 mod downloads;
 mod icons;
 mod jellyfin;

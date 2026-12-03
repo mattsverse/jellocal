@@ -77,6 +77,69 @@ pub struct BaseItem {
     /// Asked for on an item's details (`fields=MediaSources`): its files and their streams.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub media_sources: Vec<MediaSourceInfo>,
+    /// Chapter starts, in the order the server lists them (only `/Items/{id}` sends these).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<ChapterInfo>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ChapterInfo {
+    pub start_position_ticks: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChapterInfo {
+    pub fn start_seconds(&self) -> f64 {
+        self.start_position_ticks.max(0) as f64 / TICKS_PER_SECOND
+    }
+}
+
+/// What a media segment (Jellyfin 10.10+) covers. Types this client doesn't know are `Unknown`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub enum SegmentKind {
+    Commercial,
+    Preview,
+    Recap,
+    Outro,
+    Intro,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// A stretch of an item to skip: an intro, the credits, a recap.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaSegment {
+    #[serde(rename = "Type")]
+    pub kind: SegmentKind,
+    pub start_ticks: i64,
+    pub end_ticks: i64,
+}
+
+impl MediaSegment {
+    pub fn start_seconds(&self) -> f64 {
+        self.start_ticks.max(0) as f64 / TICKS_PER_SECOND
+    }
+
+    pub fn end_seconds(&self) -> f64 {
+        self.end_ticks.max(0) as f64 / TICKS_PER_SECOND
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaSegmentsResult {
+    pub items: Vec<MediaSegment>,
+}
+
+/// An item's chapters and media segments, as the server has them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Markers {
+    pub chapters: Vec<ChapterInfo>,
+    pub segments: Vec<MediaSegment>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -274,6 +337,43 @@ mod tests {
         assert_eq!(item.runtime_seconds(), Some(1800.0));
         assert_eq!(item.resume_seconds(), Some(60.0));
         assert_eq!(item.primary_image_tag(), Some("tag1"));
+    }
+
+    #[test]
+    fn parses_chapters_and_segments() {
+        let item: BaseItem = serde_json::from_value(serde_json::json!({
+            "Id": "e", "Type": "Episode",
+            "Chapters": [
+                {"StartPositionTicks": 0, "Name": "Opening", "ImageTag": "x"},
+                {"StartPositionTicks": 900_000_000},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(item.chapters.len(), 2);
+        assert_eq!(item.chapters[0].name.as_deref(), Some("Opening"));
+        assert!((item.chapters[1].start_seconds() - 90.0).abs() < 1e-9);
+
+        let segments: MediaSegmentsResult = serde_json::from_value(serde_json::json!({
+            "Items": [
+                {"Id": "1", "ItemId": "e", "Type": "Intro", "StartTicks": 10_000_000, "EndTicks": 900_000_000},
+                {"Id": "2", "ItemId": "e", "Type": "SomethingNew", "StartTicks": 0, "EndTicks": 1},
+            ],
+            "TotalRecordCount": 2,
+        }))
+        .unwrap();
+        assert_eq!(segments.items[0].kind, SegmentKind::Intro);
+        assert!((segments.items[0].end_seconds() - 90.0).abs() < 1e-9);
+        assert_eq!(
+            segments.items[1].kind,
+            SegmentKind::Unknown,
+            "a type from a newer server isn't an error"
+        );
+    }
+
+    #[test]
+    fn an_item_without_chapters_saves_as_before() {
+        let json = serde_json::to_value(BaseItem::default()).unwrap();
+        assert!(json.get("Chapters").is_none());
     }
 
     #[test]
