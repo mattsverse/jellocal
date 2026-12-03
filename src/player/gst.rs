@@ -342,8 +342,10 @@ impl GstPlayer {
         })
     }
 
+    /// Where playback is; while a seek (a speed change's too) lands, where that seek went.
     pub fn time(&self) -> f64 {
-        self.position().unwrap_or(0.0)
+        self.position()
+            .unwrap_or_else(|| lock(&self.shared.playback).last_seek)
     }
 
     /// The position, when the pipeline can say (not while a seek lands).
@@ -676,6 +678,11 @@ mod tests {
         // Two speed changes in quick succession, the second before the first lands.
         let before = player.time();
         player.set_rate(1.25);
+        let landing = player.time();
+        assert!(
+            (before..=before + 0.5).contains(&landing),
+            "the time holds at {before} while the speed change lands, not {landing}"
+        );
         player.set_rate(1.5);
         std::thread::sleep(Duration::from_millis(300));
         let at = player.time();
