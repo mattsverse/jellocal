@@ -108,8 +108,6 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
-    /// The speed it plays at.
-    pub speed: Speed,
     pub last_report: f64,
     pub last_time: f64,
     pub last_status: Option<Status>,
@@ -321,7 +319,7 @@ impl App {
         self.settings.stream_quality = quality;
         best_effort("saving settings", self.settings.save(&self.paths));
         if let Some(np) = self.playing.as_ref().filter(|np| !np.local) {
-            let (item, at, speed) = (np.item.clone(), np.player.time(), np.speed);
+            let (item, at, speed) = (np.item.clone(), np.player.time(), np.player.speed());
             np.player.pause();
             self.open_stream(item, Some(at), speed);
         }
@@ -865,6 +863,13 @@ impl App {
                 match res {
                     Ok(choice) => {
                         let start = start.or_else(|| item.resume_seconds()).unwrap_or(0.0);
+                        // Reopening what plays (at another quality): at the speed it has now,
+                        // which may have changed while this stream was found.
+                        let speed = s
+                            .playing
+                            .as_ref()
+                            .filter(|np| np.item.id == item.id)
+                            .map_or(speed, |np| np.player.speed());
                         let player = MediaPlayer::open(
                             &Source::Url(choice.url.clone()),
                             item.is_audio(),
@@ -911,7 +916,6 @@ impl App {
             choice,
             local,
             scrub: None,
-            speed,
             last_report: start,
             last_time: start,
             last_status: None,
@@ -943,14 +947,16 @@ impl App {
     /// Plays at `speed`. For audio it's kept for later items too (see `starting_speed`).
     pub fn set_speed(&mut self, speed: Speed) {
         self.menu = None;
-        let Some(np) = self.playing.as_mut().filter(|_| SPEED_SUPPORTED) else {
+        let Some(np) = self.playing.as_ref().filter(|_| SPEED_SUPPORTED) else {
             return;
         };
-        if speed == np.speed {
+        if speed == np.player.speed() {
             return;
         }
-        np.speed = speed;
-        np.player.set_speed(speed);
+        if !np.player.set_speed(speed) {
+            self.toast = Some("This stream can't change speed.".into());
+            return;
+        }
         if np.player.is_audio() && self.settings.audio_speed != speed {
             self.settings.audio_speed = speed;
             best_effort("saving settings", self.settings.save(&self.paths));
@@ -960,12 +966,8 @@ impl App {
     /// One step faster (`up`) or slower than now.
     pub fn step_speed(&mut self, up: bool) {
         if let Some(np) = &self.playing {
-            let speed = if up {
-                np.speed.faster()
-            } else {
-                np.speed.slower()
-            };
-            self.set_speed(speed);
+            let now = np.player.speed();
+            self.set_speed(if up { now.faster() } else { now.slower() });
         }
     }
 
@@ -1064,7 +1066,7 @@ impl App {
             tx.wake_after(Duration::from_millis(250));
         }
         if online
-            && progress_due(time, np.last_report, np.speed)
+            && progress_due(time, np.last_report, np.player.speed())
             && let (Some(client), Some(choice)) = (client, np.choice.clone())
         {
             np.last_report = time;

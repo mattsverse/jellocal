@@ -1625,7 +1625,7 @@ fn player_view(
             .on_press(|s: &mut App| s.toggle_mute()),
         )
         .child(volume)
-        .children(SPEED_SUPPORTED.then(|| speed_select(s, np.speed, pk)))
+        .children(SPEED_SUPPORTED.then(|| speed_select(s, p.speed(), pk)))
         .child(
             ctl(
                 "player/fullscreen",
