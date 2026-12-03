@@ -110,8 +110,9 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
-    /// A speed asked for while it loaded: the player may still refuse it (on Linux, a stream
-    /// the server can't seek in), so it's kept for later items only once playback starts at it.
+    /// The speed last asked for, until playback runs: the player may yet refuse it (on Linux,
+    /// a stream the server can't seek in), so it's kept for later items only once it plays at
+    /// it (see [`settle`]).
     pub asked_speed: Option<Speed>,
     pub last_report: f64,
     pub last_time: f64,
@@ -870,11 +871,11 @@ impl App {
                         let start = start.or_else(|| item.resume_seconds()).unwrap_or(0.0);
                         // Reopening what plays (at another quality): at the speed it has now,
                         // which may have changed while this stream was found.
-                        let speed = s
-                            .playing
-                            .as_ref()
-                            .filter(|np| np.item.id == item.id)
-                            .map_or(speed, |np| np.player.speed());
+                        // A speed still waiting to be confirmed carries over, to be confirmed by
+                        // the new stream.
+                        let same = s.playing.as_ref().filter(|np| np.item.id == item.id);
+                        let (speed, asked) =
+                            same.map_or((speed, None), |np| (np.player.speed(), np.asked_speed));
                         let player = MediaPlayer::open(
                             &Source::Url(choice.url.clone()),
                             item.is_audio(),
@@ -882,6 +883,9 @@ impl App {
                             s.waker.clone(),
                         );
                         s.start_playing(item, player, Some(choice), false, start, speed);
+                        if let Some(np) = s.playing.as_mut() {
+                            np.asked_speed = asked;
+                        }
                     }
                     Err(e) => s.on_api_error(e),
                 }
@@ -959,31 +963,31 @@ impl App {
         if speed == np.player.speed() {
             return;
         }
-        if !np.player.set_speed(speed) {
-            self.toast = Some(SPEED_REFUSED.into());
-        } else if np.player.status() == Status::Loading {
+        if np.player.set_speed(speed) {
+            // Confirmed (and kept, for audio) once playback runs at it; this replaces any
+            // earlier request still waiting.
             np.asked_speed = Some(speed);
-        } else if np.player.is_audio() {
-            self.keep_audio_speed(speed);
+        } else {
+            self.toast = Some(SPEED_REFUSED.into());
         }
     }
 
-    /// A speed asked for while loading, once playback has started: kept if it plays at it,
-    /// otherwise the player refused it.
+    /// Confirms the speed last asked for once playback runs (see [`settle`]).
     fn settle_asked_speed(&mut self) {
         let Some(np) = self.playing.as_mut() else {
             return;
         };
-        if np.player.status() == Status::Loading {
-            return;
-        }
-        let Some(asked) = np.asked_speed.take() else {
+        let Some(asked) = np.asked_speed else {
             return;
         };
-        if np.player.speed() != asked {
-            self.toast = Some(SPEED_REFUSED.into());
-        } else if np.player.is_audio() {
-            self.keep_audio_speed(asked);
+        let outcome = settle(asked, &np.player.status(), np.player.speed());
+        if outcome != Settled::Waiting {
+            np.asked_speed = None;
+        }
+        match outcome {
+            Settled::Kept if np.player.is_audio() => self.keep_audio_speed(asked),
+            Settled::Refused => self.toast = Some(SPEED_REFUSED.into()),
+            _ => {}
         }
     }
 
@@ -1593,6 +1597,29 @@ fn remove_partials(dir: &std::path::Path, id: &str) {
     }
 }
 
+/// What came of a speed asked for, as [`settle`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// Still loading: the player hasn't started at any speed yet.
+    Waiting,
+    /// It plays at the speed asked for.
+    Kept,
+    /// It plays, at another speed: the player refused it.
+    Refused,
+    /// It failed to play, so says nothing about the speed.
+    Dropped,
+}
+
+/// What came of asking for `asked`, given the player's `status` and the speed it plays at.
+fn settle(asked: Speed, status: &Status, playing_at: Speed) -> Settled {
+    match status {
+        Status::Loading => Settled::Waiting,
+        Status::Failed(_) => Settled::Dropped,
+        _ if playing_at == asked => Settled::Kept,
+        _ => Settled::Refused,
+    }
+}
+
 /// Whether the server should hear the position again: every [`PROGRESS_REPORT_SECS`] of real
 /// time (so every twenty seconds of the media at 2×), or after a seek of that much.
 fn progress_due(time: f64, last_report: f64, speed: Speed) -> bool {
@@ -1607,7 +1634,37 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Speed, progress_due};
+    use super::{Settled, Speed, Status, progress_due, settle};
+
+    #[test]
+    fn a_speed_is_kept_only_once_it_plays() {
+        let fast = Speed::from(150);
+        assert_eq!(
+            settle(fast, &Status::Loading, fast),
+            Settled::Waiting,
+            "loading: not yet"
+        );
+        assert_eq!(
+            settle(fast, &Status::Playing, fast),
+            Settled::Kept,
+            "playing at it"
+        );
+        assert_eq!(
+            settle(fast, &Status::Paused, fast),
+            Settled::Kept,
+            "paused at it"
+        );
+        assert_eq!(
+            settle(fast, &Status::Playing, Speed::NORMAL),
+            Settled::Refused,
+            "the stream went back to 1×"
+        );
+        assert_eq!(
+            settle(fast, &Status::Failed("no".into()), fast),
+            Settled::Dropped,
+            "a failed load keeps nothing"
+        );
+    }
 
     #[test]
     fn progress_reports_keep_a_real_time_pace() {

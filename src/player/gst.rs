@@ -54,6 +54,8 @@ struct Playback {
     /// `GStreamer` takes the rate with each seek, and a seek without one goes back to 1×, so
     /// every seek passes this one.
     rate: f64,
+    /// Where the last seek went: the position while it lands, when the pipeline can't say.
+    last_seek: f64,
 }
 
 impl Playback {
@@ -62,6 +64,7 @@ impl Playback {
             prerolled: false,
             start,
             rate: 1.0,
+            last_seek: 0.0,
         }
     }
 
@@ -72,19 +75,24 @@ impl Playback {
     /// Seeks to `seconds` with `seek` (given the rate), or once the pipeline has prerolled.
     fn seek(&mut self, seconds: f64, seek: impl FnOnce(f64) -> bool) {
         if self.prerolled {
+            self.last_seek = seconds;
             seek(self.rate);
         } else {
             self.start = Some(seconds);
         }
     }
 
-    /// Plays at `rate`. Once prerolled, `apply` seeks to where it is at that rate: `None` when
-    /// it can't seek now (ended, failed), leaving it to the next seek, `Some(false)` when the
-    /// pipeline refuses. False, keeping the old rate, on a refusal; before the preroll, the
-    /// preroll's seek applies it.
-    fn set_rate(&mut self, rate: f64, apply: impl FnOnce(f64) -> Option<bool>) -> bool {
+    /// Plays at `rate`. Once prerolled, `apply(rate, last_seek)` seeks to where it is at that
+    /// rate, falling back on the last seek's target while that seek lands: `None` when it can't
+    /// seek now (ended, failed), leaving it to the next seek, `Some(false)` when the pipeline
+    /// refuses. False, keeping the old rate, on a refusal; before the preroll, the preroll's seek
+    /// applies it.
+    fn set_rate(&mut self, rate: f64, apply: impl FnOnce(f64, f64) -> Option<bool>) -> bool {
         let old = std::mem::replace(&mut self.rate, rate);
-        if !self.prerolled || old.to_bits() == rate.to_bits() || apply(rate) != Some(false) {
+        if !self.prerolled
+            || old.to_bits() == rate.to_bits()
+            || apply(rate, self.last_seek) != Some(false)
+        {
             return true;
         }
         self.rate = old;
@@ -100,6 +108,7 @@ impl Playback {
             return false;
         }
         let at = start.unwrap_or(0.0);
+        self.last_seek = at;
         if seek(at, self.rate) || !self.rate_set() {
             return false;
         }
@@ -315,26 +324,28 @@ impl GstPlayer {
         if !(rate.is_finite() && rate > 0.0) {
             return false;
         }
-        lock(&self.shared.playback).set_rate(rate, |rate| {
+        lock(&self.shared.playback).set_rate(rate, |rate, last_seek| {
             if matches!(self.status(), Status::Ended | Status::Failed(_)) {
                 return None;
             }
             // An exact seek to where it is: the rate applies from here without a jump back to
-            // a keyframe.
-            Some(seek_at_rate(
-                self.playbin.as_ref()?,
-                self.time(),
-                rate,
-                true,
-            ))
+            // a keyframe. Straight after a seek the pipeline can't say where it is until that
+            // seek lands, and where it lands is where it is.
+            let at = self.position().unwrap_or(last_seek);
+            Some(seek_at_rate(self.playbin.as_ref()?, at, rate, true))
         })
     }
 
     pub fn time(&self) -> f64 {
+        self.position().unwrap_or(0.0)
+    }
+
+    /// The position, when the pipeline can say (not while a seek lands).
+    fn position(&self) -> Option<f64> {
         self.playbin
             .as_ref()
             .and_then(ElementExtManual::query_position::<gst::ClockTime>)
-            .map_or(0.0, |t| t.nseconds() as f64 / 1e9)
+            .map(|t| t.nseconds() as f64 / 1e9)
     }
 
     pub fn duration(&self) -> Option<f64> {
@@ -460,7 +471,7 @@ mod tests {
         let mut pipe = Pipeline::default();
         let mut playback = Playback::new(None);
         assert!(
-            playback.set_rate(1.5, |_| panic!("no seek before the preroll")),
+            playback.set_rate(1.5, |_, _| panic!("no seek before the preroll")),
             "queued"
         );
         assert!(
@@ -476,11 +487,11 @@ mod tests {
         let mut playback = Playback::new(Some(30.0));
         playback.finish_preroll(|at, rate| pipe.seek(at, rate));
         assert!(
-            playback.set_rate(2.0, |rate| Some(pipe.seek(31.0, rate))),
+            playback.set_rate(2.0, |rate, _| Some(pipe.seek(31.0, rate))),
             "applied"
         );
         assert!(
-            playback.set_rate(2.0, |_| panic!("the same rate again seeks nothing")),
+            playback.set_rate(2.0, |_, _| panic!("the same rate again seeks nothing")),
             "still applied"
         );
         playback.seek(10.0, |rate| pipe.seek(10.0, rate));
@@ -500,7 +511,7 @@ mod tests {
         let mut playback = Playback::new(None);
         playback.finish_preroll(|at, rate| pipe.seek(at, rate));
         assert!(
-            !playback.set_rate(2.0, |rate| Some(pipe.seek(5.0, rate))),
+            !playback.set_rate(2.0, |rate, _| Some(pipe.seek(5.0, rate))),
             "refused"
         );
         assert!(
@@ -517,7 +528,7 @@ mod tests {
             ..Pipeline::default()
         };
         let mut playback = Playback::new(Some(30.0));
-        playback.set_rate(2.0, |_| panic!("no seek before the preroll"));
+        playback.set_rate(2.0, |_, _| panic!("no seek before the preroll"));
         assert!(
             playback.finish_preroll(|at, rate| pipe.seek(at, rate)),
             "refused"
@@ -530,10 +541,28 @@ mod tests {
     fn a_rate_waits_for_a_replay_after_the_end() {
         let mut playback = Playback::new(None);
         playback.finish_preroll(|_, _| true);
-        assert!(playback.set_rate(1.5, |_| None), "kept for the replay");
+        assert!(playback.set_rate(1.5, |_, _| None), "kept for the replay");
         let mut pipe = Pipeline::default();
         playback.seek(0.0, |rate| pipe.seek(0.0, rate));
         assert_eq!(pipe.seeks, [(0.0, 1.5)], "the replay seeks at 1.5×");
+    }
+
+    #[test]
+    fn a_rate_right_after_a_seek_starts_where_that_seek_went() {
+        let mut playback = Playback::new(Some(30.0));
+        playback.finish_preroll(|_, _| true);
+        let mut from = None;
+        playback.set_rate(1.5, |_, last_seek| {
+            from = Some(last_seek);
+            Some(true)
+        });
+        assert_eq!(from, Some(30.0), "the resume position");
+        playback.seek(12.0, |_| true);
+        playback.set_rate(2.0, |_, last_seek| {
+            from = Some(last_seek);
+            Some(true)
+        });
+        assert_eq!(from, Some(12.0), "the latest seek's");
     }
 
     #[test]
@@ -584,7 +613,7 @@ mod tests {
         player.time() - from
     }
 
-    /// Plays a tone at 2×, through a seek, and at 0.5×. Needs `GStreamer`'s base and good plugins
+    /// Plays a tone at 2×, through a seek, and at 0.5× straight after another. Needs `GStreamer`'s base and good plugins
     /// and an audio output (`autoaudiosink` falls back to a silent one), so it's skipped without
     /// them, as on CI.
     #[test]
@@ -619,8 +648,12 @@ mod tests {
             "a seek keeps 2×, not {after_seek}"
         );
 
+        // A speed changed before the seek lands carries on from where it went.
+        player.seek(10.0);
         player.set_rate(0.5);
         std::thread::sleep(Duration::from_millis(300));
+        let at = player.time();
+        assert!((10.0..=11.0).contains(&at), "still near 10 s, not {at}");
         let slow = advance(&player, Duration::from_secs(2));
         assert!(
             (0.7..=1.3).contains(&slow),
