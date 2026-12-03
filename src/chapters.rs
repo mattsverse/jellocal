@@ -153,14 +153,24 @@ pub const fn kind_label(kind: SegmentKind) -> &'static str {
     }
 }
 
-/// The segment `time` is inside (by index), if any, among those of a kind the player acts on
-/// and with more than a moment left.
-pub fn active(segments: &[MediaSegment], time: f64) -> Option<usize> {
-    segments.iter().position(|s| {
-        s.kind != SegmentKind::Unknown
-            && s.start_seconds() <= time
-            && time < s.end_seconds() - SEGMENT_TAIL
+/// The segments (by index) `time` is inside whose kind is set to `action`, with more than a
+/// moment left. Segments may overlap, so each kind's setting is looked at on its own: a recap
+/// that's played doesn't hide the intro inside it.
+fn inside(
+    segments: &[MediaSegment],
+    settings: SkipSettings,
+    action: SegmentAction,
+    time: f64,
+) -> impl Iterator<Item = usize> + '_ {
+    segments.iter().enumerate().filter_map(move |(i, s)| {
+        let within = s.start_seconds() <= time && time < s.end_seconds() - SEGMENT_TAIL;
+        (within && settings.action(s.kind) == action).then_some(i)
     })
+}
+
+/// The segment (by index) to offer a skip button for at `time`.
+pub fn button_index(segments: &[MediaSegment], settings: SkipSettings, time: f64) -> Option<usize> {
+    inside(segments, settings, SegmentAction::ShowButton, time).next()
 }
 
 /// The segment to offer a skip button for at `time`.
@@ -169,8 +179,7 @@ pub fn button(
     settings: SkipSettings,
     time: f64,
 ) -> Option<&MediaSegment> {
-    let s = &segments[active(segments, time)?];
-    (settings.action(s.kind) == SegmentAction::ShowButton).then_some(s)
+    button_index(segments, settings, time).map(|i| &segments[i])
 }
 
 /// The segment to skip by itself at `time`, as its index and where to jump to. Each is skipped
@@ -181,10 +190,9 @@ pub fn auto_skip(
     time: f64,
     done: &[usize],
 ) -> Option<(usize, f64)> {
-    let i = active(segments, time)?;
-    let s = &segments[i];
-    (settings.action(s.kind) == SegmentAction::Skip && !done.contains(&i))
-        .then(|| (i, s.end_seconds()))
+    inside(segments, settings, SegmentAction::Skip, time)
+        .find(|i| !done.contains(i))
+        .map(|i| (i, segments[i].end_seconds()))
 }
 
 #[cfg(test)]
@@ -286,11 +294,32 @@ mod tests {
             segment(SegmentKind::Intro, 10.0, 90.0),
             segment(SegmentKind::Outro, 1300.0, 1400.0),
         ];
-        assert_eq!(active(&segments, 5.0), None, "an unknown kind is played");
-        assert_eq!(active(&segments, 10.0), Some(1));
-        assert_eq!(active(&segments, 88.5), Some(1));
-        assert_eq!(active(&segments, 89.5), None, "too little left to skip");
-        assert_eq!(active(&segments, 1350.0), Some(2));
+        let settings = SkipSettings::default();
+        let at = |time| button_index(&segments, settings, time);
+        assert_eq!(at(5.0), None, "an unknown kind is played");
+        assert_eq!(at(10.0), Some(1));
+        assert_eq!(at(88.5), Some(1));
+        assert_eq!(at(89.5), None, "too little left to skip");
+        assert_eq!(at(1350.0), Some(2));
+    }
+
+    #[test]
+    fn an_overlapping_segment_does_not_hide_another_kind() {
+        // A recap that's played, with the intro inside it.
+        let segments = [
+            segment(SegmentKind::Recap, 0.0, 120.0),
+            segment(SegmentKind::Intro, 30.0, 90.0),
+        ];
+        let settings = SkipSettings {
+            recap: SegmentAction::Nothing,
+            ..SkipSettings::default()
+        };
+        assert_eq!(button_index(&segments, settings, 40.0), Some(1));
+        let skipping = SkipSettings {
+            intro: SegmentAction::Skip,
+            ..settings
+        };
+        assert_eq!(auto_skip(&segments, skipping, 40.0, &[]), Some((1, 90.0)));
     }
 
     #[test]

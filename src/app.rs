@@ -188,7 +188,7 @@ pub struct NowPlaying {
     pub segments: Vec<MediaSegment>,
     /// The segments (by index) skipped by themselves already, which aren't skipped again.
     pub auto_skipped: Vec<usize>,
-    /// The segment playback was in at the last poll, to redraw as it enters or leaves one.
+    /// The segment the skip button was for at the last poll, to redraw as it comes and goes.
     pub last_segment: Option<usize>,
     /// Whether the chapter list is open.
     pub chapters_menu: bool,
@@ -1577,7 +1577,7 @@ impl App {
             np.auto_skipped.push(index);
             np.player.seek(to);
         }
-        let segment = chapters::active(&np.segments, time);
+        let segment = chapters::button_index(&np.segments, skip, time);
         if online
             && progress_due(time, np.last_report, np.player.speed())
             && let (Some(client), Some(choice)) = (client, np.choice.clone())
