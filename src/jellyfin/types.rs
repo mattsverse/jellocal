@@ -74,6 +74,9 @@ pub struct BaseItem {
     pub container: Option<String>,
     pub image_tags: std::collections::HashMap<String, String>,
     pub user_data: Option<UserItemData>,
+    /// Asked for on an item's details (`fields=MediaSources`): its files and their streams.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media_sources: Vec<MediaSourceInfo>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -147,7 +150,7 @@ pub struct PlaybackInfoResponse {
     pub error_code: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MediaSourceInfo {
     pub id: String,
@@ -156,7 +159,77 @@ pub struct MediaSourceInfo {
     pub supports_direct_play: bool,
     pub supports_direct_stream: bool,
     pub supports_transcoding: bool,
+    /// Carries the access token, so it's never written to disk with a download's record.
+    #[serde(skip_serializing)]
     pub transcoding_url: Option<String>,
+    /// Video, audio and subtitle streams; only audio ones are kept (see [`MediaSourceInfo::audio_only`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media_streams: Vec<MediaStream>,
+    /// The audio the server plays when none is asked for (the user's language preference, else
+    /// the file's default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_audio_stream_index: Option<i32>,
+}
+
+impl MediaSourceInfo {
+    /// This source's audio tracks in the file's order (external audio files left out).
+    pub fn audio_streams(&self) -> Vec<&MediaStream> {
+        let mut audio: Vec<&MediaStream> = self
+            .media_streams
+            .iter()
+            .filter(|s| s.kind == "Audio" && !s.is_external)
+            .collect();
+        audio.sort_by_key(|s| s.index);
+        audio
+    }
+
+    /// The stream index of the audio the file plays when nothing is chosen: the one flagged
+    /// default, else the first. (Jellyfin calls every other one "secondary".)
+    pub fn file_default_audio(&self) -> Option<i32> {
+        let audio = self.audio_streams();
+        audio
+            .iter()
+            .find(|s| s.is_default)
+            .or_else(|| audio.first())
+            .map(|s| s.index)
+    }
+
+    /// The same source with only its audio streams, as a download keeps it on record.
+    pub fn audio_only(&self) -> Self {
+        Self {
+            media_streams: self
+                .media_streams
+                .iter()
+                .filter(|s| s.kind == "Audio")
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
+
+/// One stream in a media source. Only what's needed to tell audio tracks apart is read.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaStream {
+    pub index: i32,
+    /// `Video`, `Audio`, `Subtitle`, ...
+    #[serde(rename = "Type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// An ISO 639 code, usually three letters (`eng`), as the file tags it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The track's own name, such as "Commentary".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_layout: Option<String>,
+    pub is_default: bool,
+    pub is_external: bool,
 }
 
 #[cfg(test)]

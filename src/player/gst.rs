@@ -23,6 +23,10 @@ struct Shared {
     status: Mutex<Status>,
     size: Mutex<Option<(u32, u32)>>,
     playback: Mutex<Playback>,
+    /// The audio track (`current-audio`) to switch to, once the pipeline knows its tracks.
+    pending_audio: Mutex<Option<i32>>,
+    /// Set once the pipeline has prerolled: its tracks are known from then on.
+    prerolled: AtomicBool,
     want_playing: AtomicBool,
     stop: AtomicBool,
     waker: Mutex<Option<Waker>>,
@@ -166,6 +170,8 @@ impl GstPlayer {
             status: Mutex::new(Status::Loading),
             size: Mutex::new(None),
             playback: Mutex::new(Playback::new((start > 1.0).then_some(start))),
+            pending_audio: Mutex::new(None),
+            prerolled: AtomicBool::new(false),
             want_playing: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             waker: Mutex::new(waker),
@@ -317,6 +323,18 @@ impl GstPlayer {
         lock(&self.shared.playback).seek(seconds, |rate| seek_at_rate(p, seconds, rate, false));
     }
 
+    /// Switches to the file's `nth` audio track, now or once the pipeline has its tracks.
+    pub fn select_audio(&self, nth: usize) {
+        let (Some(p), Ok(nth)) = (&self.playbin, i32::try_from(nth)) else {
+            return;
+        };
+        // Left for the bus thread unless it has prerolled; whichever side takes it applies it.
+        *lock(&self.shared.pending_audio) = Some(nth);
+        if self.shared.prerolled.load(Ordering::SeqCst) {
+            apply_pending_audio(p, &self.shared);
+        }
+    }
+
     /// The rate it plays at, or will once it has prerolled.
     pub fn rate(&self) -> f32 {
         self.shared.rate() as f32
@@ -389,6 +407,16 @@ impl Drop for GstPlayer {
     }
 }
 
+fn apply_pending_audio(playbin: &gst::Element, shared: &Shared) {
+    let Some(nth) = lock(&shared.pending_audio).take() else {
+        return;
+    };
+    let tracks = playbin.property::<i32>("n-audio");
+    if nth < tracks {
+        playbin.set_property("current-audio", nth);
+    }
+}
+
 fn bus_loop(bus: &gst::Bus, playbin: &gst::glib::WeakRef<gst::Element>, shared: &Shared) {
     use gst::MessageView;
     let mut prerolled = false;
@@ -419,6 +447,8 @@ fn bus_loop(bus: &gst::Bus, playbin: &gst::glib::WeakRef<gst::Element>, shared: 
             }
             MessageView::AsyncDone(_) if !prerolled => {
                 prerolled = true;
+                shared.prerolled.store(true, Ordering::SeqCst);
+                apply_pending_audio(&pipeline, shared);
                 // A speed set while loading applies with the first seek, made even without a
                 // resume position. One the stream refuses (the server can't seek in it) plays
                 // at 1×, so the speed shown is the one heard.
@@ -690,5 +720,45 @@ mod tests {
             (before..=before + 1.0).contains(&at),
             "carries on from {before}, not {at}"
         );
+    }
+
+    fn current_audio(player: &GstPlayer) -> i32 {
+        player
+            .playbin
+            .as_ref()
+            .map_or(-1, |p| p.property::<i32>("current-audio"))
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Switches tracks within a file, before and after it has opened. Needs a file with at least
+    /// three audio tracks in `JELLOCAL_TEST_MULTI_AUDIO` (the "Two Voices" sample from
+    /// scripts/test-server.sh) and `GStreamer`'s plugins; skipped otherwise.
+    #[test]
+    fn switches_audio_tracks_within_the_file() {
+        let Some(file) = std::env::var_os("JELLOCAL_TEST_MULTI_AUDIO") else {
+            eprintln!("skipped: JELLOCAL_TEST_MULTI_AUDIO not set");
+            return;
+        };
+        let player = GstPlayer::open(&Source::File(file.into()), true, 0.0, None);
+        player.select_audio(2);
+        wait_until("the file to open", || {
+            matches!(player.status(), Status::Playing | Status::Paused)
+        });
+        assert_eq!(
+            current_audio(&player),
+            2,
+            "a track chosen while opening applies once it's open"
+        );
+        player.select_audio(1);
+        assert_eq!(current_audio(&player), 1, "and one chosen later at once");
+        player.select_audio(9);
+        assert_eq!(current_audio(&player), 1, "a track it hasn't is ignored");
     }
 }

@@ -70,20 +70,34 @@ Linux, Matroska plays directly and the file is downloaded as it is.
 
 ### Speed
 
-The player's speed button (and < / >) plays from 0.5× to 2× in quarter steps, keeping the
-pitch: `AVFoundation` stretches the sound on macOS, and `GStreamer`'s `scaletempo` (in the good
-plugins) on Linux. Audio keeps its speed from one item to the next, and across restarts, since
-audiobooks and podcasts are usually all heard at one speed; video starts at 1× each time, as a
+The Speed section of the player's options menu (and < / >) plays from 0.5× to 2× in quarter steps,
+keeping the pitch: `AVFoundation` stretches the sound on macOS, and `GStreamer`'s `scaletempo` (in
+the good plugins) on Linux. Audio keeps its speed from one item to the next, and across restarts,
+since audiobooks and podcasts are usually all heard at one speed; video starts at 1× each time, as a
 speed picked for one lecture rarely suits the next film. The position, the scrub bar and the
-progress the server sees stay in the media's own time. Windows has no speed control: Rune's
-Media Foundation player plays sound only at 1×, so anything faster or slower would be silent.
+progress the server sees stay in the media's own time. Windows has no speed control: Rune's Media
+Foundation player plays sound only at 1×, so anything faster or slower would be silent.
 
 ### Quality
 
 Streams and downloads each have a quality: Original, or a cap from 1080p at 20 Mbps down to 360p
-at 720 kbps (Settings → Playback, the player's quality button, and the button beside Download).
+at 720 kbps (Settings → Playback, the player's options button, and the button beside Download).
 A capped stream transcodes only when the source is over the cap; a capped download is always
 converted. Jellyfin sizes transcodes by width, so the cap is sent as a 16:9 width and a height.
+
+### Audio tracks
+
+When an item has more than one audio track, the player's options button (the gear) lists them
+(language, codec, channels, and a title such as "Commentary"), and switching keeps the position.
+GStreamer switches between a file's tracks itself. Rune's player only plays a file's default track,
+so on macOS and Windows another track is streamed by the server (copying the video where it can).
+The language last chosen is remembered and played first in later items, falling back to the server's
+choice.
+
+The audio button beside Download picks the track a download keeps, defaulting the same way.
+Choosing the file's default track at Original quality downloads the file as it is, with every
+track, and Linux can switch between them offline. Any other choice has the server convert the
+file with only that track.
 
 ## Packaging
 

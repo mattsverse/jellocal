@@ -5,7 +5,11 @@
 
 use crate::artwork::Artwork;
 use crate::downloads::{self, Job};
-use crate::jellyfin::{ApiError, BaseItem, Client, Quality, StreamChoice, normalize_server_url};
+use crate::jellyfin::audio::{self, AudioTrack};
+use crate::jellyfin::{
+    ApiError, BaseItem, Client, MediaSourceInfo, Quality, StreamChoice, normalize_server_url,
+    profile,
+};
 use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
 use crate::store::{
     self, DownloadIndex, DownloadRecord, Paths, PendingDownload, Session, Settings,
@@ -55,19 +59,15 @@ pub struct Folder {
     pub loading_more: bool,
 }
 
-/// Which quality a quality list sets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QualityMenu {
-    Stream,
-    Download,
-}
-
-/// A list open over the button that opened it.
+/// Which list is open over its button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
-    Quality(QualityMenu),
-    /// The player's speeds.
-    Speed,
+    StreamQuality,
+    DownloadQuality,
+    /// The player's options: its audio track, speed and streaming quality.
+    Player,
+    /// The audio track a download keeps.
+    DownloadAudio,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,9 +103,29 @@ pub enum SignIn {
     },
 }
 
+/// The audio tracks of what's playing, and which one plays.
+#[derive(Clone, Debug, Default)]
+pub struct Audio {
+    pub tracks: Vec<AudioTrack>,
+    /// The stream index of the track playing, when known.
+    pub current: Option<i32>,
+    /// Whether what plays holds every track (the file, or a direct stream of it), so a player
+    /// that switches within a file can change track without asking the server again.
+    pub in_file: bool,
+}
+
+impl Audio {
+    /// Whether there's another track to switch to: the server can always send a stream with
+    /// it, but a downloaded file only has what it holds and needs a player that switches.
+    pub const fn switchable(&self, local: bool) -> bool {
+        self.tracks.len() > 1 && (!local || (self.in_file && profile::SWITCHES_AUDIO_IN_FILE))
+    }
+}
+
 pub struct NowPlaying {
     pub item: BaseItem,
     pub player: MediaPlayer,
+    pub audio: Audio,
     /// Set when streaming (or when a local copy is reported to the server).
     pub choice: Option<StreamChoice>,
     pub local: bool,
@@ -164,8 +184,10 @@ pub struct App {
     /// Playback volume, 0 to 1, kept from one item to the next.
     pub volume: f32,
     pub updater: Updater,
-    /// The list open over the player's quality or speed button, or a download's quality button.
+    /// The list open over the player's options button, or a download's quality or audio button.
     pub menu: Option<Menu>,
+    /// Audio tracks picked beside a Download button, by item id, before it's pressed.
+    pub download_audio: HashMap<String, i32>,
     pub settings: Settings,
     pub toast_since: Option<f64>,
     /// The folder existing downloads are moving to, while they move.
@@ -215,6 +237,7 @@ impl App {
             volume: 1.0,
             updater: Updater::new(),
             menu: None,
+            download_audio: HashMap::new(),
             full_screen: Cell::new(false),
             settings: Settings::load(&paths),
             toast_since: None,
@@ -325,9 +348,10 @@ impl App {
         self.settings.stream_quality = quality;
         best_effort("saving settings", self.settings.save(&self.paths));
         if let Some(np) = self.playing.as_ref().filter(|np| !np.local) {
-            let (item, at, speed) = (np.item.clone(), np.player.time(), np.player.speed());
+            let (item, at) = (np.item.clone(), np.player.time());
+            let (speed, track) = (np.player.speed(), np.audio.current);
             np.player.pause();
-            self.open_stream(item, Some(at), speed);
+            self.open_stream(item, Some(at), speed, track);
         }
     }
 
@@ -344,6 +368,74 @@ impl App {
         } else {
             Some(menu)
         };
+    }
+
+    /// Remembers `language` as the one to play and download first, from now on.
+    fn prefer_audio_language(&mut self, language: Option<String>) {
+        if language.is_some() && language != self.settings.audio_language {
+            self.settings.audio_language = language;
+            best_effort("saving settings", self.settings.save(&self.paths));
+        }
+    }
+
+    /// Plays the audio track at stream index `index` from where playback is now: switched within
+    /// the file where the player can, else streamed afresh with that track. Its language becomes
+    /// the preferred one.
+    pub fn set_audio(&mut self, index: i32) {
+        self.menu = None;
+        let Some(np) = self.playing.as_mut() else {
+            return;
+        };
+        // A stream with another track is on its way; it replaces this one when it opens.
+        if self.opening.as_deref() == Some(np.item.id.as_str()) {
+            return;
+        }
+        let Some(nth) = np.audio.tracks.iter().position(|t| t.index == index) else {
+            return;
+        };
+        let language = np.audio.tracks[nth].language.clone();
+        if np.audio.current == Some(index) || !np.audio.switchable(np.local) {
+            // Picking the track already playing still says which language is wanted.
+            self.prefer_audio_language(language);
+            return;
+        }
+        if np.audio.in_file && profile::SWITCHES_AUDIO_IN_FILE {
+            np.player.select_audio(nth);
+            np.audio.current = Some(index);
+            if let Some(choice) = np.choice.as_mut() {
+                choice.audio = Some(index);
+            }
+        } else {
+            let (item, at, speed) = (np.item.clone(), np.player.time(), np.player.speed());
+            np.player.pause();
+            self.open_stream(item, Some(at), speed, Some(index));
+        }
+        self.prefer_audio_language(language);
+    }
+
+    /// The audio track a download of `item` keeps: the one picked beside its Download button,
+    /// else the preferred language's, else the server's default. `None` when its tracks aren't
+    /// known (its details haven't loaded).
+    pub fn download_audio(&self, item: &BaseItem) -> Option<i32> {
+        let source = item.media_sources.first()?;
+        self.download_audio
+            .get(&item.id)
+            .copied()
+            .filter(|i| source.audio_streams().iter().any(|s| s.index == *i))
+            .or_else(|| audio::pick(source, self.settings.audio_language.as_deref()))
+    }
+
+    /// Picks the audio track a download of `item` keeps; its language becomes the preferred one.
+    pub fn set_download_audio(&mut self, item: &BaseItem, index: i32) {
+        self.menu = None;
+        let language = item
+            .media_sources
+            .first()
+            .map(audio::tracks)
+            .and_then(|tracks| tracks.into_iter().find(|t| t.index == index))
+            .and_then(|t| t.language);
+        self.download_audio.insert(item.id.clone(), index);
+        self.prefer_audio_language(language);
     }
 
     pub fn open_settings(&mut self) {
@@ -815,24 +907,41 @@ impl App {
         let waker = self.waker.clone();
         let speed = self.starting_speed(&item);
         if let Some(path) = self.downloads.local_path(&self.paths, &item.id) {
-            let start = self
-                .downloads
-                .get(&item.id)
+            let record = self.downloads.get(&item.id);
+            let start = record
                 .map(|r| r.position)
                 .filter(|p| *p > 0.0)
                 .or_else(|| item.resume_seconds())
                 .unwrap_or(0.0);
+            // The tracks the file holds, as the download recorded them.
+            let kept = record
+                .and_then(|r| r.item.media_sources.first())
+                .cloned()
+                .unwrap_or_default();
             let player = MediaPlayer::open(&Source::File(path), item.is_audio(), start, waker);
+            let current = if profile::SWITCHES_AUDIO_IN_FILE {
+                let pick = audio::pick(&kept, self.settings.audio_language.as_deref());
+                select_in_file(&player, &kept, pick);
+                pick
+            } else {
+                kept.file_default_audio()
+            };
             let choice = self.is_online().then(|| StreamChoice {
                 url: String::new(),
                 media_source_id: item.id.clone(),
                 play_session_id: String::new(),
                 method: "DirectPlay",
+                audio: current,
             });
-            self.start_playing(item, player, choice, true, start, speed);
+            let audio = Audio {
+                tracks: audio::tracks(&kept),
+                current,
+                in_file: true,
+            };
+            self.start_playing(item, player, choice, true, (start, speed), audio);
             return;
         }
-        self.open_stream(item, None, speed);
+        self.open_stream(item, None, speed, None);
     }
 
     /// The speed `item` starts at (see `Settings::starting_speed`).
@@ -844,9 +953,16 @@ impl App {
         }
     }
 
-    /// Streams `item` at the chosen quality and `speed`, from `start` (or where the server says
-    /// it was left).
-    fn open_stream(&mut self, item: BaseItem, start: Option<f64>, speed: Speed) {
+    /// Streams `item` at the chosen quality and `speed` from `start` (or where the server says
+    /// it was left), with the audio track at stream index `track` (else the preferred
+    /// language's, else the server's default).
+    fn open_stream(
+        &mut self,
+        item: BaseItem,
+        start: Option<f64>,
+        speed: Speed,
+        track: Option<i32>,
+    ) {
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             self.toast = Some("This isn't downloaded, and the server can't be reached.".into());
             return;
@@ -856,20 +972,34 @@ impl App {
         }
         self.opening = Some(item.id.clone());
         let quality = self.settings.stream_quality;
+        let preferred = self.settings.audio_language.clone();
         let handle = self.handle.clone();
         spawn("open-stream", move || {
-            let res = client
-                .playback_info(&item.id, quality)
-                .and_then(|info| client.stream_url(&item, &info, quality));
+            let res = (|| {
+                let mut info = client.playback_info(&item.id, quality)?;
+                let source = info.media_sources.first().cloned().unwrap_or_default();
+                let chosen = track.or_else(|| audio::pick(&source, preferred.as_deref()));
+                // That answer plays the file's default track directly, or transcodes the
+                // server's; ask again for any other.
+                let other = |c: &i32| {
+                    Some(*c) != source.file_default_audio()
+                        || Some(*c) != source.default_audio_stream_index
+                };
+                if let Some(index) = chosen.filter(other) {
+                    info = client.playback_info_with_audio(&item.id, quality, &source, index)?;
+                }
+                let choice = client.stream_url(&item, &info, quality, chosen)?;
+                Ok((choice, source))
+            })();
             handle.update(move |s, _| {
                 if s.opening.as_deref() != Some(&item.id) {
                     return;
                 }
                 s.opening = None;
                 match res {
-                    Ok(choice) => {
+                    Ok((choice, source)) => {
                         let start = start.or_else(|| item.resume_seconds()).unwrap_or(0.0);
-                        // Reopening what plays (at another quality): at the speed it has now,
+                        // Reopening what plays (at another quality or track): at the speed it has now,
                         // which may have changed while this stream was found.
                         // A speed still waiting to be confirmed carries over, to be confirmed by
                         // the new stream.
@@ -882,7 +1012,18 @@ impl App {
                             start,
                             s.waker.clone(),
                         );
-                        s.start_playing(item, player, Some(choice), false, start, speed);
+                        // A direct stream is the whole file; a transcode holds only the track
+                        // asked for.
+                        let in_file = choice.method == "DirectPlay";
+                        if in_file && profile::SWITCHES_AUDIO_IN_FILE {
+                            select_in_file(&player, &source, choice.audio);
+                        }
+                        let audio = Audio {
+                            tracks: audio::tracks(&source),
+                            current: choice.audio,
+                            in_file,
+                        };
+                        s.start_playing(item, player, Some(choice), false, (start, speed), audio);
                         if let Some(np) = s.playing.as_mut() {
                             np.asked_speed = asked;
                         }
@@ -899,8 +1040,8 @@ impl App {
         player: MediaPlayer,
         choice: Option<StreamChoice>,
         local: bool,
-        start: f64,
-        speed: Speed,
+        (start, speed): (f64, Speed),
+        audio: Audio,
     ) {
         self.stop_playback();
         player.set_volume(self.volume);
@@ -922,6 +1063,7 @@ impl App {
         self.playing = Some(NowPlaying {
             item,
             player,
+            audio,
             choice,
             local,
             scrub: None,
@@ -1150,10 +1292,15 @@ impl App {
             .pending
             .get(&item.id)
             .cloned()
-            .unwrap_or_else(|| PendingDownload {
-                item: self.best_item(item),
-                quality: self.settings.download_quality,
-                dir: self.settings.downloads_dir(&self.paths),
+            .unwrap_or_else(|| {
+                let item = self.best_item(item);
+                PendingDownload {
+                    audio: self.download_audio(&item),
+                    item,
+                    quality: self.settings.download_quality,
+                    dir: self.settings.downloads_dir(&self.paths),
+                    language: self.settings.audio_language.clone(),
+                }
             });
         self.downloads
             .pending
@@ -1202,6 +1349,8 @@ impl App {
                     server_id: &server_id,
                     item: &pending.item,
                     quality: pending.quality,
+                    audio: pending.audio,
+                    language: pending.language.as_deref(),
                 };
                 downloads::run(&request, &cancel, &|event| {
                     let id = id.clone();
@@ -1567,6 +1716,14 @@ fn poll_quick_connect(
             });
         });
     best_effort("starting Quick Connect", spawned);
+}
+
+/// Switches `player` to the track at stream index `track` among `source`'s, where the player
+/// switches within the file.
+fn select_in_file(player: &MediaPlayer, source: &MediaSourceInfo, track: Option<i32>) {
+    if let Some(nth) = track.and_then(|t| audio::ordinal(source, t)) {
+        player.select_audio(nth);
+    }
 }
 
 /// Fails unless files can be written in `dir` (making it if needed).

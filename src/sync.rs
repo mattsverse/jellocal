@@ -75,6 +75,7 @@ mod tests {
             played: false,
             position_at: at,
             pending_sync: pending,
+            audio: None,
         }
     }
 
