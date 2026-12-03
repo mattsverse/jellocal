@@ -70,6 +70,8 @@ pub enum Menu {
     Player,
     /// The audio track a download keeps.
     DownloadAudio,
+    /// The player's chapters.
+    Chapters,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,8 +192,6 @@ pub struct NowPlaying {
     pub auto_skipped: Vec<usize>,
     /// The segment the skip button was for at the last poll, to redraw as it comes and goes.
     pub last_segment: Option<usize>,
-    /// Whether the chapter list is open.
-    pub chapters_menu: bool,
 }
 
 impl NowPlaying {
@@ -1296,7 +1296,6 @@ impl App {
             segments,
             auto_skipped: Vec::new(),
             last_segment: None,
-            chapters_menu: false,
         });
         self.load_cues();
     }
@@ -1375,8 +1374,8 @@ impl App {
 
     /// Plays from `seconds` (a chapter picked from the list).
     pub fn jump_to(&mut self, seconds: f64) {
-        if let Some(np) = self.playing.as_mut() {
-            np.chapters_menu = false;
+        self.menu = None;
+        if let Some(np) = &self.playing {
             np.player.seek(seconds);
         }
     }
@@ -1543,7 +1542,7 @@ impl App {
         // Fade the controls out once nothing has happened for a while, unless something needs
         // them: a pause, an open menu, a drag along the scrub bar.
         let idle = np.active_at.elapsed() >= CONTROLS_IDLE;
-        let busy = !np.player.is_playing() || menu_open || np.chapters_menu || np.scrub.is_some();
+        let busy = !np.player.is_playing() || menu_open || np.scrub.is_some();
         let hide = np.controls && idle && !busy;
         let reveal = !np.controls && busy;
         if hide || reveal {

@@ -1845,7 +1845,7 @@ fn player_view(
             .on_press(|s: &mut App| s.toggle_mute()),
         )
         .child(volume)
-        .child(chapter_select(s, &chapter_list, time, pk));
+        .child(chapter_menu(s, &chapter_list, time, pk));
     let bar = bar
         .child(
             ctl(
@@ -1939,53 +1939,36 @@ fn player_view(
     }
 }
 
-/// The player's chapter list: the chapter playing now, and picking one plays from its start.
-/// Nothing for an item without chapters.
-fn chapter_select(s: &App, list: &[chapters::Chapter], time: f64, k: &Kit) -> El {
+/// The player's chapter list, behind one icon so the bar stays compact: the chapter playing now
+/// is checked, and picking one plays from its start. Nothing for an item without chapters.
+fn chapter_menu(s: &App, list: &[chapters::Chapter], time: f64, k: &Kit) -> El {
     if list.is_empty() {
         return el();
     }
-    let labels: Vec<String> = list
-        .iter()
-        .map(|c| format!("{} · {}", format_time(c.start), c.title))
-        .collect();
-    let current = chapters::current(list, time).map(|i| labels[i].clone());
-    let starts: Vec<(String, f64)> = labels
-        .iter()
-        .cloned()
-        .zip(list.iter().map(|c| c.start))
-        .collect();
-    with_layer(|layer| {
-        Select::new("player/chapters", &labels)
-            .label("Chapter")
-            .placeholder("Chapters")
-            .current(current.as_deref())
-            .menu_width(280.0)
-            .placement(Placement::TopEnd)
-            .open(s.playing.as_ref().is_some_and(|np| np.chapters_menu))
-            .on_toggle(|s: &mut App| {
-                s.menu = None;
-                if let Some(np) = s.playing.as_mut() {
-                    np.chapters_menu = !np.chapters_menu;
-                }
-            })
-            .on_close(|s: &mut App| {
-                if let Some(np) = s.playing.as_mut() {
-                    np.chapters_menu = false;
-                }
-            })
-            .on_choose(move |s: &mut App, label: &str, _: &mut Tx| {
-                if let Some((_, start)) = starts.iter().find(|(l, _)| l == label) {
-                    s.jump_to(*start);
-                }
-            })
-            .build(k, layer)
-            // The inline trigger is as wide as its text; a long chapter name truncates instead of
-            // pushing the bar's other controls out of the window.
-            .max_w(200.0)
-            .min_w(0.0)
-            .shrink()
-    })
+    let current = chapters::current(list, time);
+    let trigger = IconButton::new(&icons::CHAPTERS)
+        .variant(IconButtonVariant::Ghost)
+        .label("Chapters")
+        .build(k)
+        .on_press(|s: &mut App| s.toggle_menu(Menu::Chapters));
+    let mut menu = KitMenu::new("player/chapters")
+        .label("Chapters")
+        .trigger(trigger)
+        .open(s.menu == Some(Menu::Chapters))
+        .placement(Placement::TopEnd)
+        .min_width(220.0)
+        .on_close(|s: &mut App| s.menu = None);
+    for (i, chapter) in list.iter().enumerate() {
+        let start = chapter.start;
+        menu = menu.item(
+            MenuItem::new(chapter.title.clone())
+                .key(format!("player/chapter-{i}"))
+                .shortcut(format_time(start))
+                .checked(current == Some(i))
+                .on_select(move |s: &mut App| s.jump_to(start)),
+        );
+    }
+    with_layer(|layer| menu.build(k, layer))
 }
 
 /// How tall the player's control bar is.
@@ -2066,12 +2049,6 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.menu.is_some() && matches!(event.key, Key::Escape) {
         s.menu = None;
-        return true;
-    }
-    if let Some(np) = s.playing.as_mut().filter(|np| np.chapters_menu)
-        && matches!(event.key, Key::Escape)
-    {
-        np.chapters_menu = false;
         return true;
     }
     if s.playing.is_some() {
