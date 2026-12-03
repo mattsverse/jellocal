@@ -83,20 +83,26 @@ impl Playback {
     }
 
     /// Plays at `rate`. Once prerolled, `apply(rate, last_seek)` seeks to where it is at that
-    /// rate, falling back on the last seek's target while that seek lands: `None` when it can't
-    /// seek now (ended, failed), leaving it to the next seek, `Some(false)` when the pipeline
-    /// refuses. False, keeping the old rate, on a refusal; before the preroll, the preroll's seek
-    /// applies it.
-    fn set_rate(&mut self, rate: f64, apply: impl FnOnce(f64, f64) -> Option<bool>) -> bool {
+    /// rate, falling back on the last seek's target while that seek lands, and says where it
+    /// went and whether the pipeline took it; `None` when it can't seek now (ended, failed),
+    /// leaving it to the next seek. False, keeping the old rate, on a refusal; before the
+    /// preroll, the preroll's seek applies it.
+    fn set_rate(&mut self, rate: f64, apply: impl FnOnce(f64, f64) -> Option<(f64, bool)>) -> bool {
         let old = std::mem::replace(&mut self.rate, rate);
-        if !self.prerolled
-            || old.to_bits() == rate.to_bits()
-            || apply(rate, self.last_seek) != Some(false)
-        {
+        if !self.prerolled || old.to_bits() == rate.to_bits() {
             return true;
         }
-        self.rate = old;
-        false
+        match apply(rate, self.last_seek) {
+            None => true,
+            Some((at, true)) => {
+                self.last_seek = at;
+                true
+            }
+            Some((_, false)) => {
+                self.rate = old;
+                false
+            }
+        }
     }
 
     /// The pipeline has prerolled: makes the seek it owes with `seek(seconds, rate)`. True when
@@ -332,7 +338,7 @@ impl GstPlayer {
             // a keyframe. Straight after a seek the pipeline can't say where it is until that
             // seek lands, and where it lands is where it is.
             let at = self.position().unwrap_or(last_seek);
-            Some(seek_at_rate(self.playbin.as_ref()?, at, rate, true))
+            Some((at, seek_at_rate(self.playbin.as_ref()?, at, rate, true)))
         })
     }
 
@@ -487,7 +493,7 @@ mod tests {
         let mut playback = Playback::new(Some(30.0));
         playback.finish_preroll(|at, rate| pipe.seek(at, rate));
         assert!(
-            playback.set_rate(2.0, |rate, _| Some(pipe.seek(31.0, rate))),
+            playback.set_rate(2.0, |rate, _| Some((31.0, pipe.seek(31.0, rate)))),
             "applied"
         );
         assert!(
@@ -511,7 +517,7 @@ mod tests {
         let mut playback = Playback::new(None);
         playback.finish_preroll(|at, rate| pipe.seek(at, rate));
         assert!(
-            !playback.set_rate(2.0, |rate, _| Some(pipe.seek(5.0, rate))),
+            !playback.set_rate(2.0, |rate, _| Some((5.0, pipe.seek(5.0, rate)))),
             "refused"
         );
         assert!(
@@ -554,15 +560,22 @@ mod tests {
         let mut from = None;
         playback.set_rate(1.5, |_, last_seek| {
             from = Some(last_seek);
-            Some(true)
+            Some((last_seek, true))
         });
         assert_eq!(from, Some(30.0), "the resume position");
         playback.seek(12.0, |_| true);
         playback.set_rate(2.0, |_, last_seek| {
             from = Some(last_seek);
-            Some(true)
+            Some((last_seek, true))
         });
         assert_eq!(from, Some(12.0), "the latest seek's");
+        // A speed change is a seek too: the next one, before it lands, starts where it went.
+        playback.set_rate(1.25, |_, _| Some((60.0, true)));
+        playback.set_rate(1.75, |_, last_seek| {
+            from = Some(last_seek);
+            Some((last_seek, true))
+        });
+        assert_eq!(from, Some(60.0), "the last speed change's");
     }
 
     #[test]
@@ -658,6 +671,17 @@ mod tests {
         assert!(
             (0.7..=1.3).contains(&slow),
             "0.5× plays 1 s in 2 s, not {slow}"
+        );
+
+        // Two speed changes in quick succession, the second before the first lands.
+        let before = player.time();
+        player.set_rate(1.25);
+        player.set_rate(1.5);
+        std::thread::sleep(Duration::from_millis(300));
+        let at = player.time();
+        assert!(
+            (before..=before + 1.0).contains(&at),
+            "carries on from {before}, not {at}"
         );
     }
 }
