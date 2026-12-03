@@ -1,5 +1,6 @@
 //! A small blocking Jellyfin client. Every call runs off the UI thread.
 
+pub mod audio;
 pub mod profile;
 pub mod quality;
 pub mod types;
@@ -432,28 +433,58 @@ impl Client {
         Ok(())
     }
 
-    /// Asks the server how to play `item_id` at `quality`: direct play when the source is under
-    /// its bitrate and this platform opens it, else a transcode within it.
+    /// Asks the server how to play `item_id` at `quality`, with its own choice of audio track:
+    /// direct play when the source is under its bitrate and this platform opens it, else a
+    /// transcode within it.
     pub fn playback_info(
         &self,
         item_id: &str,
         quality: Quality,
+    ) -> ApiResult<PlaybackInfoResponse> {
+        self.post_playback_info(item_id, quality, None, true)
+    }
+
+    /// [`Client::playback_info`] for `source` (from an earlier answer) with the audio track at
+    /// stream index `audio`. Jellyfin only takes the track along with the source it's in.
+    ///
+    /// Where the player only plays a file's default track, another track can't direct play; the
+    /// server would offer it anyway (12.4 ignores a profile's `IsSecondaryAudio`), so direct
+    /// play is turned off and a stream with just that track comes back.
+    pub fn playback_info_with_audio(
+        &self,
+        item_id: &str,
+        quality: Quality,
+        source: &MediaSourceInfo,
+        audio: i32,
+    ) -> ApiResult<PlaybackInfoResponse> {
+        let direct = profile::SWITCHES_AUDIO_IN_FILE || Some(audio) == source.file_default_audio();
+        self.post_playback_info(item_id, quality, Some((&source.id, audio)), direct)
+    }
+
+    fn post_playback_info(
+        &self,
+        item_id: &str,
+        quality: Quality,
+        audio: Option<(&str, i32)>,
+        direct: bool,
     ) -> ApiResult<PlaybackInfoResponse> {
         let user = self.user_id()?.to_owned();
         let body = json!({
             "UserId": user,
             "DeviceProfile": profile::device_profile(),
             "MaxStreamingBitrate": quality.max_bitrate(),
-            "EnableDirectPlay": true,
-            "EnableDirectStream": true,
+            "EnableDirectPlay": direct,
+            "EnableDirectStream": direct,
             "EnableTranscoding": true,
             "AutoOpenLiveStream": true,
         });
-        self.post(
-            &format!("/Items/{item_id}/PlaybackInfo"),
-            &[("userId", &user)],
-            body,
-        )
+        let index = audio.map(|(_, i)| i.to_string());
+        let mut query = vec![("userId", user.as_str())];
+        if let (Some((source, _)), Some(index)) = (audio, &index) {
+            query.push(("mediaSourceId", source));
+            query.push(("audioStreamIndex", index));
+        }
+        self.post(&format!("/Items/{item_id}/PlaybackInfo"), &query, body)
     }
 
     fn token_query(&self) -> String {
@@ -468,12 +499,14 @@ impl Client {
         )
     }
 
-    /// The URL to stream `item` from, using the source the server chose.
+    /// The URL to stream `item` from, using the source the server chose. `audio` is the track
+    /// `info` was asked for, kept for progress reports.
     pub fn stream_url(
         &self,
         item: &BaseItem,
         info: &PlaybackInfoResponse,
         quality: Quality,
+        audio: Option<i32>,
     ) -> ApiResult<StreamChoice> {
         let source = info
             .media_sources
@@ -503,6 +536,7 @@ impl Client {
                 media_source_id: source.id.clone(),
                 play_session_id: session,
                 method: "DirectPlay",
+                audio,
             });
         }
         if let Some(path) = &source.transcoding_url {
@@ -530,6 +564,7 @@ impl Client {
                 media_source_id: source.id.clone(),
                 play_session_id: session,
                 method: "Transcode",
+                audio,
             });
         }
         Err(ApiError::Other(
@@ -538,20 +573,23 @@ impl Client {
     }
 
     /// The URL an offline copy is downloaded from, and the file extension to save it as. A source
-    /// this platform opens is downloaded as the original file; anything else is converted by the
-    /// server into a container this platform plays.
+    /// this platform opens is downloaded as the original file (every audio track with it) when
+    /// `audio` is its default track or unset; anything else is converted by the server into a
+    /// container this platform plays, keeping only the audio track at stream index `audio`.
     pub fn download_url(
         &self,
         item: &BaseItem,
         info: &PlaybackInfoResponse,
         quality: Quality,
+        audio: Option<i32>,
     ) -> ApiResult<(String, String, Option<u64>)> {
         let source = info
             .media_sources
             .first()
             .ok_or_else(|| ApiError::Other("The server offered no source to download".into()))?;
         let container = source.container.clone().unwrap_or_default();
-        let keep_original = quality == Quality::Original || item.is_audio();
+        let default_audio = audio.is_none_or(|a| Some(a) == source.file_default_audio());
+        let keep_original = (quality == Quality::Original && default_audio) || item.is_audio();
         if keep_original && source.supports_direct_play && profile::container_is_local(&container) {
             let ext = profile::preferred_ext(&container)
                 .unwrap_or("mp4")
@@ -590,6 +628,9 @@ impl Client {
             ("deviceId", self.device_id.clone()),
             ("playSessionId", session),
         ];
+        if let Some(index) = audio {
+            params.push(("audioStreamIndex", index.to_string()));
+        }
         if let (Some((_, height)), Some(width), Some(video)) =
             (quality.cap(), quality.max_width(), quality.video_bitrate())
         {
@@ -729,6 +770,7 @@ impl Client {
             "IsPaused": paused,
             "CanSeek": true,
             "PlayMethod": choice.method,
+            "AudioStreamIndex": choice.audio,
         })
     }
 }
@@ -741,6 +783,8 @@ pub struct StreamChoice {
     pub play_session_id: String,
     /// `DirectPlay`, `Transcode`, or (for downloaded files) `DirectPlay` with no server session.
     pub method: &'static str,
+    /// The audio track's stream index, when one was chosen.
+    pub audio: Option<i32>,
 }
 
 /// This computer's name, as Jellyfin's device list shows it. Looked up once (it may run
@@ -861,7 +905,7 @@ mod tests {
             play_session_id: Some("ps".into()),
             error_code: None,
         };
-        let choice = c.stream_url(&item, &info, Quality::Original).unwrap();
+        let choice = c.stream_url(&item, &info, Quality::Original, None).unwrap();
         assert!(
             choice
                 .url
@@ -871,7 +915,9 @@ mod tests {
         );
         assert!(choice.url.contains("api_key=tok"));
         assert_eq!(choice.method, "DirectPlay");
-        let (dl, ext, _) = c.download_url(&item, &info, Quality::Original).unwrap();
+        let (dl, ext, _) = c
+            .download_url(&item, &info, Quality::Original, None)
+            .unwrap();
         assert!(dl.starts_with("http://srv/Items/i1/Download?"));
         assert_eq!(ext, "mp4");
     }
@@ -896,7 +942,7 @@ mod tests {
             play_session_id: None,
             error_code: None,
         };
-        let choice = c.stream_url(&item, &info, Quality::Original).unwrap();
+        let choice = c.stream_url(&item, &info, Quality::Original, None).unwrap();
         assert!(
             choice
                 .url
@@ -912,11 +958,15 @@ mod tests {
             ..info.clone()
         };
         assert_eq!(
-            c.stream_url(&item, &signed, Quality::Original).unwrap().url,
+            c.stream_url(&item, &signed, Quality::Original, None)
+                .unwrap()
+                .url,
             "http://srv/videos/i1/master.m3u8?ApiKey=srvtok",
             "a token isn't added twice"
         );
-        let (dl, ext, size) = c.download_url(&item, &info, Quality::Original).unwrap();
+        let (dl, ext, size) = c
+            .download_url(&item, &info, Quality::Original, None)
+            .unwrap();
         assert_eq!(ext, profile::download_transcode_container());
         assert!(dl.contains("static=false"));
         assert_eq!(size, None);
@@ -929,6 +979,59 @@ mod tests {
             !dl.contains("maxWidth") && !dl.contains("maxAudioChannels"),
             "{dl}"
         );
+    }
+
+    #[test]
+    fn another_audio_track_converts_an_original_download() {
+        let c =
+            Client::new("http://srv".into(), "dev".into()).with_session("u".into(), "tok".into());
+        let item = BaseItem {
+            id: "i1".into(),
+            kind: "Movie".into(),
+            ..Default::default()
+        };
+        let audio = |index, default| MediaStream {
+            index,
+            kind: "Audio".into(),
+            is_default: default,
+            ..Default::default()
+        };
+        let info = PlaybackInfoResponse {
+            media_sources: vec![MediaSourceInfo {
+                id: "ms".into(),
+                container: Some("mp4".into()),
+                supports_direct_play: true,
+                media_streams: vec![audio(1, true), audio(2, false)],
+                ..Default::default()
+            }],
+            play_session_id: None,
+            error_code: None,
+        };
+        let (url, _, _) = c
+            .download_url(&item, &info, Quality::Original, Some(1))
+            .unwrap();
+        assert!(
+            url.contains("/Download?"),
+            "the default track: the file as it is, every track with it: {url}"
+        );
+        let (url, _, size) = c
+            .download_url(&item, &info, Quality::Original, Some(2))
+            .unwrap();
+        assert!(url.contains("static=false"), "{url}");
+        assert!(url.contains("audioStreamIndex=2"), "{url}");
+        assert!(url.contains("AllowVideoStreamCopy=true"), "{url}");
+        assert_eq!(size, None, "converted");
+        let (url, _, _) = c
+            .download_url(&item, &info, Quality::Hd720, Some(2))
+            .unwrap();
+        assert!(url.contains("audioStreamIndex=2"), "{url}");
+
+        let choice = c
+            .stream_url(&item, &info, Quality::Original, Some(2))
+            .unwrap();
+        assert_eq!(choice.audio, Some(2));
+        let body = Client::progress_body("i1", &choice, 1.0, false);
+        assert_eq!(body["AudioStreamIndex"], 2, "reported to the server");
     }
 
     #[test]
@@ -950,7 +1053,9 @@ mod tests {
             play_session_id: None,
             error_code: None,
         };
-        let (url, _, size) = c.download_url(&item, &direct, Quality::Hd720).unwrap();
+        let (url, _, size) = c
+            .download_url(&item, &direct, Quality::Hd720, None)
+            .unwrap();
         assert!(
             url.contains("static=false"),
             "a capped download is converted: {url}"
@@ -958,7 +1063,9 @@ mod tests {
         assert!(url.contains("videoBitRate=3808000"), "{url}");
         assert!(url.contains("maxWidth=1280&maxHeight=720"), "{url}");
         assert_eq!(size, None, "a conversion's size isn't known ahead");
-        let (original, _, _) = c.download_url(&item, &direct, Quality::Original).unwrap();
+        let (original, _, _) = c
+            .download_url(&item, &direct, Quality::Original, None)
+            .unwrap();
         assert!(
             original.contains("/Download?"),
             "the original is the file: {original}"
@@ -975,10 +1082,13 @@ mod tests {
             play_session_id: None,
             error_code: None,
         };
-        let capped = c.stream_url(&item, &transcode, Quality::Hd720).unwrap().url;
+        let capped = c
+            .stream_url(&item, &transcode, Quality::Hd720, None)
+            .unwrap()
+            .url;
         assert!(capped.ends_with("&MaxWidth=1280&MaxHeight=720"), "{capped}");
         let original = c
-            .stream_url(&item, &transcode, Quality::Original)
+            .stream_url(&item, &transcode, Quality::Original, None)
             .unwrap()
             .url;
         assert!(!original.contains("MaxHeight"), "{original}");

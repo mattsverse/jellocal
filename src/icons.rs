@@ -38,3 +38,10 @@ pub static DOWNLOAD: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 2.5v8M4.5 7.5 8 11l3.5-3.5M3 13.5h10" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+/// A gear, for the player's options (audio track, quality).
+pub static OPTIONS: Icon = Icon {
+    name: "jellocal-options",
+    view: 16.0,
+    body: r#"<path d="M6.9 1.8h2.2l.4 1.8 1.3.7 1.7-.7 1.1 1.9-1.3 1.2v1.5l1.3 1.2-1.1 1.9-1.7-.7-1.3.7-.4 1.8H6.9l-.4-1.8-1.3-.7-1.7.7-1.1-1.9 1.3-1.2V6.5L2.4 5.3l1.1-1.9 1.7.7 1.3-.7.4-1.8Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><circle cx="8" cy="7.9" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};

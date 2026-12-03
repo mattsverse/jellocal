@@ -5,6 +5,10 @@
 //! - Windows plays through Media Foundation: MP4/MOV/MKV with H.264/HEVC.
 //! - Linux plays through `GStreamer`, which takes nearly any container and codec when the usual
 //!   plugin sets (good, bad, ugly, libav) are installed.
+//!
+//! Rune's player always plays a file's default audio track, so on macOS and Windows another
+//! track is streamed by the server (see [`super::Client::playback_info`]). `GStreamer` switches
+//! between a file's tracks itself.
 
 use serde_json::{Value, json};
 
@@ -71,6 +75,9 @@ fn mkv_transcode() -> Value {
         "MaxAudioChannels": "2",
     })
 }
+
+/// Whether this platform's player switches between the audio tracks within a file.
+pub const SWITCHES_AUDIO_IN_FILE: bool = cfg!(target_os = "linux");
 
 pub fn device_profile() -> Value {
     let (video_direct, audio_codecs, transcode) = if cfg!(target_os = "macos") {

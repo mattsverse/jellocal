@@ -81,7 +81,9 @@ fn quick_connect_browse_play_and_download() {
 
     for movie in &movies {
         let info = client.playback_info(&movie.id, Quality::Original).unwrap();
-        let choice = client.stream_url(movie, &info, Quality::Original).unwrap();
+        let choice = client
+            .stream_url(movie, &info, Quality::Original, None)
+            .unwrap();
         eprintln!(
             "{} ({:?}) -> {} {}",
             movie.name, movie.container, choice.method, choice.url
@@ -116,6 +118,8 @@ fn quick_connect_browse_play_and_download() {
                 server_id: "server",
                 item: movie,
                 quality: Quality::Original,
+                audio: None,
+                language: None,
             },
             &AtomicBool::new(false),
             &|e| events.lock().unwrap().push(e),
@@ -173,12 +177,14 @@ fn capped_quality_transcodes_streams_and_downloads() {
 
     let original = client.playback_info(&movie.id, Quality::Original).unwrap();
     let choice = client
-        .stream_url(movie, &original, Quality::Original)
+        .stream_url(movie, &original, Quality::Original, None)
         .unwrap();
     assert_eq!(choice.method, "DirectPlay", "the original plays as it is");
 
     let capped = client.playback_info(&movie.id, Quality::Sd480).unwrap();
-    let choice = client.stream_url(movie, &capped, Quality::Sd480).unwrap();
+    let choice = client
+        .stream_url(movie, &capped, Quality::Sd480, None)
+        .unwrap();
     eprintln!(
         "480p stream: {}",
         choice.url.split("ApiKey").next().unwrap_or_default()
@@ -225,6 +231,8 @@ fn capped_quality_transcodes_streams_and_downloads() {
             server_id: "server",
             item: movie,
             quality: Quality::Sd360,
+            audio: None,
+            language: None,
         },
         &AtomicBool::new(false),
         &|e| {
@@ -248,5 +256,139 @@ fn capped_quality_transcodes_streams_and_downloads() {
         )),
     )
     .unwrap();
+    client.logout().unwrap();
+}
+
+/// An item's audio tracks are listed, another one is streamed on request (directly where the
+/// player switches tracks itself, else by the server), and a download keeps the one chosen.
+/// Skipped unless the test server is configured (see the top of this file).
+#[test]
+fn audio_tracks_stream_and_download() {
+    use crate::jellyfin::{audio, profile};
+    let Some((server, admin)) = env() else {
+        eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
+        return;
+    };
+    let client = quick_connect(&server, &admin);
+    let Some(movie) = find_movies(&client)
+        .into_iter()
+        .find(|m| m.name.contains("Two Voices"))
+    else {
+        eprintln!("skipped: the server has no \"Two Voices\" sample (scripts/test-server.sh)");
+        return;
+    };
+    let details = client.item(&movie.id).unwrap();
+    let source = details.media_sources.first().expect("a media source");
+    let tracks = audio::tracks(source);
+    let labels: Vec<&str> = tracks.iter().map(|t| t.label.as_str()).collect();
+    eprintln!("tracks: {labels:?}");
+    assert_eq!(tracks.len(), 3, "{labels:?}");
+    assert!(labels[2].starts_with("French · AAC"), "{labels:?}");
+    let default = source.file_default_audio().expect("a default track");
+    let french = audio::pick(source, Some("fra")).expect("the French track");
+    assert_ne!(french, default);
+
+    let info = client.playback_info(&movie.id, Quality::Original).unwrap();
+    let choice = client
+        .stream_url(&movie, &info, Quality::Original, None)
+        .unwrap();
+    assert_eq!(
+        choice.method, "DirectPlay",
+        "the default track plays as it is"
+    );
+
+    let info = client
+        .playback_info_with_audio(&movie.id, Quality::Original, &info.media_sources[0], french)
+        .unwrap();
+    let choice = client
+        .stream_url(&movie, &info, Quality::Original, Some(french))
+        .unwrap();
+    eprintln!(
+        "French: {} {}",
+        choice.method,
+        choice.url.split("ApiKey").next().unwrap_or_default()
+    );
+    if profile::SWITCHES_AUDIO_IN_FILE {
+        assert_eq!(
+            choice.method, "DirectPlay",
+            "GStreamer switches in the file"
+        );
+    } else {
+        assert_eq!(
+            choice.method, "Transcode",
+            "a player that only plays the default track gets a stream of the French one"
+        );
+        assert!(
+            choice.url.contains(&format!("AudioStreamIndex={french}")),
+            "{}",
+            choice.url
+        );
+    }
+    let resp = ureq::get(&choice.url).call().expect("the stream answers");
+    assert!(resp.status().is_success());
+    client.report_start(&movie.id, &choice, 0.0).unwrap();
+    client.report_stopped(&movie.id, &choice, 1.0).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().to_path_buf(),
+    };
+    // The last two start before the item's tracks are known: the preferred language picks
+    // one, else the server's default.
+    for (audio, language, converted) in [
+        (Some(default), None, false),
+        (Some(french), None, true),
+        (None, Some("fre"), true),
+        (None, None, false),
+    ] {
+        let events = Mutex::new(Vec::new());
+        downloads::run(
+            &downloads::Request {
+                client: &client,
+                paths: &paths,
+                dir: &paths.media_dir(),
+                server_id: "server",
+                item: &details,
+                quality: Quality::Original,
+                audio,
+                language,
+            },
+            &AtomicBool::new(false),
+            &|e| events.lock().unwrap().push(e),
+        );
+        let events = events.into_inner().unwrap();
+        let Some(Event::Finished(record)) = events.last().cloned() else {
+            panic!("{:?}", events.last())
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(
+            !json.contains("TranscodingUrl") && !json.contains("ApiKey"),
+            "no token in the saved record: {json}"
+        );
+        let kept = record.item.media_sources[0].audio_streams().len();
+        let file = record.path(&paths);
+        eprintln!("audio {audio:?}: {} keeps {kept} track(s)", file.display());
+        let kept_track = if converted { french } else { default };
+        assert_eq!(record.audio, Some(audio.unwrap_or(kept_track)));
+        if converted {
+            assert_eq!(kept, 1, "the conversion keeps the chosen track");
+            assert_eq!(
+                record.item.media_sources[0].file_default_audio(),
+                Some(french)
+            );
+            // Kept for inspection (ffprobe) after the test.
+            std::fs::copy(
+                &file,
+                std::env::temp_dir().join(format!(
+                    "jellocal-french.{}",
+                    file.extension().unwrap().to_string_lossy()
+                )),
+            )
+            .unwrap();
+        } else {
+            assert_eq!(kept, 3, "the original file keeps every track");
+        }
+        std::fs::remove_file(file).unwrap();
+    }
     client.logout().unwrap();
 }

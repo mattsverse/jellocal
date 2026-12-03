@@ -158,6 +158,20 @@ impl MediaPlayer {
         Speed::from((self.inner.rate() * 100.0).round() as u16)
     }
 
+    /// Plays the file's `nth` audio track (0 for the first), where the player switches tracks
+    /// within a file (see [`crate::jellyfin::profile::SWITCHES_AUDIO_IN_FILE`]); elsewhere the
+    /// track is chosen by asking the server for a stream with it, and this does nothing.
+    #[cfg(not(target_os = "linux"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "Rune's player plays the file's default track; the server picks the track"
+    )]
+    pub const fn select_audio(&self, _nth: usize) {}
+    #[cfg(target_os = "linux")]
+    pub fn select_audio(&self, nth: usize) {
+        self.inner.select_audio(nth);
+    }
+
     /// Draws the video into `el`.
     pub fn attach(&self, el: El, fit: SurfaceFit) -> El {
         #[cfg(not(target_os = "linux"))]

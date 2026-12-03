@@ -6,7 +6,7 @@
 //! with an HTTP range request; a server-converted one starts over.
 
 use crate::artwork;
-use crate::jellyfin::{BaseItem, Client, Opened, Quality, Stream};
+use crate::jellyfin::{BaseItem, Client, MediaSourceInfo, Opened, Quality, Stream};
 use crate::store::{DownloadRecord, Paths, now_secs};
 use crate::util::best_effort;
 use std::io::{Read, Write};
@@ -66,6 +66,11 @@ pub struct Request<'a> {
     pub server_id: &'a str,
     pub item: &'a BaseItem,
     pub quality: Quality,
+    /// The audio track to keep (a stream index). `None` when it wasn't known as the download
+    /// started (the item's details hadn't loaded): the first in `language` then, else the
+    /// server's default.
+    pub audio: Option<i32>,
+    pub language: Option<&'a str>,
 }
 
 pub fn run(req: &Request<'_>, cancel: &AtomicBool, emit: &dyn Fn(Event)) {
@@ -86,16 +91,28 @@ fn download(
         dir,
         item,
         quality,
+        audio,
+        language,
         ..
     } = *req;
     // Asked at the original's bitrate: a capped download is converted whatever the source is.
     let info = client
         .playback_info(&item.id, Quality::Original)
         .map_err(|e| e.to_string())?;
+    let audio = audio.or_else(|| {
+        let source = info.media_sources.first()?;
+        crate::jellyfin::audio::pick(source, language)
+    });
     let (url, ext, expected) = client
-        .download_url(item, &info, quality)
+        .download_url(item, &info, quality, audio)
         .map_err(|e| e.to_string())?;
     let converted = expected.is_none();
+    let kept: Vec<MediaSourceInfo> = info
+        .media_sources
+        .first()
+        .map(|source| kept_audio(source, converted, audio))
+        .into_iter()
+        .collect();
     let final_path = Paths::media_file_in(dir, &item.id, &ext);
     let part = final_path.with_extension(format!("{ext}.part"));
     std::fs::create_dir_all(dir)
@@ -115,7 +132,7 @@ fn download(
         Opened::Body(stream) => stream,
         // Nothing past the `.part`'s end: it's the whole file, and only needs its rename.
         Opened::PastEnd { total } if total.is_none_or(|t| t == existing) => {
-            return finish(req, &part, &final_path, &ext, existing).map(Some);
+            return finish(req, &part, &final_path, &ext, existing, (kept, audio)).map(Some);
         }
         // Longer than the file: it's stale (the file changed on the server), so start over.
         Opened::PastEnd { .. } => {
@@ -181,7 +198,25 @@ fn download(
             "Download ended early ({done} of {total} bytes). Try again to resume."
         ));
     }
-    finish(req, &part, &final_path, &ext, done).map(Some)
+    finish(req, &part, &final_path, &ext, done, (kept, audio)).map(Some)
+}
+
+/// The audio tracks a download of `source` holds: all of them when it's the original file, else
+/// the one it was converted with (the chosen one, or the server's default), now the file's only
+/// and default track.
+fn kept_audio(source: &MediaSourceInfo, converted: bool, audio: Option<i32>) -> MediaSourceInfo {
+    let mut kept = source.audio_only();
+    if converted {
+        let one = audio
+            .or(source.default_audio_stream_index)
+            .or_else(|| source.file_default_audio());
+        kept.media_streams.retain(|s| Some(s.index) == one);
+        for s in &mut kept.media_streams {
+            s.is_default = true;
+        }
+        kept.default_audio_stream_index = one;
+    }
+    kept
 }
 
 /// A cancelled download is gone for good, so its partial file goes too.
@@ -198,6 +233,7 @@ fn finish(
     final_path: &Path,
     ext: &str,
     size: u64,
+    (kept, audio): (Vec<MediaSourceInfo>, Option<i32>),
 ) -> Result<DownloadRecord, String> {
     let Request {
         client,
@@ -206,6 +242,7 @@ fn finish(
         server_id,
         item,
         quality,
+        ..
     } = *req;
     std::fs::rename(part, final_path).map_err(|e| e.to_string())?;
     // Apple's players show no picture for HEVC tagged `hev1`, which a remux from Matroska gives.
@@ -234,7 +271,10 @@ fn finish(
     });
 
     Ok(DownloadRecord {
-        item: item.clone(),
+        item: BaseItem {
+            media_sources: kept,
+            ..item.clone()
+        },
         server_id: server_id.to_owned(),
         file: final_path
             .file_name()
@@ -254,6 +294,7 @@ fn finish(
             .and_then(crate::util::parse_rfc3339)
             .unwrap_or(0),
         pending_sync: false,
+        audio,
     })
 }
 
@@ -281,6 +322,44 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    }
+
+    #[test]
+    fn a_download_records_the_audio_it_holds() {
+        use crate::jellyfin::MediaStream;
+        let track = |index, default| MediaStream {
+            index,
+            kind: "Audio".into(),
+            is_default: default,
+            ..Default::default()
+        };
+        let source = MediaSourceInfo {
+            media_streams: vec![
+                MediaStream {
+                    index: 0,
+                    kind: "Video".into(),
+                    ..Default::default()
+                },
+                track(1, true),
+                track(2, false),
+            ],
+            ..Default::default()
+        };
+        let indexes =
+            |s: &MediaSourceInfo| s.media_streams.iter().map(|m| m.index).collect::<Vec<_>>();
+        assert_eq!(
+            indexes(&kept_audio(&source, false, None)),
+            [1, 2],
+            "the original file keeps every track"
+        );
+        let converted = kept_audio(&source, true, Some(2));
+        assert_eq!(
+            indexes(&converted),
+            [2],
+            "a conversion keeps the chosen one"
+        );
+        assert_eq!(converted.file_default_audio(), Some(2));
+        assert_eq!(indexes(&kept_audio(&source, true, None)), [1]);
     }
 
     #[test]

@@ -107,6 +107,10 @@ pub struct Settings {
     /// Video always starts at 1×.
     #[serde(default)]
     pub audio_speed: crate::player::Speed,
+    /// The language of the audio track last chosen (an ISO 639 code), played and downloaded
+    /// first when an item has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_language: Option<String>,
 }
 
 impl Settings {
@@ -241,6 +245,10 @@ pub struct DownloadRecord {
     /// A local change the server hasn't been told about yet (watched offline, say).
     #[serde(default)]
     pub pending_sync: bool,
+    /// The audio track chosen for it (a stream index), when one was. The audio tracks the file
+    /// holds are in `item.media_sources`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<i32>,
 }
 
 impl DownloadRecord {
@@ -288,6 +296,14 @@ pub struct PendingDownload {
     pub quality: crate::jellyfin::Quality,
     /// The folder it's going into, which holds its `.part` file.
     pub dir: PathBuf,
+    /// The audio track to keep (a stream index); `None` when the item's tracks weren't known
+    /// as it started, and `language` picks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<i32>,
+    /// The preferred audio language as it started, so a retry keeps the same track (and its
+    /// `.part` file stays the same kind of file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 /// Deletes the half-written files (`<id>.<ext>.part`, and `.moving` copies from an interrupted
@@ -456,6 +472,7 @@ mod tests {
             played: false,
             position_at: 0,
             pending_sync: false,
+            audio: None,
         }
     }
 
@@ -608,6 +625,8 @@ mod tests {
                 item: BaseItem::default(),
                 quality: crate::jellyfin::Quality::Original,
                 dir: d.clone(),
+                audio: None,
+                language: None,
             },
         );
         assert_eq!(remove_stray_partials(std::slice::from_ref(&d), &pending), 2);

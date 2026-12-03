@@ -1,10 +1,11 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
-use crate::app::{App, Connection, Loadable, Menu, Page, QualityMenu, SignIn};
+use crate::app::{App, Connection, Loadable, Menu, Page, SignIn};
 use crate::downloads::format_bytes;
 use crate::icons;
 use crate::jellyfin::BaseItem;
 use crate::jellyfin::Quality;
+use crate::jellyfin::audio::AudioTrack;
 use crate::player::{SPEED_SUPPORTED, Speed, Status, format_time};
 use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
@@ -15,8 +16,9 @@ use rune::{
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Placement,
-    Progress, SegmentedControl, Select, Slider, Spinner, TextField, Toast, ToastRegion,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
+    Menu as KitMenu, MenuItem, Placement, Progress, SegmentedControl, Select, Slider, Spinner,
+    TextField, Toast, ToastRegion,
 };
 use std::cell::RefCell;
 
@@ -187,10 +189,11 @@ fn waiting(label: &str, t: &Theme, dark: bool) -> El {
 
 /// A picker for a streaming or download quality, as a rune-kit `Select` whose menu is mounted
 /// in the overlay layer. `key` is its element key; `menu` says which setting it changes.
-fn quality_select(s: &App, key: &str, menu: QualityMenu, k: &Kit, placement: Placement) -> El {
-    let (current, title) = match menu {
-        QualityMenu::Stream => (s.settings.stream_quality, "Streaming quality"),
-        QualityMenu::Download => (s.settings.download_quality, "Download quality"),
+fn quality_select(s: &App, key: &str, menu: Menu, k: &Kit, placement: Placement) -> El {
+    let (current, title) = if menu == Menu::DownloadQuality {
+        (s.settings.download_quality, "Download quality")
+    } else {
+        (s.settings.stream_quality, "Streaming quality")
     };
     let labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
     with_layer(|layer| {
@@ -200,14 +203,15 @@ fn quality_select(s: &App, key: &str, menu: QualityMenu, k: &Kit, placement: Pla
             .width(170.0)
             .menu_width(200.0)
             .placement(placement)
-            .open(s.menu == Some(Menu::Quality(menu)))
-            .on_toggle(move |s: &mut App| s.toggle_menu(Menu::Quality(menu)))
+            .open(s.menu == Some(menu))
+            .on_toggle(move |s: &mut App| s.toggle_menu(menu))
             .on_close(|s: &mut App| s.menu = None)
             .on_choose(move |s: &mut App, label: &str, _: &mut Tx| {
                 if let Some(q) = Quality::ALL.into_iter().find(|q| q.label() == label) {
-                    match menu {
-                        QualityMenu::Stream => s.set_stream_quality(q),
-                        QualityMenu::Download => s.set_download_quality(q),
+                    if menu == Menu::DownloadQuality {
+                        s.set_download_quality(q);
+                    } else {
+                        s.set_stream_quality(q);
                     }
                 }
             })
@@ -215,27 +219,111 @@ fn quality_select(s: &App, key: &str, menu: QualityMenu, k: &Kit, placement: Pla
     })
 }
 
-/// The player's speed picker, a rune-kit `Select` like the quality one.
-fn speed_select(s: &App, current: Speed, k: &Kit) -> El {
-    let labels: Vec<String> = Speed::ALL.into_iter().map(Speed::label).collect();
-    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+/// A picker for an audio track, like [`quality_select`]. `choose` gets the picked track's
+/// stream index.
+fn audio_select(
+    s: &App,
+    key: &str,
+    menu: Menu,
+    (tracks, current): (&[AudioTrack], Option<i32>),
+    (k, placement): (&Kit, Placement),
+    choose: impl Fn(&mut App, i32) + Clone + 'static,
+) -> El {
+    let labels: Vec<&str> = tracks.iter().map(|t| t.label.as_str()).collect();
+    let current = tracks
+        .iter()
+        .find(|t| Some(t.index) == current)
+        .map(|t| t.label.as_str());
+    let by_label: Vec<(String, i32)> = tracks.iter().map(|t| (t.label.clone(), t.index)).collect();
     with_layer(|layer| {
-        Select::new("player/speed", &labels)
-            .label("Playback speed")
-            .current(Some(&current.label()))
-            .width(84.0)
-            .menu_width(120.0)
-            .placement(Placement::TopEnd)
-            .open(s.menu == Some(Menu::Speed))
-            .on_toggle(|s: &mut App| s.toggle_menu(Menu::Speed))
+        Select::new(key, &labels)
+            .label("Audio track")
+            .current(current)
+            .placeholder("Audio")
+            .width(170.0)
+            .menu_width(300.0)
+            .placement(placement)
+            .open(s.menu == Some(menu))
+            .on_toggle(move |s: &mut App| s.toggle_menu(menu))
             .on_close(|s: &mut App| s.menu = None)
-            .on_choose(|s: &mut App, label: &str, _: &mut Tx| {
-                if let Some(speed) = Speed::ALL.into_iter().find(|v| v.label() == label) {
-                    s.set_speed(speed);
+            .on_choose(move |s: &mut App, label: &str, _: &mut Tx| {
+                if let Some((_, index)) = by_label.iter().find(|(l, _)| l == label) {
+                    choose(s, *index);
                 }
             })
             .build(k, layer)
     })
+}
+
+/// The player's options button: one menu holding the audio track, the speed and the streaming
+/// quality, so the control bar keeps a single button however many options there are. It hides
+/// while a stream with another track or quality is on its way, and when there's nothing to
+/// choose.
+fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> El {
+    let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
+    let audio = np.audio.switchable(np.local);
+    if reopening || (!audio && !SPEED_SUPPORTED && np.local) {
+        return el();
+    }
+    let mut menu = KitMenu::new("player/options")
+        .label("Playback options")
+        .trigger(button.on_press(|s: &mut App| s.toggle_menu(Menu::Player)))
+        .placement(Placement::TopEnd)
+        .min_width(260.0)
+        .open(s.menu == Some(Menu::Player))
+        .on_close(|s: &mut App| s.menu = None);
+    if audio {
+        menu = menu.group_label("Audio");
+        for track in &np.audio.tracks {
+            let index = track.index;
+            menu = menu.item(
+                MenuItem::new(&track.label)
+                    .key(format!("player/audio/{index}"))
+                    .checked(np.audio.current == Some(index))
+                    .on_select(move |s: &mut App| {
+                        s.menu = None;
+                        s.set_audio(index);
+                    }),
+            );
+        }
+    }
+    if SPEED_SUPPORTED {
+        if audio {
+            menu = menu.separator();
+        }
+        menu = menu.group_label("Speed");
+        let current = np.player.speed();
+        for speed in Speed::ALL {
+            let label = speed.label();
+            menu = menu.item(
+                MenuItem::new(&label)
+                    .key(format!("player/speed/{label}"))
+                    .checked(current == speed)
+                    .on_select(move |s: &mut App| {
+                        s.menu = None;
+                        s.set_speed(speed);
+                    }),
+            );
+        }
+    }
+    if !np.local {
+        if audio || SPEED_SUPPORTED {
+            menu = menu.separator();
+        }
+        menu = menu.group_label("Quality");
+        for q in Quality::ALL {
+            menu = menu.item(
+                MenuItem::new(q.label())
+                    .key(format!("player/quality/{}", q.label()))
+                    .checked(s.settings.stream_quality == q)
+                    .on_select(move |s: &mut App| {
+                        s.menu = None;
+                        s.set_stream_quality(q);
+                    }),
+            );
+        }
+    }
+    with_layer(|layer| menu.build(k, layer))
 }
 
 fn poster_size(item: &BaseItem) -> (f32, f32) {
@@ -1059,17 +1147,33 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
     if item.is_audio() {
         return start;
     }
-    row()
+    let mut controls = row()
         .gap(6.0)
         .items_center()
         .child(start)
         .child(quality_select(
             s,
             "dl-quality",
-            QualityMenu::Download,
+            Menu::DownloadQuality,
             kit(dark),
             Placement::BottomStart,
-        ))
+        ));
+    let tracks = item
+        .media_sources
+        .first()
+        .map_or_default(crate::jellyfin::audio::tracks);
+    if tracks.len() > 1 {
+        let it = item.clone();
+        controls = controls.child(audio_select(
+            s,
+            "dl-audio",
+            Menu::DownloadAudio,
+            (&tracks, s.download_audio(item)),
+            (kit(dark), Placement::BottomStart),
+            move |s: &mut App, index| s.set_download_audio(&it, index),
+        ));
+    }
+    controls
 }
 
 fn job_progress(job: &crate::downloads::Job, dark: bool) -> El {
@@ -1183,6 +1287,17 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             if rec.quality != Quality::Original {
                 meta.push(rec.quality.label().to_owned());
             }
+            // A converted file keeps one track: say which, when it was picked.
+            if let [track] = rec
+                .item
+                .media_sources
+                .first()
+                .map_or_default(crate::jellyfin::audio::tracks)
+                .as_slice()
+                && rec.audio == Some(track.index)
+            {
+                meta.push(track.label.clone());
+            }
             if rec.unavailable(&s.paths) {
                 meta.push(format!(
                     "unavailable: {} isn't there",
@@ -1288,7 +1403,7 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
                 ),
         );
     }
-    let quality_row = |label: &str, key: &str, menu: QualityMenu| {
+    let quality_row = |label: &str, key: &str, menu: Menu| {
         row()
             .gap(12.0)
             .items_center()
@@ -1312,7 +1427,7 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
         .child(quality_row(
             "Streaming quality",
             "stream-quality",
-            QualityMenu::Stream,
+            Menu::StreamQuality,
         ))
         .child(
             text(DOWNLOAD_QUALITY_BLURB)
@@ -1323,7 +1438,7 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
         .child(quality_row(
             "Download quality",
             "download-quality",
-            QualityMenu::Download,
+            Menu::DownloadQuality,
         ));
     scroll_page(
         "page/settings",
@@ -1625,7 +1740,6 @@ fn player_view(
             .on_press(|s: &mut App| s.toggle_mute()),
         )
         .child(volume)
-        .children(SPEED_SUPPORTED.then(|| speed_select(s, p.speed(), pk)))
         .child(
             ctl(
                 "player/fullscreen",
@@ -1643,14 +1757,14 @@ fn player_view(
                 .font(type_::LABEL)
                 .color(Color::WHITE.alpha(0.6))
         } else {
-            quality_select(
-                s,
-                "player/quality",
-                QualityMenu::Stream,
-                pk,
-                Placement::TopEnd,
-            )
-        });
+            el()
+        })
+        .child(player_options(
+            s,
+            np,
+            pk,
+            ctl("player/options", &icons::OPTIONS, "Options"),
+        ));
     let title = titlebar(insets, if full_screen { CHROME } else { Color::BLACK })
         .key("player/titlebar")
         .tabs(
