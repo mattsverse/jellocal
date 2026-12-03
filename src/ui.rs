@@ -70,6 +70,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let t = tok::theme(dark);
     let scale = cx.env().scale;
     let insets = cx.chrome_insets();
+    s.full_screen.set(cx.is_full_screen());
     let body = match &s.playing {
         Some(np) => player_view(s, np, &t, dark, scale, insets, cx.is_full_screen()),
         None if s.session.is_none() && !s.browse_offline => sign_in_view(s, &t, dark, insets),
@@ -1755,10 +1756,9 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Text(c) if c == "m" => s.toggle_mute(),
             Key::Text(c) if c == "f" => tx.toggle_full_screen(),
-            Key::Escape => {
-                tx.set_full_screen(false);
-                s.stop_playback();
-            }
+            // The first Escape leaves full screen; only one in a window closes the player.
+            Key::Escape if s.full_screen.get() => tx.set_full_screen(false),
+            Key::Escape => s.stop_playback(),
             _ => return false,
         }
         return true;

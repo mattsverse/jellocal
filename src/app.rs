@@ -15,6 +15,7 @@ use crate::updater::{Phase, Updater};
 use crate::updates::{self, Track};
 use crate::util::best_effort;
 use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -157,6 +158,9 @@ pub struct App {
     pub moving_downloads: Option<PathBuf>,
     /// Whether the display is being kept awake (while something plays).
     pub keep_awake: bool,
+    /// Whether the window was full screen at the last view, for key handlers (`Tx` can't read
+    /// it): Escape leaves full screen before it closes the player.
+    pub full_screen: Cell<bool>,
 }
 
 impl App {
@@ -197,6 +201,7 @@ impl App {
             volume: 1.0,
             updater: Updater::new(),
             quality_menu: None,
+            full_screen: Cell::new(false),
             settings: Settings::load(&paths),
             toast_since: None,
             keep_awake: false,
