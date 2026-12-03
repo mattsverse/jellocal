@@ -8,6 +8,7 @@
 use crate::artwork;
 use crate::jellyfin::{BaseItem, Client, MediaSourceInfo, Opened, Quality, Stream};
 use crate::store::{DownloadRecord, Paths, now_secs};
+use crate::subtitles::{self, Track};
 use crate::util::best_effort;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -103,6 +104,7 @@ fn download(
         let source = info.media_sources.first()?;
         crate::jellyfin::audio::pick(source, language)
     });
+    let source = info.media_sources.first();
     let (url, ext, expected) = client
         .download_url(item, &info, quality, audio)
         .map_err(|e| e.to_string())?;
@@ -132,7 +134,16 @@ fn download(
         Opened::Body(stream) => stream,
         // Nothing past the `.part`'s end: it's the whole file, and only needs its rename.
         Opened::PastEnd { total } if total.is_none_or(|t| t == existing) => {
-            return finish(req, &part, &final_path, &ext, existing, (kept, audio)).map(Some);
+            return finish(
+                req,
+                &part,
+                &final_path,
+                &ext,
+                existing,
+                (kept, audio),
+                source,
+            )
+            .map(Some);
         }
         // Longer than the file: it's stale (the file changed on the server), so start over.
         Opened::PastEnd { .. } => {
@@ -198,7 +209,7 @@ fn download(
             "Download ended early ({done} of {total} bytes). Try again to resume."
         ));
     }
-    finish(req, &part, &final_path, &ext, done, (kept, audio)).map(Some)
+    finish(req, &part, &final_path, &ext, done, (kept, audio), source).map(Some)
 }
 
 /// The audio tracks a download of `source` holds: all of them when it's the original file, else
@@ -226,7 +237,8 @@ fn cancelled(file: std::fs::File, part: &Path) -> Option<DownloadRecord> {
     None
 }
 
-/// Turns a complete `.part` into the download: renames it, fixes it up, and fetches its poster.
+/// Turns a complete `.part` into the download: renames it, fixes it up, and fetches its poster
+/// and subtitles.
 fn finish(
     req: &Request<'_>,
     part: &Path,
@@ -234,6 +246,7 @@ fn finish(
     ext: &str,
     size: u64,
     (kept, audio): (Vec<MediaSourceInfo>, Option<i32>),
+    source: Option<&MediaSourceInfo>,
 ) -> Result<DownloadRecord, String> {
     let Request {
         client,
@@ -270,6 +283,8 @@ fn finish(
         }
     });
 
+    let subtitles = source.map_or_default(|source| save_subtitles(client, dir, &item.id, source));
+
     Ok(DownloadRecord {
         item: BaseItem {
             media_sources: kept,
@@ -295,7 +310,37 @@ fn finish(
             .unwrap_or(0),
         pending_sync: false,
         audio,
+        subtitles,
     })
+}
+
+/// Saves `source`'s text subtitle tracks in `dir` beside the media, as `WebVTT`, so they show
+/// offline. One that can't be fetched is left out; bitmap tracks only show burned into a stream.
+fn save_subtitles(
+    client: &Client,
+    dir: &Path,
+    item_id: &str,
+    source: &MediaSourceInfo,
+) -> Vec<Track> {
+    subtitles::tracks(source)
+        .into_iter()
+        .filter(|t| t.text)
+        .filter_map(|mut track| {
+            let path = Paths::subtitle_file_in(dir, item_id, track.index);
+            let saved = client
+                .fetch_text(&client.subtitle_url(item_id, &source.id, track.index))
+                .map_err(|e| e.to_string())
+                .and_then(|vtt| {
+                    crate::store::write_atomic(&path, vtt.as_bytes()).map_err(|e| e.to_string())
+                });
+            if let Err(e) = saved {
+                eprintln!("jellocal: couldn't save the subtitles {}: {e}", track.label);
+                return None;
+            }
+            track.file = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            Some(track)
+        })
+        .collect()
 }
 
 pub fn format_bytes(bytes: u64) -> String {

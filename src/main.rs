@@ -11,6 +11,7 @@ mod jellyfin;
 mod mp4;
 mod player;
 mod store;
+mod subtitles;
 mod sync;
 mod ui;
 mod updater;

@@ -49,6 +49,10 @@ impl Paths {
     pub fn media_file_in(dir: &Path, item_id: &str, ext: &str) -> PathBuf {
         dir.join(format!("{}.{}", sanitize(item_id), sanitize(ext)))
     }
+    /// Where a download's copy of its subtitle track `index` is saved in `dir`, beside the media.
+    pub fn subtitle_file_in(dir: &Path, item_id: &str, index: i32) -> PathBuf {
+        dir.join(format!("{}.sub{index}.vtt", sanitize(item_id)))
+    }
     pub fn image_file(&self, item_id: &str, tag: &str) -> PathBuf {
         self.images_dir()
             .join(format!("{}-{}.img", sanitize(item_id), sanitize(tag)))
@@ -111,6 +115,9 @@ pub struct Settings {
     /// first when an item has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_language: Option<String>,
+    /// Which subtitles a new item starts with: the language last picked in the player.
+    #[serde(default)]
+    pub subtitles: crate::subtitles::Preference,
 }
 
 impl Settings {
@@ -249,6 +256,9 @@ pub struct DownloadRecord {
     /// holds are in `item.media_sources`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<i32>,
+    /// Its text subtitle tracks, each saved as a file beside the media.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<crate::subtitles::Track>,
 }
 
 impl DownloadRecord {
@@ -258,6 +268,12 @@ impl DownloadRecord {
 
     pub fn path(&self, paths: &Paths) -> PathBuf {
         self.dir(paths).join(&self.file)
+    }
+
+    /// The names of its files in its folder: the media, then its subtitles.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.file.as_str())
+            .chain(self.subtitles.iter().filter_map(|t| t.file.as_deref()))
     }
 
     /// Its folder isn't there, as an external drive's isn't once unplugged: the download is
@@ -369,6 +385,12 @@ impl DownloadIndex {
             if path.exists() {
                 std::fs::remove_file(path)?;
             }
+            for name in rec.files().skip(1) {
+                best_effort(
+                    "removing a subtitle file",
+                    std::fs::remove_file(rec.dir(paths).join(name)),
+                );
+            }
         }
         self.save(paths)
     }
@@ -473,6 +495,7 @@ mod tests {
             position_at: 0,
             pending_sync: false,
             audio: None,
+            subtitles: Vec::new(),
         }
     }
 
@@ -502,19 +525,41 @@ mod tests {
     }
 
     #[test]
-    fn remove_deletes_the_file() {
+    fn remove_deletes_the_file_and_its_subtitles() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             root: dir.path().to_path_buf(),
         };
         std::fs::create_dir_all(paths.media_dir()).unwrap();
         std::fs::write(paths.media_dir().join("a.mp4"), b"x").unwrap();
+        let sub = Paths::subtitle_file_in(&paths.media_dir(), "a", 3);
+        std::fs::write(&sub, b"WEBVTT").unwrap();
         let mut index = DownloadIndex::default();
-        index
-            .items
-            .insert("a".into(), record("a", "Movie", None, 0));
+        let mut rec = record("a", "Movie", None, 0);
+        rec.subtitles.push(crate::subtitles::Track {
+            index: 3,
+            label: "English".into(),
+            language: Some("eng".into()),
+            forced: false,
+            default: true,
+            text: true,
+            file: sub.file_name().map(|n| n.to_string_lossy().into_owned()),
+        });
+        assert_eq!(rec.files().collect::<Vec<_>>(), ["a.mp4", "a.sub3.vtt"]);
+        index.items.insert("a".into(), rec);
+        index.save(&paths).unwrap();
+        assert_eq!(
+            DownloadIndex::load(&paths)
+                .get("a")
+                .unwrap()
+                .subtitles
+                .len(),
+            1,
+            "the subtitles are kept in the index"
+        );
         index.remove(&paths, "a").unwrap();
         assert!(!paths.media_dir().join("a.mp4").exists());
+        assert!(!sub.exists(), "its subtitles go with it");
         assert!(DownloadIndex::load(&paths).items.is_empty());
     }
 

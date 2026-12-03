@@ -98,6 +98,18 @@ The audio button beside Download picks the track a download keeps, defaulting th
 Choosing the file's default track at Original quality downloads the file as it is, with every
 track, and Linux can switch between them offline. Any other choice has the server convert the
 file with only that track.
+### Subtitles
+
+The player's options button (the gear) also lists the item's subtitle tracks, and Off. Text
+tracks (SRT, ASS, WebVTT, embedded in the file or beside it) are fetched from the server as WebVTT
+and drawn by the app over the video, so they look the same with every playback engine. Bitmap
+tracks (PGS, DVD) can't be sent as text: choosing one restarts the stream as a transcode with the
+track burned in.
+
+A new item starts with the language last picked in the player (or none, after Off); until one
+is picked, it's the track the server chooses from the account's own subtitle settings. Downloads
+keep their text tracks as `.vtt` files beside the media, so they show offline too; bitmap tracks
+aren't kept.
 
 ## Packaging
 
@@ -153,6 +165,7 @@ Repository secrets, the same as Postden's:
 - `src/downloads.rs`: download worker (`.part` file, range resume, poster kept with the media).
 - `src/artwork.rs`: poster fetch and disk cache (Rune has no native HTTP image loader).
 - `src/player/`: one playback API over Rune's `Player` and the Linux GStreamer backend.
+- `src/subtitles.rs`: subtitle tracks, the remembered language, and reading WebVTT/SRT cues.
 - `src/updates/`: finding releases on GitHub, versions and tracks, and putting an update in
   place (ported from Postden's `postden-update`); `src/updater.rs`: the update state the UI shows.
 - `scripts/`: `release.py` (versions and tags), `bundle-macos.sh`, `sign-macos.sh`,
@@ -188,7 +201,9 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 The live test signs in with Quick Connect (approving the code as an admin), browses, resolves
-stream URLs, reports playback, downloads every movie, and checks offline detection.
+stream URLs, reports playback, downloads every movie, and checks offline detection. It also
+fetches, burns in and downloads the subtitles of the sample the script makes with an embedded
+SRT, a PGS track and an external `.srt`.
 
 Rune debug builds can be driven headlessly, which is how the UI flows were checked:
 
