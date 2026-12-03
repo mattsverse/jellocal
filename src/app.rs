@@ -27,6 +27,8 @@ const SEARCH_LIMIT: usize = 100;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
+/// Shown when the player can't change the speed of what it plays.
+const SPEED_REFUSED: &str = "This stream can't change speed.";
 /// How long the player's controls stay up with nothing happening, while playing.
 pub const CONTROLS_IDLE: Duration = Duration::from_secs(3);
 
@@ -108,6 +110,9 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
+    /// A speed asked for while it loaded: the player may still refuse it (on Linux, a stream
+    /// the server can't seek in), so it's kept for later items only once playback starts at it.
+    pub asked_speed: Option<Speed>,
     pub last_report: f64,
     pub last_time: f64,
     pub last_status: Option<Status>,
@@ -916,6 +921,7 @@ impl App {
             choice,
             local,
             scrub: None,
+            asked_speed: None,
             last_report: start,
             last_time: start,
             last_status: None,
@@ -947,17 +953,42 @@ impl App {
     /// Plays at `speed`. For audio it's kept for later items too (see `starting_speed`).
     pub fn set_speed(&mut self, speed: Speed) {
         self.menu = None;
-        let Some(np) = self.playing.as_ref().filter(|_| SPEED_SUPPORTED) else {
+        let Some(np) = self.playing.as_mut().filter(|_| SPEED_SUPPORTED) else {
             return;
         };
         if speed == np.player.speed() {
             return;
         }
         if !np.player.set_speed(speed) {
-            self.toast = Some("This stream can't change speed.".into());
+            self.toast = Some(SPEED_REFUSED.into());
+        } else if np.player.status() == Status::Loading {
+            np.asked_speed = Some(speed);
+        } else if np.player.is_audio() {
+            self.keep_audio_speed(speed);
+        }
+    }
+
+    /// A speed asked for while loading, once playback has started: kept if it plays at it,
+    /// otherwise the player refused it.
+    fn settle_asked_speed(&mut self) {
+        let Some(np) = self.playing.as_mut() else {
+            return;
+        };
+        if np.player.status() == Status::Loading {
             return;
         }
-        if np.player.is_audio() && self.settings.audio_speed != speed {
+        let Some(asked) = np.asked_speed.take() else {
+            return;
+        };
+        if np.player.speed() != asked {
+            self.toast = Some(SPEED_REFUSED.into());
+        } else if np.player.is_audio() {
+            self.keep_audio_speed(asked);
+        }
+    }
+
+    fn keep_audio_speed(&mut self, speed: Speed) {
+        if self.settings.audio_speed != speed {
             self.settings.audio_speed = speed;
             best_effort("saving settings", self.settings.save(&self.paths));
         }
@@ -1043,6 +1074,7 @@ impl App {
             tx.set_keep_awake(playing_now);
         }
         let menu_open = self.menu.is_some();
+        self.settle_asked_speed();
         let Some(np) = self.playing.as_mut() else {
             return false;
         };
