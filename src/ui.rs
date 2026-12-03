@@ -1,11 +1,11 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
-use crate::app::{App, Connection, Loadable, Page, QualityMenu, SignIn};
+use crate::app::{App, Connection, Loadable, Menu, Page, QualityMenu, SignIn};
 use crate::downloads::format_bytes;
 use crate::icons;
 use crate::jellyfin::BaseItem;
 use crate::jellyfin::Quality;
-use crate::player::{Status, format_time};
+use crate::player::{SPEED_SUPPORTED, Speed, Status, format_time};
 use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
 use rune::tok::{self, TextStyle, Theme, type_};
@@ -200,15 +200,38 @@ fn quality_select(s: &App, key: &str, menu: QualityMenu, k: &Kit, placement: Pla
             .width(170.0)
             .menu_width(200.0)
             .placement(placement)
-            .open(s.quality_menu == Some(menu))
-            .on_toggle(move |s: &mut App| s.toggle_quality_menu(menu))
-            .on_close(|s: &mut App| s.quality_menu = None)
+            .open(s.menu == Some(Menu::Quality(menu)))
+            .on_toggle(move |s: &mut App| s.toggle_menu(Menu::Quality(menu)))
+            .on_close(|s: &mut App| s.menu = None)
             .on_choose(move |s: &mut App, label: &str, _: &mut Tx| {
                 if let Some(q) = Quality::ALL.into_iter().find(|q| q.label() == label) {
                     match menu {
                         QualityMenu::Stream => s.set_stream_quality(q),
                         QualityMenu::Download => s.set_download_quality(q),
                     }
+                }
+            })
+            .build(k, layer)
+    })
+}
+
+/// The player's speed picker, a rune-kit `Select` like the quality one.
+fn speed_select(s: &App, current: Speed, k: &Kit) -> El {
+    let labels: Vec<String> = Speed::ALL.into_iter().map(Speed::label).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    with_layer(|layer| {
+        Select::new("player/speed", &labels)
+            .label("Playback speed")
+            .current(Some(&current.label()))
+            .width(84.0)
+            .menu_width(120.0)
+            .placement(Placement::TopEnd)
+            .open(s.menu == Some(Menu::Speed))
+            .on_toggle(|s: &mut App| s.toggle_menu(Menu::Speed))
+            .on_close(|s: &mut App| s.menu = None)
+            .on_choose(|s: &mut App, label: &str, _: &mut Tx| {
+                if let Some(speed) = Speed::ALL.into_iter().find(|v| v.label() == label) {
+                    s.set_speed(speed);
                 }
             })
             .build(k, layer)
@@ -1602,6 +1625,7 @@ fn player_view(
             .on_press(|s: &mut App| s.toggle_mute()),
         )
         .child(volume)
+        .children(SPEED_SUPPORTED.then(|| speed_select(s, p.speed(), pk)))
         .child(
             ctl(
                 "player/fullscreen",
@@ -1733,8 +1757,8 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         s.confirm_sign_out = false;
         return true;
     }
-    if s.quality_menu.is_some() && matches!(event.key, Key::Escape) {
-        s.quality_menu = None;
+    if s.menu.is_some() && matches!(event.key, Key::Escape) {
+        s.menu = None;
         return true;
     }
     if s.playing.is_some() {
@@ -1755,6 +1779,8 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
                 s.set_volume(down);
             }
             Key::Text(c) if c == "m" => s.toggle_mute(),
+            Key::Text(c) if c == "<" => s.step_speed(false),
+            Key::Text(c) if c == ">" => s.step_speed(true),
             Key::Text(c) if c == "f" => tx.toggle_full_screen(),
             // The first Escape leaves full screen; only one in a window closes the player.
             Key::Escape if s.full_screen.get() => tx.set_full_screen(false),

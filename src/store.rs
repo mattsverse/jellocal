@@ -103,9 +103,24 @@ pub struct Settings {
     /// Where downloads are kept; `None` is the default, `Paths::media_dir`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<PathBuf>,
+    /// The speed audio (music, audiobooks, podcasts) plays at, kept from one item to the next.
+    /// Video always starts at 1×.
+    #[serde(default)]
+    pub audio_speed: crate::player::Speed,
 }
 
 impl Settings {
+    /// The speed an item starts at: the one audio last played at, and 1× for video. Speeding
+    /// through audiobooks and podcasts is a habit worth keeping; a video sped up for one lecture
+    /// shouldn't carry over to the next film.
+    pub const fn starting_speed(&self, audio: bool) -> crate::player::Speed {
+        if audio {
+            self.audio_speed
+        } else {
+            crate::player::Speed::NORMAL
+        }
+    }
+
     /// The folder new downloads go to.
     pub fn downloads_dir(&self, paths: &Paths) -> PathBuf {
         self.download_dir
@@ -381,6 +396,44 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_speed_is_kept_and_defaults_to_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().to_path_buf(),
+        };
+        // A settings file from before speeds existed.
+        std::fs::write(paths.settings(), br#"{"stream_quality":"720p-4"}"#).unwrap();
+        let mut settings = Settings::load(&paths);
+        assert_eq!(
+            settings.stream_quality,
+            crate::jellyfin::Quality::Hd720,
+            "the rest of the file still loads"
+        );
+        assert_eq!(
+            settings.audio_speed,
+            crate::player::Speed::NORMAL,
+            "no saved speed is 1×"
+        );
+        settings.audio_speed = crate::player::Speed::from(150);
+        assert_eq!(
+            settings.starting_speed(true),
+            crate::player::Speed::from(150),
+            "audio starts at the kept speed"
+        );
+        assert_eq!(
+            settings.starting_speed(false),
+            crate::player::Speed::NORMAL,
+            "video starts at 1×"
+        );
+        settings.save(&paths).unwrap();
+        assert_eq!(
+            Settings::load(&paths),
+            settings,
+            "the speed survives a restart"
+        );
+    }
 
     fn record(id: &str, kind: &str, series: Option<&str>, ep: i32) -> DownloadRecord {
         DownloadRecord {

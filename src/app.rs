@@ -6,7 +6,7 @@
 use crate::artwork::Artwork;
 use crate::downloads::{self, Job};
 use crate::jellyfin::{ApiError, BaseItem, Client, Quality, StreamChoice, normalize_server_url};
-use crate::player::{MediaPlayer, Source, Status};
+use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
 use crate::store::{
     self, DownloadIndex, DownloadRecord, Paths, PendingDownload, Session, Settings,
 };
@@ -27,6 +27,8 @@ const SEARCH_LIMIT: usize = 100;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
+/// Shown when the player can't change the speed of what it plays.
+const SPEED_REFUSED: &str = "This stream can't change speed.";
 /// How long the player's controls stay up with nothing happening, while playing.
 pub const CONTROLS_IDLE: Duration = Duration::from_secs(3);
 
@@ -53,11 +55,19 @@ pub struct Folder {
     pub loading_more: bool,
 }
 
-/// Which quality the open quality list sets.
+/// Which quality a quality list sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityMenu {
     Stream,
     Download,
+}
+
+/// A list open over the button that opened it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Quality(QualityMenu),
+    /// The player's speeds.
+    Speed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +110,10 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
+    /// The speed last asked for, until playback runs: the player may yet refuse it (on Linux,
+    /// a stream the server can't seek in), so it's kept for later items only once it plays at
+    /// it (see [`settle`]).
+    pub asked_speed: Option<Speed>,
     pub last_report: f64,
     pub last_time: f64,
     pub last_status: Option<Status>,
@@ -150,8 +164,8 @@ pub struct App {
     /// Playback volume, 0 to 1, kept from one item to the next.
     pub volume: f32,
     pub updater: Updater,
-    /// The quality list open over the player's or a download's quality button.
-    pub quality_menu: Option<QualityMenu>,
+    /// The list open over the player's quality or speed button, or a download's quality button.
+    pub menu: Option<Menu>,
     pub settings: Settings,
     pub toast_since: Option<f64>,
     /// The folder existing downloads are moving to, while they move.
@@ -200,7 +214,7 @@ impl App {
             scrub_width: 1.0,
             volume: 1.0,
             updater: Updater::new(),
-            quality_menu: None,
+            menu: None,
             full_screen: Cell::new(false),
             settings: Settings::load(&paths),
             toast_since: None,
@@ -304,28 +318,28 @@ impl App {
     /// Sets the quality remote streams play at, and replays the stream on screen at it from
     /// where it is now. A local copy keeps playing as it is.
     pub fn set_stream_quality(&mut self, quality: Quality) {
-        self.quality_menu = None;
+        self.menu = None;
         if quality == self.settings.stream_quality {
             return;
         }
         self.settings.stream_quality = quality;
         best_effort("saving settings", self.settings.save(&self.paths));
         if let Some(np) = self.playing.as_ref().filter(|np| !np.local) {
-            let (item, at) = (np.item.clone(), np.player.time());
+            let (item, at, speed) = (np.item.clone(), np.player.time(), np.player.speed());
             np.player.pause();
-            self.open_stream(item, Some(at));
+            self.open_stream(item, Some(at), speed);
         }
     }
 
     /// Sets the quality new downloads are made at.
     pub fn set_download_quality(&mut self, quality: Quality) {
-        self.quality_menu = None;
+        self.menu = None;
         self.settings.download_quality = quality;
         best_effort("saving settings", self.settings.save(&self.paths));
     }
 
-    pub fn toggle_quality_menu(&mut self, menu: QualityMenu) {
-        self.quality_menu = if self.quality_menu == Some(menu) {
+    pub fn toggle_menu(&mut self, menu: Menu) {
+        self.menu = if self.menu == Some(menu) {
             None
         } else {
             Some(menu)
@@ -799,6 +813,7 @@ impl App {
     pub fn play(&mut self, item: &BaseItem) {
         let item = self.best_item(item);
         let waker = self.waker.clone();
+        let speed = self.starting_speed(&item);
         if let Some(path) = self.downloads.local_path(&self.paths, &item.id) {
             let start = self
                 .downloads
@@ -814,14 +829,24 @@ impl App {
                 play_session_id: String::new(),
                 method: "DirectPlay",
             });
-            self.start_playing(item, player, choice, true, start);
+            self.start_playing(item, player, choice, true, start, speed);
             return;
         }
-        self.open_stream(item, None);
+        self.open_stream(item, None, speed);
     }
 
-    /// Streams `item` at the chosen quality from `start` (or where the server says it was left).
-    fn open_stream(&mut self, item: BaseItem, start: Option<f64>) {
+    /// The speed `item` starts at (see `Settings::starting_speed`).
+    fn starting_speed(&self, item: &BaseItem) -> Speed {
+        if SPEED_SUPPORTED {
+            self.settings.starting_speed(item.is_audio())
+        } else {
+            Speed::NORMAL
+        }
+    }
+
+    /// Streams `item` at the chosen quality and `speed`, from `start` (or where the server says
+    /// it was left).
+    fn open_stream(&mut self, item: BaseItem, start: Option<f64>, speed: Speed) {
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             self.toast = Some("This isn't downloaded, and the server can't be reached.".into());
             return;
@@ -844,13 +869,23 @@ impl App {
                 match res {
                     Ok(choice) => {
                         let start = start.or_else(|| item.resume_seconds()).unwrap_or(0.0);
+                        // Reopening what plays (at another quality): at the speed it has now,
+                        // which may have changed while this stream was found.
+                        // A speed still waiting to be confirmed carries over, to be confirmed by
+                        // the new stream.
+                        let same = s.playing.as_ref().filter(|np| np.item.id == item.id);
+                        let (speed, asked) =
+                            same.map_or((speed, None), |np| (np.player.speed(), np.asked_speed));
                         let player = MediaPlayer::open(
                             &Source::Url(choice.url.clone()),
                             item.is_audio(),
                             start,
                             s.waker.clone(),
                         );
-                        s.start_playing(item, player, Some(choice), false, start);
+                        s.start_playing(item, player, Some(choice), false, start, speed);
+                        if let Some(np) = s.playing.as_mut() {
+                            np.asked_speed = asked;
+                        }
                     }
                     Err(e) => s.on_api_error(e),
                 }
@@ -865,9 +900,13 @@ impl App {
         choice: Option<StreamChoice>,
         local: bool,
         start: f64,
+        speed: Speed,
     ) {
         self.stop_playback();
         player.set_volume(self.volume);
+        if speed != Speed::NORMAL {
+            player.set_speed(speed);
+        }
         if let (Some(client), Some(choice)) = (
             self.client.clone().filter(|_| self.is_online()),
             choice.clone(),
@@ -886,6 +925,7 @@ impl App {
             choice,
             local,
             scrub: None,
+            asked_speed: None,
             last_report: start,
             last_time: start,
             last_status: None,
@@ -911,6 +951,58 @@ impl App {
             if self.volume > 0.0 && np.player.muted() {
                 np.player.set_muted(false);
             }
+        }
+    }
+
+    /// Plays at `speed`. For audio it's kept for later items too (see `starting_speed`).
+    pub fn set_speed(&mut self, speed: Speed) {
+        self.menu = None;
+        let Some(np) = self.playing.as_mut().filter(|_| SPEED_SUPPORTED) else {
+            return;
+        };
+        if speed == np.player.speed() {
+            return;
+        }
+        if np.player.set_speed(speed) {
+            // Confirmed (and kept, for audio) once playback runs at it; this replaces any
+            // earlier request still waiting.
+            np.asked_speed = Some(speed);
+        } else {
+            self.toast = Some(SPEED_REFUSED.into());
+        }
+    }
+
+    /// Confirms the speed last asked for once playback runs (see [`settle`]).
+    fn settle_asked_speed(&mut self) {
+        let Some(np) = self.playing.as_mut() else {
+            return;
+        };
+        let Some(asked) = np.asked_speed else {
+            return;
+        };
+        let outcome = settle(asked, &np.player.status(), np.player.speed());
+        if outcome != Settled::Waiting {
+            np.asked_speed = None;
+        }
+        match outcome {
+            Settled::Kept if np.player.is_audio() => self.keep_audio_speed(asked),
+            Settled::Refused => self.toast = Some(SPEED_REFUSED.into()),
+            _ => {}
+        }
+    }
+
+    fn keep_audio_speed(&mut self, speed: Speed) {
+        if self.settings.audio_speed != speed {
+            self.settings.audio_speed = speed;
+            best_effort("saving settings", self.settings.save(&self.paths));
+        }
+    }
+
+    /// One step faster (`up`) or slower than now.
+    pub fn step_speed(&mut self, up: bool) {
+        if let Some(np) = &self.playing {
+            let now = np.player.speed();
+            self.set_speed(if up { now.faster() } else { now.slower() });
         }
     }
 
@@ -985,7 +1077,8 @@ impl App {
             self.keep_awake = playing_now;
             tx.set_keep_awake(playing_now);
         }
-        let menu_open = self.quality_menu.is_some();
+        let menu_open = self.menu.is_some();
+        self.settle_asked_speed();
         let Some(np) = self.playing.as_mut() else {
             return false;
         };
@@ -1009,7 +1102,7 @@ impl App {
             tx.wake_after(Duration::from_millis(250));
         }
         if online
-            && (time - np.last_report).abs() >= PROGRESS_REPORT_SECS
+            && progress_due(time, np.last_report, np.player.speed())
             && let (Some(client), Some(choice)) = (client, np.choice.clone())
         {
             np.last_report = time;
@@ -1504,8 +1597,84 @@ fn remove_partials(dir: &std::path::Path, id: &str) {
     }
 }
 
+/// What came of a speed asked for, as [`settle`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// Still loading: the player hasn't started at any speed yet.
+    Waiting,
+    /// It plays at the speed asked for.
+    Kept,
+    /// It plays, at another speed: the player refused it.
+    Refused,
+    /// It failed to play, so says nothing about the speed.
+    Dropped,
+}
+
+/// What came of asking for `asked`, given the player's `status` and the speed it plays at.
+fn settle(asked: Speed, status: &Status, playing_at: Speed) -> Settled {
+    match status {
+        Status::Loading => Settled::Waiting,
+        Status::Failed(_) => Settled::Dropped,
+        _ if playing_at == asked => Settled::Kept,
+        _ => Settled::Refused,
+    }
+}
+
+/// Whether the server should hear the position again: every [`PROGRESS_REPORT_SECS`] of real
+/// time (so every twenty seconds of the media at 2×), or after a seek of that much.
+fn progress_due(time: f64, last_report: f64, speed: Speed) -> bool {
+    (time - last_report).abs() >= PROGRESS_REPORT_SECS * f64::from(speed.factor())
+}
+
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
     if rune::task::spawn(name, work).is_err() {
         eprintln!("jellocal: no thread available for {name}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Settled, Speed, Status, progress_due, settle};
+
+    #[test]
+    fn a_speed_is_kept_only_once_it_plays() {
+        let fast = Speed::from(150);
+        assert_eq!(
+            settle(fast, &Status::Loading, fast),
+            Settled::Waiting,
+            "loading: not yet"
+        );
+        assert_eq!(
+            settle(fast, &Status::Playing, fast),
+            Settled::Kept,
+            "playing at it"
+        );
+        assert_eq!(
+            settle(fast, &Status::Paused, fast),
+            Settled::Kept,
+            "paused at it"
+        );
+        assert_eq!(
+            settle(fast, &Status::Playing, Speed::NORMAL),
+            Settled::Refused,
+            "the stream went back to 1×"
+        );
+        assert_eq!(
+            settle(fast, &Status::Failed("no".into()), fast),
+            Settled::Dropped,
+            "a failed load keeps nothing"
+        );
+    }
+
+    #[test]
+    fn progress_reports_keep_a_real_time_pace() {
+        assert!(progress_due(10.0, 0.0, Speed::NORMAL), "10 s at 1×");
+        assert!(!progress_due(10.0, 0.0, Speed::from(200)), "only 5 s at 2×");
+        assert!(progress_due(20.0, 0.0, Speed::from(200)), "10 s at 2×");
+        assert!(progress_due(5.0, 0.0, Speed::from(50)), "10 s at 0.5×");
+        assert!(
+            progress_due(0.0, 300.0, Speed::from(200)),
+            "a seek back reports"
+        );
     }
 }
