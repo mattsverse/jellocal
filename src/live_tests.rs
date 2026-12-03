@@ -142,15 +142,16 @@ fn quick_connect_browse_play_and_download() {
         );
         // Chapters and segments go with the download, as the server has them (a server before
         // 10.10 has no segments, which isn't an error).
-        let markers = client.markers(&movie.id).unwrap();
+        let markers = client.markers(&movie.id);
+        let (chapters, segments) = (markers.chapters.unwrap(), markers.segments.unwrap());
         eprintln!(
             "{}: {} chapters, {} segments",
             movie.name,
-            markers.chapters.len(),
-            markers.segments.len()
+            chapters.len(),
+            segments.len()
         );
-        assert_eq!(record.item.chapters, markers.chapters);
-        assert_eq!(record.segments, markers.segments);
+        assert_eq!(record.item.chapters, chapters);
+        assert_eq!(record.segments, segments);
         index.items.insert(movie.id.clone(), *record);
     }
     index.save(&paths).unwrap();

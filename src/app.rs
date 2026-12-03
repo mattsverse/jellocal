@@ -1310,33 +1310,36 @@ impl App {
         let handle = self.handle.clone();
         let id = item_id.to_owned();
         spawn("markers", move || {
-            let markers = match client.markers(&id) {
-                Ok(m) => m,
-                Err(e) => return eprintln!("jellocal: fetching chapters and segments failed: {e}"),
-            };
+            let markers = client.markers(&id);
             handle.update(move |s, _| s.on_markers(&id, markers));
         });
     }
 
+    /// Takes what the server answered; what it couldn't say keeps what was known.
     fn on_markers(&mut self, id: &str, markers: Markers) {
+        let Markers { chapters, segments } = markers;
         if let Some(np) = self.playing.as_mut().filter(|np| np.item.id == id) {
-            if np.segments != markers.segments {
+            if let Some(segments) = segments.as_ref().filter(|s| **s != np.segments) {
                 // Indices into the old list mean nothing in the new one.
                 np.auto_skipped.clear();
                 np.last_segment = None;
-                np.segments.clone_from(&markers.segments);
+                np.segments.clone_from(segments);
             }
-            if !markers.chapters.is_empty() {
-                np.item.chapters.clone_from(&markers.chapters);
+            if let Some(chapters) = &chapters {
+                np.item.chapters.clone_from(chapters);
             }
         }
         if let Some(rec) = self.downloads.items.get_mut(id) {
-            let chapters = !markers.chapters.is_empty() && rec.item.chapters != markers.chapters;
-            if chapters || rec.segments != markers.segments {
-                if chapters {
-                    rec.item.chapters = markers.chapters;
-                }
-                rec.segments = markers.segments;
+            let chapters = chapters.filter(|c| *c != rec.item.chapters);
+            let segments = segments.filter(|s| *s != rec.segments);
+            let changed = chapters.is_some() || segments.is_some();
+            if let Some(chapters) = chapters {
+                rec.item.chapters = chapters;
+            }
+            if let Some(segments) = segments {
+                rec.segments = segments;
+            }
+            if changed {
                 best_effort("saving downloads", self.downloads.save(&self.paths));
             }
         }

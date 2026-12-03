@@ -326,11 +326,17 @@ impl Client {
         }
     }
 
-    /// `item_id`'s chapters and media segments, for the player and to keep with a download.
-    pub fn markers(&self, item_id: &str) -> ApiResult<Markers> {
-        let chapters = self.item(item_id)?.chapters;
-        let segments = self.media_segments(item_id)?;
-        Ok(Markers { chapters, segments })
+    /// `item_id`'s chapters and media segments, for the player and to keep with a download. Each
+    /// is fetched on its own: one that fails (logged) is `None`, and doesn't cost the other.
+    pub fn markers(&self, item_id: &str) -> Markers {
+        fn fetched<T>(what: &str, res: ApiResult<T>) -> Option<T> {
+            res.map_err(|e| eprintln!("jellocal: fetching {what} failed: {e}"))
+                .ok()
+        }
+        Markers {
+            chapters: fetched("chapters", self.item(item_id).map(|i| i.chapters)),
+            segments: fetched("media segments", self.media_segments(item_id)),
+        }
     }
 
     /// The children of `parent`, shaped by what it is: a library root lists its movies, series or
@@ -989,11 +995,28 @@ mod tests {
             ),
         ]);
         let c = Client::new(base, "dev".into()).with_session("u".into(), "tok".into());
-        let markers = c.markers("i1").unwrap();
-        assert_eq!(markers.chapters.len(), 2);
-        assert_eq!(markers.chapters[1].name.as_deref(), Some("Main"));
-        assert_eq!(markers.segments.len(), 1);
-        assert_eq!(markers.segments[0].kind, SegmentKind::Intro);
+        let markers = c.markers("i1");
+        let chapters = markers.chapters.unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].name.as_deref(), Some("Main"));
+        let segments = markers.segments.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].kind, SegmentKind::Intro);
+    }
+
+    #[test]
+    fn a_failed_segment_request_keeps_the_chapters() {
+        let base = serve(vec![
+            (
+                "200 OK",
+                r#"{"Id":"i1","Chapters":[{"StartPositionTicks":0,"Name":"Start"}]}"#,
+            ),
+            ("500 Internal Server Error", ""),
+        ]);
+        let c = Client::new(base, "dev".into()).with_session("u".into(), "tok".into());
+        let markers = c.markers("i1");
+        assert_eq!(markers.chapters.map(|c| c.len()), Some(1));
+        assert_eq!(markers.segments, None, "unknown, not none");
     }
 
     #[test]

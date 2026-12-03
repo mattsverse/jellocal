@@ -1960,7 +1960,6 @@ fn chapter_select(s: &App, list: &[chapters::Chapter], time: f64, k: &Kit) -> El
             .label("Chapter")
             .placeholder("Chapters")
             .current(current.as_deref())
-            .width(170.0)
             .menu_width(280.0)
             .placement(Placement::TopEnd)
             .open(s.playing.as_ref().is_some_and(|np| np.chapters_menu))
@@ -1981,6 +1980,11 @@ fn chapter_select(s: &App, list: &[chapters::Chapter], time: f64, k: &Kit) -> El
                 }
             })
             .build(k, layer)
+            // The inline trigger is as wide as its text; a long chapter name truncates instead of
+            // pushing the bar's other controls out of the window.
+            .max_w(200.0)
+            .min_w(0.0)
+            .shrink()
     })
 }
 

@@ -135,11 +135,11 @@ pub struct MediaSegmentsResult {
     pub items: Vec<MediaSegment>,
 }
 
-/// An item's chapters and media segments, as the server has them.
+/// An item's chapters and media segments, as the server has them; `None` where asking failed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Markers {
-    pub chapters: Vec<ChapterInfo>,
-    pub segments: Vec<MediaSegment>,
+    pub chapters: Option<Vec<ChapterInfo>>,
+    pub segments: Option<Vec<MediaSegment>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
