@@ -1626,7 +1626,7 @@ fn player_view(
                 Placement::TopEnd,
             )
         });
-    let title = titlebar(insets, CHROME)
+    let title = titlebar(insets, if full_screen { CHROME } else { Color::BLACK })
         .key("player/titlebar")
         .tabs(
             text(np.item.display_title())
@@ -1639,12 +1639,19 @@ fn player_view(
                 .font(type_::LABEL)
                 .color(Color::WHITE.alpha(0.6)),
         )
-        .build(kit(dark))
-        .pin(Some(0.0), Some(0.0), Some(0.0), None)
-        .transition(Transition::opacity());
-    // The video fills the window; the title band and controls float over it and fade out (with
-    // the cursor) after a few seconds of playing untouched. Moving the pointer brings them back.
-    let mut player = el()
+        .build(kit(dark));
+    // The controls float over the video and fade out (with the cursor) after a few seconds of
+    // playing untouched. Moving the pointer brings them back.
+    let mut screen = el()
+        .key("player/screen")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(stage);
+    if np.controls {
+        screen = screen.child(bar);
+    }
+    let player = col()
         .key("player")
         .w_full()
         .h_full()
@@ -1654,12 +1661,24 @@ fn player_view(
         } else {
             Cursor::Hidden
         })
-        .on_pointer_move(|s: &mut App, _| s.show_player_controls())
-        .child(stage);
-    if np.controls {
-        player = player.child(title).child(bar);
+        .on_pointer_move(|s: &mut App, _| s.show_player_controls());
+    if full_screen {
+        // Full screen has no traffic lights, so the video takes the whole screen and the title
+        // floats over it with the controls.
+        let mut player = player.child(screen);
+        if np.controls {
+            player = player.child(
+                title
+                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .transition(Transition::opacity()),
+            );
+        }
+        player
+    } else {
+        // In a window the traffic lights stay put, so the title band holds them above the video
+        // instead of letting them sit over the picture.
+        player.child(title).child(screen)
     }
-    player
 }
 
 /// The translucent black the player's bars sit on over the video.
