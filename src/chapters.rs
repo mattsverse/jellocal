@@ -320,6 +320,15 @@ mod tests {
             ..settings
         };
         assert_eq!(auto_skip(&segments, skipping, 40.0, &[]), Some((1, 90.0)));
+        let both = SkipSettings {
+            recap: SegmentAction::Skip,
+            ..skipping
+        };
+        assert_eq!(
+            auto_skip(&segments, both, 40.0, &[0]),
+            Some((1, 90.0)),
+            "the recap skipped already, the intro inside it still is"
+        );
     }
 
     #[test]
