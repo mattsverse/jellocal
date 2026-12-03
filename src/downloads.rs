@@ -83,11 +83,10 @@ fn download(
 ) -> Result<Option<DownloadRecord>, String> {
     let Request {
         client,
-        paths,
         dir,
-        server_id,
         item,
         quality,
+        ..
     } = *req;
     // Asked at the original's bitrate: a capped download is converted whatever the source is.
     let info = client
@@ -102,14 +101,37 @@ fn download(
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Couldn't use the downloads folder {}: {e}", dir.display()))?;
 
-    let existing = if converted {
+    let mut existing = if converted {
         0
     } else {
         std::fs::metadata(&part).map_or(0, |m| m.len())
     };
-    let (reader, len, partial) = client
-        .open(&url, Some(existing))
-        .map_err(|e| e.to_string())?;
+    // A `.part` as long as the file (or longer) has nothing left to fetch, and asking for the
+    // bytes after its end gets HTTP 416. A whole one only needs its rename; anything else is
+    // stale (the file changed on the server), so it starts over.
+    if let Some(size) = expected.filter(|&size| existing > 0 && existing >= size) {
+        if existing == size {
+            return finish(req, &part, &final_path, &ext, size).map(Some);
+        }
+        best_effort(
+            "removing a stale partial download",
+            std::fs::remove_file(&part),
+        );
+        existing = 0;
+    }
+    let opened = match client.open(&url, Some(existing)) {
+        // The server's file no longer matches the `.part`: start again from the top.
+        Err(crate::jellyfin::ApiError::Status(416)) if existing > 0 => {
+            best_effort(
+                "removing a stale partial download",
+                std::fs::remove_file(&part),
+            );
+            existing = 0;
+            client.open(&url, None)
+        }
+        other => other,
+    };
+    let (reader, len, partial) = opened.map_err(|e| e.to_string())?;
     let resuming = partial && existing > 0;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -127,18 +149,17 @@ fn download(
     let mut last_emit = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            // A converted file can't be resumed, so its partial file is useless.
-            if converted {
-                best_effort("removing a cancelled download", std::fs::remove_file(&part));
-            }
-            return Ok(None);
+            return Ok(cancelled(file, &part));
         }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("Download interrupted: {e}"))?;
         if n == 0 {
             break;
+        }
+        // Checked again after a read, which may have blocked for a long time.
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(cancelled(file, &part));
         }
         file.write_all(&buf[..n])
             .map_err(|e| format!("Couldn't write the file: {e}"))?;
@@ -157,12 +178,38 @@ fn download(
             "Download ended early ({done} of {total} bytes). Try again to resume."
         ));
     }
-    std::fs::rename(&part, &final_path).map_err(|e| e.to_string())?;
+    finish(req, &part, &final_path, &ext, done).map(Some)
+}
+
+/// A cancelled download is gone for good, so its partial file goes too.
+fn cancelled(file: std::fs::File, part: &Path) -> Option<DownloadRecord> {
+    drop(file);
+    best_effort("removing a cancelled download", std::fs::remove_file(part));
+    None
+}
+
+/// Turns a complete `.part` into the download: renames it, fixes it up, and fetches its poster.
+fn finish(
+    req: &Request<'_>,
+    part: &Path,
+    final_path: &Path,
+    ext: &str,
+    size: u64,
+) -> Result<DownloadRecord, String> {
+    let Request {
+        client,
+        paths,
+        dir,
+        server_id,
+        item,
+        quality,
+    } = *req;
+    std::fs::rename(part, final_path).map_err(|e| e.to_string())?;
     // Apple's players show no picture for HEVC tagged `hev1`, which a remux from Matroska gives.
-    if cfg!(target_os = "macos") && matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+    if cfg!(target_os = "macos") && matches!(ext, "mp4" | "m4v" | "mov") {
         best_effort(
             "tagging HEVC for Apple",
-            crate::mp4::tag_hevc_for_apple(&final_path),
+            crate::mp4::tag_hevc_for_apple(final_path),
         );
     }
 
@@ -183,13 +230,13 @@ fn download(
         }
     });
 
-    Ok(Some(DownloadRecord {
+    Ok(DownloadRecord {
         item: item.clone(),
         server_id: server_id.to_owned(),
         file: final_path
             .file_name()
             .map_or_default(|n| n.to_string_lossy().into_owned()),
-        size: done,
+        size,
         image,
         position: item.resume_seconds().unwrap_or(0.0),
         completed_at: now_secs(),
@@ -204,7 +251,7 @@ fn download(
             .and_then(crate::util::parse_rfc3339)
             .unwrap_or(0),
         pending_sync: false,
-    }))
+    })
 }
 
 pub fn format_bytes(bytes: u64) -> String {

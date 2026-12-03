@@ -347,6 +347,30 @@ impl Client {
         self.get("/Items", &q)
     }
 
+    /// Titles across every library whose name matches `term`: films, shows, episodes, albums,
+    /// artists, songs and collections, as many as `limit`.
+    pub fn search(&self, term: &str, limit: usize) -> ApiResult<Vec<BaseItem>> {
+        let user = self.user_id()?;
+        let limit = limit.to_string();
+        let res: ItemsResult = self.get(
+            "/Items",
+            &[
+                ("userId", user),
+                ("searchTerm", term),
+                ("recursive", "true"),
+                (
+                    "includeItemTypes",
+                    "Movie,Series,Episode,MusicAlbum,MusicArtist,Audio,BoxSet",
+                ),
+                ("limit", &limit),
+                ("fields", "Overview,PrimaryImageAspectRatio"),
+                ("enableImageTypes", "Primary"),
+                ("imageTypeLimit", "1"),
+            ],
+        )?;
+        Ok(res.items)
+    }
+
     /// Asks the server how to play `item_id` with this platform's device profile.
     /// The user's data (position, played, last played) for `ids`, in one request.
     pub fn user_data(&self, ids: &[String]) -> ApiResult<Vec<BaseItem>> {

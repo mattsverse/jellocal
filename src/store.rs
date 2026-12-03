@@ -56,7 +56,7 @@ impl Paths {
 }
 
 /// Keeps ids and extensions from the server safe to use as file names.
-fn sanitize(s: &str) -> String {
+pub fn sanitize(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(64)

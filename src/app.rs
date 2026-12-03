@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 200;
+const SEARCH_LIMIT: usize = 100;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
@@ -65,6 +66,15 @@ pub enum Page {
     Detail(BaseItem),
     Downloads,
     Settings,
+    Search,
+}
+
+/// The last search run, and what it found.
+pub struct Search {
+    pub term: String,
+    /// Whether it looked only through the downloads (the server couldn't be reached).
+    pub offline: bool,
+    pub results: Loadable<Vec<BaseItem>>,
 }
 
 pub enum SignIn {
@@ -113,6 +123,8 @@ pub struct App {
     pub connection: Connection,
 
     pub server_input: TextEdit,
+    pub search_input: TextEdit,
+    pub search: Option<Search>,
     pub sign_in: SignIn,
 
     pub nav: Vec<Page>,
@@ -122,6 +134,9 @@ pub struct App {
 
     pub downloads: DownloadIndex,
     pub jobs: BTreeMap<String, Job>,
+    /// Cancelled downloads whose thread hasn't stopped yet (it may be waiting on the server),
+    /// by item id. The same item can't start again until it has, as both would write one file.
+    pub stopping: BTreeMap<String, Arc<AtomicBool>>,
 
     pub playing: Option<NowPlaying>,
     /// A starting stream, so a second click doesn't open two.
@@ -160,6 +175,8 @@ impl App {
             client: None,
             connection: Connection::Checking,
             server_input,
+            search_input: TextEdit::default(),
+            search: None,
             sign_in: SignIn::Server {
                 checking: false,
                 error: None,
@@ -170,6 +187,7 @@ impl App {
             details: HashMap::new(),
             downloads,
             jobs: BTreeMap::new(),
+            stopping: BTreeMap::new(),
             playing: None,
             opening: None,
             toast: None,
@@ -583,6 +601,69 @@ impl App {
         }
     }
 
+    pub fn open_search(&mut self, tx: &mut Tx) {
+        if self.page() != &Page::Search {
+            self.nav.push(Page::Search);
+        }
+        tx.focus_when_shown("search-field", false);
+    }
+
+    /// Searches the server for what's in the search field, or the downloads when offline.
+    pub fn run_search(&mut self) {
+        let term = self.search_input.text.trim().to_owned();
+        if term.is_empty() {
+            self.search = None;
+            return;
+        }
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            let needle = term.to_lowercase();
+            let mut found: Vec<BaseItem> = self
+                .downloads
+                .items
+                .values()
+                .map(|r| &r.item)
+                .filter(|i| {
+                    [Some(&i.name), i.series_name.as_ref(), i.album.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|n| n.to_lowercase().contains(&needle))
+                })
+                .cloned()
+                .collect();
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            self.search = Some(Search {
+                term,
+                offline: true,
+                results: Loadable::Ready(found),
+            });
+            return;
+        };
+        self.search = Some(Search {
+            term: term.clone(),
+            offline: false,
+            results: Loadable::Loading,
+        });
+        let handle = self.handle.clone();
+        spawn("search", move || {
+            let res = client.search(&term, SEARCH_LIMIT);
+            handle.update(move |s, _| {
+                // A newer search has started since: this one's answer is stale.
+                let Some(search) = s.search.as_mut().filter(|x| x.term == term && !x.offline)
+                else {
+                    return;
+                };
+                search.results = match res {
+                    Ok(items) => Loadable::Ready(items),
+                    Err(ApiError::Unreachable(why)) => {
+                        s.connection = Connection::Offline(why);
+                        Loadable::Failed("The server can't be reached.".into())
+                    }
+                    Err(e) => Loadable::Failed(e.to_string()),
+                };
+            });
+        });
+    }
+
     pub fn go_home(&mut self) {
         self.nav.truncate(1);
     }
@@ -960,6 +1041,11 @@ impl App {
         {
             return;
         }
+        if self.stopping.contains_key(&item.id) {
+            self.toast =
+                Some("Still stopping the last download of this. Try again shortly.".into());
+            return;
+        }
         // A retry picks up the saved request, so it keeps its quality and its `.part`.
         let pending = self
             .downloads
@@ -990,7 +1076,8 @@ impl App {
                 // Finished after all (the app quit as it landed).
                 self.downloads.pending.remove(&p.item.id);
                 best_effort("saving downloads", self.downloads.save(&self.paths));
-            } else if !self.jobs.contains_key(&p.item.id) {
+            } else if !self.jobs.contains_key(&p.item.id) && !self.stopping.contains_key(&p.item.id)
+            {
                 self.spawn_download(client.clone(), p);
             }
         }
@@ -1020,7 +1107,8 @@ impl App {
                 };
                 downloads::run(&request, &cancel, &|event| {
                     let id = id.clone();
-                    handle.update(move |s, _| s.on_download_event(&id, event));
+                    let run = Arc::clone(&cancel);
+                    handle.update(move |s, _| s.on_download_event(&id, &run, event));
                 });
             });
         if let Err(e) = spawned {
@@ -1218,7 +1306,21 @@ impl App {
         });
     }
 
-    fn on_download_event(&mut self, id: &str, event: downloads::Event) {
+    /// `run` is the cancel flag of the thread that sent `event`, which tells its events apart
+    /// from those of a newer download of the same item.
+    fn on_download_event(&mut self, id: &str, run: &Arc<AtomicBool>, event: downloads::Event) {
+        let current = self
+            .jobs
+            .get(id)
+            .is_some_and(|job| Arc::ptr_eq(&job.cancel, run));
+        if !current {
+            // A cancelled download's thread, catching up. Once it ends, the item can start again.
+            let ended = !matches!(event, downloads::Event::Progress { .. });
+            if ended && self.stopping.get(id).is_some_and(|s| Arc::ptr_eq(s, run)) {
+                self.stopping.remove(id);
+            }
+            return;
+        }
         match event {
             downloads::Event::Progress { done, total } => {
                 if let Some(job) = self.jobs.get_mut(id) {
@@ -1250,11 +1352,17 @@ impl App {
         }
     }
 
+    /// Stops a download, or clears a failed one, and forgets it: it goes from the list at once
+    /// and won't come back on the next launch. A running one's thread stops in the background.
     pub fn cancel_download(&mut self, id: &str) {
-        if let Some(job) = self.jobs.get(id) {
+        if let Some(job) = self.jobs.remove(id) {
             job.cancel.store(true, Ordering::Relaxed);
-            if !job.is_running() {
-                self.jobs.remove(id);
+            if job.is_running() {
+                // Its thread removes the partial file once it notices.
+                self.stopping.insert(id.to_owned(), job.cancel);
+            } else if let Some(p) = self.downloads.pending.get(id) {
+                // A failed download's thread is done: its partial file can go now.
+                remove_partials(&p.dir, id);
             }
         }
         // Cancelled for good: it won't come back on the next launch.
@@ -1369,6 +1477,26 @@ fn check_writable(dir: &std::path::Path) -> std::io::Result<()> {
     let probe = dir.join(".jellocal-write-test");
     std::fs::write(&probe, b"")?;
     std::fs::remove_file(probe)
+}
+
+/// Deletes the `<id>.<ext>.part` files a download of `id` left in `dir`.
+fn remove_partials(dir: &std::path::Path, id: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{}.", store::sanitize(id));
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let part = std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|e| e == "part");
+        if name.starts_with(&prefix) && part {
+            best_effort(
+                "removing a partial download",
+                std::fs::remove_file(entry.path()),
+            );
+        }
+    }
 }
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {

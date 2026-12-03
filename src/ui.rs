@@ -535,6 +535,7 @@ fn shell(s: &App, t: &Theme, dark: bool, scale: f32, insets: ChromeInsets) -> El
         Page::Detail(item) => detail(s, item, t, dark, scale),
         Page::Downloads => downloads_page(s, t, dark, scale),
         Page::Settings => settings_page(s, t, dark),
+        Page::Search => search_page(s, t, dark, scale),
     };
     col()
         .w_full()
@@ -555,6 +556,7 @@ fn page_title(s: &App) -> String {
         Page::Folder(i) | Page::Detail(i) => i.name.clone(),
         Page::Downloads => "Downloads".into(),
         Page::Settings => "Settings".into(),
+        Page::Search => "Search".into(),
     }
 }
 
@@ -612,6 +614,12 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     }
     if let Some(control) = update_control(s, t, dark) {
         right = right.child(control);
+    }
+    if s.page() != &Page::Search {
+        right = right.child(
+            button("search", "Search", t, false, dark)
+                .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_search(tx)),
+        );
     }
     let active = s.jobs.values().filter(|j| j.is_running()).count();
     let dl_label = if active > 0 {
@@ -928,6 +936,59 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     scroll_page(&format!("page/detail/{}", item.id), col().child(content))
 }
 
+fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
+    let placeholder = if s.is_online() {
+        "Films, shows, episodes, music…"
+    } else {
+        "Search your downloads"
+    };
+    let field = TextField::new("Search", &s.search_input)
+        .hide_label()
+        .placeholder(placeholder)
+        .on_edit(|s: &mut App| &mut s.search_input)
+        .on_submit(|s: &mut App, _: &mut Tx| s.run_search())
+        .build(kit(dark))
+        .key("search-field");
+    let bar = row()
+        .w_full()
+        .max_w(560.0)
+        .gap(8.0)
+        .items_center()
+        .child(el().grow(1.0).min_w(0.0).child(field))
+        .child(button("search-go", "Search", t, true, dark).on_press(|s: &mut App| s.run_search()));
+    let mut content = col().child(bar);
+    if let Some(search) = &s.search {
+        match &search.results {
+            Loadable::Loading => {
+                content = content.child(skeleton_grid("loading/search", (160.0, 240.0), 8, t));
+            }
+            Loadable::Failed(e) => {
+                content =
+                    content.child(text(e.clone()).font(type_::BODY).color(danger(dark)).wrap());
+            }
+            Loadable::Ready(items) if items.is_empty() => {
+                let msg = if search.offline {
+                    format!("None of your downloads match “{}”.", search.term)
+                } else {
+                    format!("Nothing matches “{}”.", search.term)
+                };
+                content = content.child(text(msg).font(type_::BODY).color(t.text_secondary));
+            }
+            Loadable::Ready(items) => {
+                if search.offline {
+                    content = content.child(
+                        text("You're offline, so only your downloads were searched.")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    );
+                }
+                content = content.child(grid(items.iter().map(|i| card(s, i, scale, t, dark))));
+            }
+        }
+    }
+    scroll_page("page/search", content)
+}
+
 fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
     let id = item.id.clone();
     if s.downloads.get(&item.id).is_some() {
@@ -940,10 +1001,21 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
                 .on_press(move |s: &mut App| s.cancel_download(&id))
         } else {
             let it = item.clone();
-            button("dl-retry", "Retry download", t, false, dark).on_press(move |s: &mut App| {
-                s.jobs.remove(&it.id);
-                s.start_download(&it);
-            })
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    button("dl-retry", "Retry download", t, false, dark).on_press(
+                        move |s: &mut App| {
+                            s.jobs.remove(&it.id);
+                            s.start_download(&it);
+                        },
+                    ),
+                )
+                .child(
+                    button("dl-discard", "Remove", t, false, dark)
+                        .on_press(move |s: &mut App| s.cancel_download(&id)),
+                )
         };
     }
     if !s.is_online() {
@@ -1670,6 +1742,10 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => return false,
         }
+        return true;
+    }
+    if event.is_command('f') && (s.session.is_some() || s.browse_offline) {
+        s.open_search(tx);
         return true;
     }
     match &event.key {
