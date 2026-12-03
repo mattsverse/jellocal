@@ -42,12 +42,14 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
-          # Only what this job runs: rust everywhere, plus python for the release helpers (Linux)
-          # and the bundle's Info.plist (macOS). The hooks' tools and the website's bun stay local.
-          install_args: ${{ runner.os == 'Windows' && 'rust' || 'rust python' }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only what this job runs: rust and mbx everywhere, plus python for the release helpers
+          # (Linux) and the bundle's Info.plist (macOS). The hooks' tools and the website's bun stay
+          # local.
+          install_args: ${{ runner.os == 'Windows' && 'rust mr-boxington' || 'rust mr-boxington python' }}
+      # Uses the mbx that mise installed (no `version`), and keeps the cache in the GitHub cache.
+      # It saves only after a push to main; PRs and the merge queue restore without saving.
+      # mise.toml's mr_boxington option sends plain `cargo` through mbx.
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --check
@@ -85,9 +87,11 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
-          install_args: rust python
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          install_args: rust mr-boxington python
+      # Its own key: the cache key covers the OS and rustc, not the job, so it would otherwise
+      # share an entry with check (macos-15).
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-key-suffix: bundle
       - name: Build app bundle
         run: bash scripts/bundle-macos.sh

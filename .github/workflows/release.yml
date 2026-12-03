@@ -114,7 +114,12 @@ jobs:
           version: 2026.11.6
           cache: false
           # nfpm builds the Linux packages; Windows gets VERSION from the environment, so no python.
-          install_args: ${{ runner.os == 'Windows' && 'rust' || 'rust python nfpm' }}
+          install_args: ${{ runner.os == 'Windows' && 'rust mr-boxington' || 'rust mr-boxington python nfpm' }}
+      # mise.toml sends cargo through mbx. The local backend keeps its cache on this fresh runner,
+      # never restoring or saving one, so no cache from outside the job can reach the binaries.
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        with:
+          backend: local
       - uses: ./.github/actions/install-system-deps
       - name: Add Rust target
         run: rustup target add "${{ matrix.target }}"
@@ -153,7 +158,11 @@ jobs:
         with:
           version: 2026.11.6
           cache: false
-          install_args: rust python
+          install_args: rust mr-boxington python
+      # See the build job: a local cache only, never restored or saved.
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        with:
+          backend: local
       - name: Add Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Build universal app
