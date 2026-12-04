@@ -79,6 +79,23 @@ fn mkv_transcode() -> Value {
 /// Whether this platform's player switches between the audio tracks within a file.
 pub const SWITCHES_AUDIO_IN_FILE: bool = cfg!(target_os = "linux");
 
+/// Subtitle formats the server sends as a file (converted to `WebVTT`), which the app draws itself.
+const TEXT_SUBTITLES: &[&str] = &[
+    "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "ttml", "smi", "sami", "microdvd",
+];
+/// Bitmap subtitle formats, which only show burned into a transcode.
+const IMAGE_SUBTITLES: &[&str] = &["pgs", "pgssub", "dvdsub", "dvbsub", "vobsub", "sub", "idx"];
+
+fn subtitle_profiles() -> Value {
+    let text = TEXT_SUBTITLES
+        .iter()
+        .map(|f| json!({"Format": f, "Method": "External"}));
+    let image = IMAGE_SUBTITLES
+        .iter()
+        .map(|f| json!({"Format": f, "Method": "Encode"}));
+    Value::Array(text.chain(image).collect())
+}
+
 pub fn device_profile() -> Value {
     let (video_direct, audio_codecs, transcode) = if cfg!(target_os = "macos") {
         (
@@ -142,7 +159,7 @@ pub fn device_profile() -> Value {
         ],
         "ContainerProfiles": [],
         "CodecProfiles": [],
-        "SubtitleProfiles": [],
+        "SubtitleProfiles": subtitle_profiles(),
     })
 }
 
@@ -164,5 +181,22 @@ mod tests {
         let p = device_profile();
         assert_eq!(p["DirectPlayProfiles"].as_array().unwrap().len(), 2);
         assert_eq!(p["TranscodingProfiles"][0]["Type"], "Video");
+    }
+
+    #[test]
+    fn text_subtitles_arrive_as_files_and_bitmaps_are_burned_in() {
+        let p = device_profile();
+        let method = |format: &str| {
+            p["SubtitleProfiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["Format"] == format)
+                .map(|s| s["Method"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(method("subrip").as_deref(), Some("External"));
+        assert_eq!(method("ass").as_deref(), Some("External"));
+        assert_eq!(method("pgssub").as_deref(), Some("Encode"));
+        assert_eq!(method("dvdsub").as_deref(), Some("Encode"));
     }
 }

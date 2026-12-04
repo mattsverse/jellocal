@@ -433,9 +433,9 @@ impl Client {
         Ok(())
     }
 
-    /// Asks the server how to play `item_id` at `quality`, with its own choice of audio track:
-    /// direct play when the source is under its bitrate and this platform opens it, else a
-    /// transcode within it.
+    /// Asks the server how to play `item_id` at `quality`, with its own choice of audio and
+    /// subtitle tracks: direct play when the source is under its bitrate and this platform opens
+    /// it, else a transcode within it.
     pub fn playback_info(
         &self,
         item_id: &str,
@@ -444,28 +444,32 @@ impl Client {
         self.post_playback_info(item_id, quality, None, true)
     }
 
-    /// [`Client::playback_info`] for `source` (from an earlier answer) with the audio track at
-    /// stream index `audio`. Jellyfin only takes the track along with the source it's in.
+    /// [`Client::playback_info`] for `source` (from an earlier answer) with the chosen tracks
+    /// instead of the server's. Jellyfin only takes a track along with the source it's in.
     ///
-    /// Where the player only plays a file's default track, another track can't direct play; the
+    /// Where the player only plays a file's default audio track, another can't direct play; the
     /// server would offer it anyway (12.4 ignores a profile's `IsSecondaryAudio`), so direct
-    /// play is turned off and a stream with just that track comes back.
-    pub fn playback_info_with_audio(
+    /// play is turned off and a stream with just that track comes back. A bitmap subtitle track
+    /// is burned in, which makes it a transcode too.
+    pub fn playback_info_with_tracks(
         &self,
         item_id: &str,
         quality: Quality,
         source: &MediaSourceInfo,
-        audio: i32,
+        tracks: Tracks,
     ) -> ApiResult<PlaybackInfoResponse> {
-        let direct = profile::SWITCHES_AUDIO_IN_FILE || Some(audio) == source.file_default_audio();
-        self.post_playback_info(item_id, quality, Some((&source.id, audio)), direct)
+        let direct = profile::SWITCHES_AUDIO_IN_FILE
+            || tracks
+                .audio
+                .is_none_or(|a| Some(a) == source.file_default_audio());
+        self.post_playback_info(item_id, quality, Some((&source.id, tracks)), direct)
     }
 
     fn post_playback_info(
         &self,
         item_id: &str,
         quality: Quality,
-        audio: Option<(&str, i32)>,
+        picks: Option<(&str, Tracks)>,
         direct: bool,
     ) -> ApiResult<PlaybackInfoResponse> {
         let user = self.user_id()?.to_owned();
@@ -478,13 +482,42 @@ impl Client {
             "EnableTranscoding": true,
             "AutoOpenLiveStream": true,
         });
-        let index = audio.map(|(_, i)| i.to_string());
-        let mut query = vec![("userId", user.as_str())];
-        if let (Some((source, _)), Some(index)) = (audio, &index) {
-            query.push(("mediaSourceId", source));
-            query.push(("audioStreamIndex", index));
+        // The server reads the tracks from the query, not the body, and only with their source.
+        let mut query = vec![("userId", user)];
+        if let Some((source, tracks)) = picks {
+            query.push(("mediaSourceId", source.to_owned()));
+            if let Some(audio) = tracks.audio {
+                query.push(("audioStreamIndex", audio.to_string()));
+            }
+            if let Some(subtitle) = tracks.subtitle {
+                query.push(("subtitleStreamIndex", subtitle.to_string()));
+            }
         }
+        let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
         self.post(&format!("/Items/{item_id}/PlaybackInfo"), &query, body)
+    }
+
+    /// Where a text subtitle track of `item_id`'s `media_source_id` is fetched as `WebVTT`, whatever
+    /// its own format (embedded or a file beside the media).
+    pub fn subtitle_url(&self, item_id: &str, media_source_id: &str, index: i32) -> String {
+        format!(
+            "{}/Videos/{}/{}/Subtitles/{index}/Stream.vtt?{}",
+            self.base,
+            urlencoding::encode(item_id),
+            urlencoding::encode(media_source_id),
+            self.token_query()
+        )
+    }
+
+    /// The text at `url` (a subtitle file).
+    pub fn fetch_text(&self, url: &str) -> ApiResult<String> {
+        Ok(self
+            .agent
+            .get(url)
+            .header("Authorization", self.auth_header())
+            .call()?
+            .body_mut()
+            .read_to_string()?)
     }
 
     fn token_query(&self) -> String {
@@ -773,6 +806,14 @@ impl Client {
             "AudioStreamIndex": choice.audio,
         })
     }
+}
+
+/// The audio and subtitle tracks to ask a source for, by stream index; `None` leaves the
+/// server's choice. A subtitle index of -1 asks for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tracks {
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
 }
 
 /// How an item is being played, kept for progress reports.

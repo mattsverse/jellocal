@@ -202,6 +202,12 @@ impl GstPlayer {
             .map_err(|_| {
                 "GStreamer's playbin is missing. Install the GStreamer base plugins.".to_owned()
             })?;
+        // playbin's defaults without `text`: the app draws the chosen subtitles itself, so the
+        // file's own subtitle track mustn't be drawn into the picture as well.
+        playbin.set_property_from_str(
+            "flags",
+            "video+audio+soft-volume+deinterlace+soft-colorbalance",
+        );
 
         // Keeps the pitch when the speed changes: playbin alone would resample the sound, raising
         // it at 2× and lowering it at 0.5×. `scaletempo` comes with the good plugins.

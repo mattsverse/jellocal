@@ -74,6 +74,7 @@ mod tests {
             dir: None,
             played: false,
             position_at: at,
+            subtitles: Vec::new(),
             pending_sync: pending,
             audio: None,
         }

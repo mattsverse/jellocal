@@ -16,7 +16,7 @@ log() { echo "$@" >&2; }
 retry() { for _ in $(seq 1 30); do "$@" && return 0; sleep 2; done; log "failed: $*"; return 1; }
 
 mkdir -p "$ROOT/config" "$ROOT/cache" "$ROOT/media/movies/Test Pattern (2024)" "$ROOT/media/movies/Matroska Sample (2023)" \
-  "$ROOT/media/movies/Two Voices (2022)"
+  "$ROOT/media/movies/Two Voices (2022)" "$ROOT/media/movies/Subtitled Sample (2022)"
 cd "$ROOT/media/movies"
 [ -f "Test Pattern (2024)/Test Pattern (2024).mp4" ] || ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=30 \
   -f lavfi -i sine=frequency=440 -t 60 -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart "Test Pattern (2024)/Test Pattern (2024).mp4"
@@ -30,6 +30,42 @@ cd "$ROOT/media/movies"
   -metadata:s:a:0 language=eng -metadata:s:a:1 language=eng -metadata:s:a:1 title=Commentary -metadata:s:a:1 handler_name=Commentary \
   -metadata:s:a:2 language=fre -disposition:a:0 default -disposition:a:1 0 -disposition:a:2 0 \
   -movflags +faststart "Two Voices (2022)/Two Voices (2022).mp4"
+# Subtitles: an embedded text track (English), an embedded bitmap track (French, PGS, which the
+# server burns in: a white bar low in the frame) and an external German .srt beside the file.
+SUBS="Subtitled Sample (2022)"
+if [ ! -f "$SUBS/$SUBS.mkv" ]; then
+  srt() { printf '1\n00:00:01,000 --> 00:00:09,000\n%s one\n\n2\n00:00:10,000 --> 00:00:19,500\n%s two\n' "$1" "$1"; }
+  srt "English line" > "$ROOT/eng.srt"
+  srt "Deutsche Zeile" > "$SUBS/$SUBS.de.srt"
+  # ffmpeg can't draw text into bitmaps, so the PGS stream is written by hand: two display sets
+  # (1-9 s and 10-19.5 s), each a 600x80 white box, and a clear after each.
+  python3 - "$ROOT/fre.sup" <<'PY'
+import struct, sys
+W, H, BW, BH = 1280, 720, 600, 80
+def seg(kind, pts, body):
+    return b"PG" + struct.pack(">IIBH", pts, pts, kind, len(body)) + body
+def rle():
+    line = bytes([0, 0xC0 | (BW >> 8), BW & 0xFF, 1]) + b"\0\0"
+    return line * BH
+def show(pts, n):
+    pcs = struct.pack(">HHBHBBBB", W, H, 0x10, n, 0x80, 0, 0, 1) + struct.pack(">HBBHH", 0, 0, 0, (W - BW) // 2, H - BH - 60)
+    wds = struct.pack(">BBHHHH", 1, 0, (W - BW) // 2, H - BH - 60, BW, BH)
+    pds = struct.pack(">BB", 0, 0) + bytes([1, 235, 128, 128, 255])
+    data = rle()
+    ods = struct.pack(">HBB", 0, 0, 0xC0) + (len(data) + 4).to_bytes(3, "big") + struct.pack(">HH", BW, BH) + data
+    return seg(0x16, pts, pcs) + seg(0x17, pts, wds) + seg(0x14, pts, pds) + seg(0x15, pts, ods) + seg(0x80, pts, b"")
+def clear(pts, n):
+    pcs = struct.pack(">HHBHBBBB", W, H, 0x10, n, 0x00, 0, 0, 0)
+    wds = struct.pack(">BBHHHH", 1, 0, (W - BW) // 2, H - BH - 60, BW, BH)
+    return seg(0x16, pts, pcs) + seg(0x17, pts, wds) + seg(0x80, pts, b"")
+with open(sys.argv[1], "wb") as f:
+    f.write(show(90000, 0) + clear(810000, 1) + show(900000, 2) + clear(1755000, 3))
+PY
+  ffmpeg -loglevel error -y -f lavfi -i testsrc=size=1280x720:rate=25 -f lavfi -i sine=frequency=550 \
+    -i "$ROOT/eng.srt" -i "$ROOT/fre.sup" -t 30 -map 0:v -map 1:a -map 2:s -map 3:s \
+    -c:v libx264 -pix_fmt yuv420p -c:a aac -c:s:0 srt -c:s:1 copy \
+    -metadata:s:s:0 language=eng -metadata:s:s:1 language=fre "$SUBS/$SUBS.mkv"
+fi
 
 if ! docker inspect "$NAME" >/dev/null 2>&1; then
   docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8096" -v "$ROOT/config:/config" -v "$ROOT/cache:/cache" \

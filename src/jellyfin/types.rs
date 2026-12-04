@@ -169,6 +169,10 @@ pub struct MediaSourceInfo {
     /// the file's default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_audio_stream_index: Option<i32>,
+    /// The subtitle track the server picks for this user (their language and subtitle mode), if
+    /// any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_subtitle_stream_index: Option<i32>,
 }
 
 impl MediaSourceInfo {
@@ -208,9 +212,13 @@ impl MediaSourceInfo {
     }
 }
 
-/// One stream in a media source. Only what's needed to tell audio tracks apart is read.
+/// One stream in a media source: what's needed to tell audio and subtitle tracks apart.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase", default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the server's JSON, whose stream flags are separate booleans"
+)]
 pub struct MediaStream {
     pub index: i32,
     /// `Video`, `Audio`, `Subtitle`, ...
@@ -228,8 +236,21 @@ pub struct MediaStream {
     pub channels: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_layout: Option<String>,
+    /// What Jellyfin's own clients show for it, "English - SRT - External" say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_title: Option<String>,
     pub is_default: bool,
+    pub is_forced: bool,
     pub is_external: bool,
+    /// Text (SRT, ASS, `WebVTT`...), which the server can send as a file; otherwise bitmaps (PGS,
+    /// DVD), which can only be burned into a transcode.
+    pub is_text_subtitle_stream: bool,
+}
+
+impl MediaStream {
+    pub fn is_subtitle(&self) -> bool {
+        self.kind == "Subtitle"
+    }
 }
 
 #[cfg(test)]

@@ -298,7 +298,15 @@ fn audio_tracks_stream_and_download() {
     );
 
     let info = client
-        .playback_info_with_audio(&movie.id, Quality::Original, &info.media_sources[0], french)
+        .playback_info_with_tracks(
+            &movie.id,
+            Quality::Original,
+            &info.media_sources[0],
+            crate::jellyfin::Tracks {
+                audio: Some(french),
+                subtitle: None,
+            },
+        )
         .unwrap();
     let choice = client
         .stream_url(&movie, &info, Quality::Original, Some(french))
@@ -389,6 +397,143 @@ fn audio_tracks_stream_and_download() {
             assert_eq!(kept, 3, "the original file keeps every track");
         }
         std::fs::remove_file(file).unwrap();
+    }
+    client.logout().unwrap();
+}
+
+/// Text subtitles arrive as `WebVTT` and are kept with a download; a bitmap track makes the
+/// stream a transcode with it burned in. Skipped unless the test server is configured (see the
+/// top of this file) and has the subtitled sample `scripts/test-server.sh` makes.
+#[test]
+fn subtitles_stream_burn_in_and_download() {
+    use crate::jellyfin::Tracks;
+    use crate::subtitles::{self, Cues, Preference};
+    let Some((server, admin)) = env() else {
+        eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
+        return;
+    };
+    let client = quick_connect(&server, &admin);
+    let Some(movie) = find_movies(&client)
+        .into_iter()
+        .find(|m| m.name.contains("Subtitled"))
+    else {
+        eprintln!("skipped: no subtitled sample (re-create the test server)");
+        return;
+    };
+
+    let info = client.playback_info(&movie.id, Quality::Original).unwrap();
+    let source = &info.media_sources[0];
+    let tracks = subtitles::tracks(source);
+    eprintln!("tracks: {tracks:#?}");
+    let english = tracks
+        .iter()
+        .find(|t| t.language.as_deref() == Some("eng"))
+        .expect("the embedded English track");
+    let german = tracks
+        .iter()
+        .find(|t| t.language.as_deref() == Some("deu"))
+        .expect("the external German file");
+    let french = tracks
+        .iter()
+        .find(|t| t.language.as_deref() == Some("fra"))
+        .expect("the PGS track");
+    assert!(english.text && german.text && !french.text);
+    assert_eq!(
+        Preference::Language("eng".into()).choose(&tracks),
+        Some(english.index)
+    );
+
+    for (track, line) in [
+        (english, "English line one"),
+        (german, "Deutsche Zeile one"),
+    ] {
+        let vtt = client
+            .fetch_text(&client.subtitle_url(&movie.id, &source.id, track.index))
+            .unwrap();
+        let cues = Cues::parse(&vtt);
+        assert_eq!(cues.text_at(2.0).as_deref(), Some(line), "{vtt}");
+        assert_eq!(
+            cues.text_at(12.0).as_deref(),
+            Some(line.replace("one", "two").as_str())
+        );
+    }
+
+    let pick = |subtitle| Tracks {
+        audio: None,
+        subtitle: Some(subtitle),
+    };
+    let burned = client
+        .playback_info_with_tracks(&movie.id, Quality::Original, source, pick(french.index))
+        .unwrap();
+    let choice = client
+        .stream_url(&movie, &burned, Quality::Original, None)
+        .unwrap();
+    eprintln!(
+        "burned in: {}",
+        choice.url.split("ApiKey").next().unwrap_or_default()
+    );
+    assert_eq!(choice.method, "Transcode", "a bitmap track is burned in");
+    assert!(
+        choice
+            .url
+            .contains(&format!("SubtitleStreamIndex={}", french.index))
+            && choice.url.contains("SubtitleMethod=Encode"),
+        "{}",
+        choice.url
+    );
+    println!("JELLOCAL_BURNED_URL={}", choice.url);
+    // None (-1) burns nothing in, whatever the server's default.
+    let none = client
+        .playback_info_with_tracks(&movie.id, Quality::Original, source, pick(-1))
+        .unwrap();
+    let choice = client
+        .stream_url(&movie, &none, Quality::Original, None)
+        .unwrap();
+    assert!(
+        !choice.url.contains("SubtitleStreamIndex="),
+        "{}",
+        choice.url
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().to_path_buf(),
+    };
+    let events = Mutex::new(Vec::new());
+    downloads::run(
+        &downloads::Request {
+            client: &client,
+            paths: &paths,
+            dir: &paths.media_dir(),
+            server_id: "server",
+            item: &movie,
+            quality: Quality::Original,
+            audio: None,
+            language: None,
+        },
+        &AtomicBool::new(false),
+        &|e| events.lock().unwrap().push(e),
+    );
+    let events = events.into_inner().unwrap();
+    let Some(Event::Finished(record)) = events.last().cloned() else {
+        panic!("{:?}", events.last())
+    };
+    let saved: Vec<_> = record.subtitles.iter().map(|t| t.index).collect();
+    assert_eq!(
+        saved,
+        [german.index, english.index],
+        "the text tracks are kept"
+    );
+    for track in &record.subtitles {
+        let file = record.dir(&paths).join(track.file.as_deref().unwrap());
+        let cues = Cues::parse(&std::fs::read_to_string(&file).unwrap());
+        assert!(cues.text_at(2.0).is_some(), "{}", file.display());
+    }
+    let mut index = DownloadIndex::default();
+    index.items.insert(movie.id.clone(), *record.clone());
+    index.remove(&paths, &movie.id).unwrap();
+    for name in record.files() {
+        assert!(!record.dir(&paths).join(name).exists(), "{name} is deleted");
     }
     client.logout().unwrap();
 }

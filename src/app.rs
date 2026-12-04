@@ -7,13 +7,14 @@ use crate::artwork::Artwork;
 use crate::downloads::{self, Job};
 use crate::jellyfin::audio::{self, AudioTrack};
 use crate::jellyfin::{
-    ApiError, BaseItem, Client, MediaSourceInfo, Quality, StreamChoice, normalize_server_url,
-    profile,
+    ApiError, BaseItem, Client, MediaSourceInfo, Quality, StreamChoice, Tracks,
+    normalize_server_url, profile,
 };
 use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
 use crate::store::{
     self, DownloadIndex, DownloadRecord, Paths, PendingDownload, Session, Settings,
 };
+use crate::subtitles::{self, Cues, Preference};
 use crate::sync;
 use crate::updater::{Phase, Updater};
 use crate::updates::{self, Track};
@@ -64,7 +65,7 @@ pub struct Folder {
 pub enum Menu {
     StreamQuality,
     DownloadQuality,
-    /// The player's options: its audio track, speed and streaming quality.
+    /// The player's options: its audio track, subtitles, speed and streaming quality.
     Player,
     /// The audio track a download keeps.
     DownloadAudio,
@@ -112,6 +113,8 @@ pub struct Audio {
     /// Whether what plays holds every track (the file, or a direct stream of it), so a player
     /// that switches within a file can change track without asking the server again.
     pub in_file: bool,
+    /// The track last picked while a restart with it is still opening.
+    pub requested: Option<i32>,
 }
 
 impl Audio {
@@ -119,6 +122,43 @@ impl Audio {
     /// it, but a downloaded file only has what it holds and needs a player that switches.
     pub const fn switchable(&self, local: bool) -> bool {
         self.tracks.len() > 1 && (!local || (self.in_file && profile::SWITCHES_AUDIO_IN_FILE))
+    }
+
+    /// The track playing, or the one a restart still opening will play.
+    pub fn wanted(&self) -> Option<i32> {
+        self.requested.or(self.current)
+    }
+}
+
+/// Which subtitle track a stream that's opening starts with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubtitlePick {
+    /// The one the saved preference picks.
+    Preferred,
+    /// This one (`None`: off), as when the stream restarts at another quality.
+    Exactly(Option<i32>),
+}
+
+/// The subtitles of what's playing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Subtitles {
+    /// The tracks on offer (for a download, the ones it saved).
+    pub tracks: Vec<subtitles::Track>,
+    /// The track chosen, by index; `None` when off.
+    pub chosen: Option<i32>,
+    /// The bitmap track the server burns into this stream, if any.
+    pub burned_in: Option<i32>,
+    /// The track last picked: `chosen`, or the one a restart still opening will show.
+    pub requested: Option<i32>,
+    /// The chosen text track's cues, once loaded.
+    pub cues: Option<Cues>,
+    /// The text on screen now.
+    pub line: Option<String>,
+}
+
+impl Subtitles {
+    fn track(&self, index: Option<i32>) -> Option<&subtitles::Track> {
+        index.and_then(|i| self.tracks.iter().find(|t| t.index == i))
     }
 }
 
@@ -142,6 +182,7 @@ pub struct NowPlaying {
     pub controls: bool,
     /// When the pointer last moved over the player or a key was pressed.
     pub active_at: Instant,
+    pub subtitles: Subtitles,
 }
 
 pub struct App {
@@ -176,6 +217,9 @@ pub struct App {
     pub playing: Option<NowPlaying>,
     /// A starting stream, so a second click doesn't open two.
     pub opening: Option<String>,
+    /// How many streams have started opening: one that lands plays only if it's the latest, so a
+    /// restart for a later subtitle pick wins over an earlier one for the same item.
+    pub opened: u64,
     pub toast: Option<String>,
     pub confirm_sign_out: bool,
     /// Signed out but looking at downloads.
@@ -230,6 +274,7 @@ impl App {
             stopping: BTreeMap::new(),
             playing: None,
             opening: None,
+            opened: 0,
             toast: None,
             confirm_sign_out: false,
             browse_offline: false,
@@ -347,12 +392,25 @@ impl App {
         }
         self.settings.stream_quality = quality;
         best_effort("saving settings", self.settings.save(&self.paths));
-        if let Some(np) = self.playing.as_ref().filter(|np| !np.local) {
-            let (item, at) = (np.item.clone(), np.player.time());
-            let (speed, track) = (np.player.speed(), np.audio.current);
-            np.player.pause();
-            self.open_stream(item, Some(at), speed, track);
+        if self.playing.as_ref().is_some_and(|np| !np.local) {
+            self.restart_stream();
         }
+    }
+
+    /// Streams what's playing afresh from where it is, with the current quality and the tracks
+    /// last picked. A restart still opening is replaced, keeping its picks.
+    fn restart_stream(&mut self) {
+        let Some(np) = self.playing.as_mut() else {
+            return;
+        };
+        let (item, at, speed) = (np.item.clone(), np.player.time(), np.player.speed());
+        let tracks = (
+            np.audio.wanted(),
+            SubtitlePick::Exactly(np.subtitles.requested),
+        );
+        np.player.pause();
+        self.opening = None;
+        self.open_stream(item, Some(at), speed, tracks);
     }
 
     /// Sets the quality new downloads are made at.
@@ -362,6 +420,7 @@ impl App {
         best_effort("saving settings", self.settings.save(&self.paths));
     }
 
+    /// Opens `menu`, or closes it when it's the one open.
     pub fn toggle_menu(&mut self, menu: Menu) {
         self.menu = if self.menu == Some(menu) {
             None
@@ -386,29 +445,26 @@ impl App {
         let Some(np) = self.playing.as_mut() else {
             return;
         };
-        // A stream with another track is on its way; it replaces this one when it opens.
-        if self.opening.as_deref() == Some(np.item.id.as_str()) {
-            return;
-        }
         let Some(nth) = np.audio.tracks.iter().position(|t| t.index == index) else {
             return;
         };
         let language = np.audio.tracks[nth].language.clone();
-        if np.audio.current == Some(index) || !np.audio.switchable(np.local) {
+        if np.audio.wanted() == Some(index) || !np.audio.switchable(np.local) {
             // Picking the track already playing still says which language is wanted.
             self.prefer_audio_language(language);
             return;
         }
-        if np.audio.in_file && profile::SWITCHES_AUDIO_IN_FILE {
+        // A stream still opening (for another pick) is replaced by one with this track too.
+        let restarting = self.opening.as_deref() == Some(np.item.id.as_str());
+        if np.audio.in_file && profile::SWITCHES_AUDIO_IN_FILE && !restarting {
             np.player.select_audio(nth);
             np.audio.current = Some(index);
             if let Some(choice) = np.choice.as_mut() {
                 choice.audio = Some(index);
             }
         } else {
-            let (item, at, speed) = (np.item.clone(), np.player.time(), np.player.speed());
-            np.player.pause();
-            self.open_stream(item, Some(at), speed, Some(index));
+            np.audio.requested = Some(index);
+            self.restart_stream();
         }
         self.prefer_audio_language(language);
     }
@@ -436,6 +492,99 @@ impl App {
             .and_then(|t| t.language);
         self.download_audio.insert(item.id.clone(), index);
         self.prefer_audio_language(language);
+    }
+
+    /// Shows subtitle track `pick` (`None`: none) and remembers its language for later items. A
+    /// bitmap track shows only burned into the video, so a stream restarts, from where it is,
+    /// to take one on or off; a text track just loads.
+    pub fn choose_subtitle(&mut self, pick: Option<i32>) {
+        self.menu = None;
+        let Some(np) = self.playing.as_mut() else {
+            return;
+        };
+        let track = np.subtitles.track(pick).cloned();
+        if pick.is_some() && track.is_none() {
+            return;
+        }
+        // Remembered even when it's what's showing already (picked for this item by the server).
+        if let Some(preference) = Preference::after_picking(track.as_ref()) {
+            self.settings.subtitles = preference;
+            best_effort("saving settings", self.settings.save(&self.paths));
+        }
+        // A restart that hasn't landed yet (an earlier pick, a quality change) is replaced by one
+        // with this pick and the current settings, so neither is lost.
+        let restarting = self.opening.as_deref() == Some(np.item.id.as_str());
+        let bitmap = track.as_ref().is_some_and(|t| !t.text);
+        let changes_stream =
+            np.subtitles.chosen != pick && (bitmap || np.subtitles.burned_in.is_some());
+        if !np.local && (restarting || changes_stream) {
+            np.subtitles.requested = pick;
+            self.restart_stream();
+            return;
+        }
+        np.subtitles.requested = pick;
+        if np.subtitles.chosen != pick {
+            np.subtitles.chosen = pick;
+            self.load_cues();
+        }
+    }
+
+    /// Loads the chosen text track's cues, from the download's file or the server, off the UI
+    /// thread. Clears what was showing.
+    fn load_cues(&mut self) {
+        let Some(np) = self.playing.as_mut() else {
+            return;
+        };
+        np.subtitles.cues = None;
+        np.subtitles.line = None;
+        let Some(track) = np
+            .subtitles
+            .track(np.subtitles.chosen)
+            .filter(|t| t.text)
+            .cloned()
+        else {
+            return;
+        };
+        let from_file = np
+            .local
+            .then(|| self.downloads.get(&np.item.id))
+            .flatten()
+            .zip(track.file.as_deref())
+            .map(|(rec, file)| rec.dir(&self.paths).join(file));
+        let from_server = self
+            .client
+            .clone()
+            .zip(np.choice.as_ref().filter(|_| !np.local))
+            .map(|(client, choice)| {
+                let url = client.subtitle_url(&np.item.id, &choice.media_source_id, track.index);
+                (client, url)
+            });
+        let id = np.item.id.clone();
+        let handle = self.handle.clone();
+        spawn("subtitles", move || {
+            let loaded = match (from_file, from_server) {
+                (Some(path), _) => std::fs::read_to_string(path).map_err(|e| e.to_string()),
+                (None, Some((client, url))) => client.fetch_text(&url).map_err(|e| e.to_string()),
+                (None, None) => Err("they aren't available offline".to_owned()),
+            };
+            let cues = loaded.map(|vtt| Cues::parse(&vtt));
+            handle.update(move |s, _| {
+                // Only for what's still playing with that track chosen.
+                let Some(np) = s
+                    .playing
+                    .as_mut()
+                    .filter(|np| np.item.id == id && np.subtitles.chosen == Some(track.index))
+                else {
+                    return;
+                };
+                match cues {
+                    Ok(cues) => np.subtitles.cues = Some(cues),
+                    Err(e) => {
+                        s.toast = Some(format!("Couldn't load the subtitles {}: {e}", track.label));
+                    }
+                }
+            });
+        });
     }
 
     pub fn open_settings(&mut self) {
@@ -937,11 +1086,25 @@ impl App {
                 tracks: audio::tracks(&kept),
                 current,
                 in_file: true,
+                requested: None,
             };
-            self.start_playing(item, player, choice, true, (start, speed), audio);
+            let tracks = record.map_or_default(|r| r.subtitles.clone());
+            let subtitles = Subtitles {
+                chosen: self.settings.subtitles.choose(&tracks),
+                tracks,
+                ..Subtitles::default()
+            };
+            self.start_playing(
+                item,
+                player,
+                choice,
+                true,
+                (start, speed),
+                (audio, subtitles),
+            );
             return;
         }
-        self.open_stream(item, None, speed, None);
+        self.open_stream(item, None, speed, (None, SubtitlePick::Preferred));
     }
 
     /// The speed `item` starts at (see `Settings::starting_speed`).
@@ -955,13 +1118,14 @@ impl App {
 
     /// Streams `item` at the chosen quality and `speed` from `start` (or where the server says
     /// it was left), with the audio track at stream index `track` (else the preferred
-    /// language's, else the server's default).
+    /// language's, else the server's default) and the subtitles `subtitle` picks: a bitmap
+    /// subtitle track is burned in by the server.
     fn open_stream(
         &mut self,
         item: BaseItem,
         start: Option<f64>,
         speed: Speed,
-        track: Option<i32>,
+        (track, subtitle): (Option<i32>, SubtitlePick),
     ) {
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             self.toast = Some("This isn't downloaded, and the server can't be reached.".into());
@@ -971,8 +1135,11 @@ impl App {
             return;
         }
         self.opening = Some(item.id.clone());
+        self.opened += 1;
+        let request = self.opened;
         let quality = self.settings.stream_quality;
         let preferred = self.settings.audio_language.clone();
+        let preference = self.settings.subtitles.clone();
         let handle = self.handle.clone();
         spawn("open-stream", move || {
             let res = (|| {
@@ -985,19 +1152,39 @@ impl App {
                     Some(*c) != source.file_default_audio()
                         || Some(*c) != source.default_audio_stream_index
                 };
-                if let Some(index) = chosen.filter(other) {
-                    info = client.playback_info_with_audio(&item.id, quality, &source, index)?;
+                let tracks = subtitles::tracks(&source);
+                let shown = match subtitle {
+                    SubtitlePick::Preferred => preference.choose(&tracks),
+                    SubtitlePick::Exactly(pick) => {
+                        pick.filter(|i| tracks.iter().any(|t| t.index == *i))
+                    }
+                };
+                let burned_in = shown.filter(|i| tracks.iter().any(|t| t.index == *i && !t.text));
+                // The answer also burns in the server's own subtitle default when that's a
+                // bitmap track, so it's asked again for exactly the track wanted (or none).
+                let ask = Tracks {
+                    audio: chosen.filter(other),
+                    subtitle: subtitles::burn_in_request(&tracks, shown),
+                };
+                if ask != Tracks::default() {
+                    info = client.playback_info_with_tracks(&item.id, quality, &source, ask)?;
                 }
                 let choice = client.stream_url(&item, &info, quality, chosen)?;
-                Ok((choice, source))
+                let subtitles = Subtitles {
+                    tracks,
+                    chosen: shown,
+                    burned_in,
+                    ..Subtitles::default()
+                };
+                Ok((choice, source, subtitles))
             })();
             handle.update(move |s, _| {
-                if s.opening.as_deref() != Some(&item.id) {
+                if s.opening.as_deref() != Some(&item.id) || s.opened != request {
                     return;
                 }
                 s.opening = None;
                 match res {
-                    Ok((choice, source)) => {
+                    Ok((choice, source, subtitles)) => {
                         let start = start.or_else(|| item.resume_seconds()).unwrap_or(0.0);
                         // Reopening what plays (at another quality or track): at the speed it has now,
                         // which may have changed while this stream was found.
@@ -1022,8 +1209,10 @@ impl App {
                             tracks: audio::tracks(&source),
                             current: choice.audio,
                             in_file,
+                            requested: None,
                         };
-                        s.start_playing(item, player, Some(choice), false, (start, speed), audio);
+                        let tracks = (audio, subtitles);
+                        s.start_playing(item, player, Some(choice), false, (start, speed), tracks);
                         if let Some(np) = s.playing.as_mut() {
                             np.asked_speed = asked;
                         }
@@ -1041,8 +1230,9 @@ impl App {
         choice: Option<StreamChoice>,
         local: bool,
         (start, speed): (f64, Speed),
-        audio: Audio,
+        (audio, mut subtitles): (Audio, Subtitles),
     ) {
+        subtitles.requested = subtitles.chosen;
         self.stop_playback();
         player.set_volume(self.volume);
         if speed != Speed::NORMAL {
@@ -1073,7 +1263,9 @@ impl App {
             last_status: None,
             controls: true,
             active_at: Instant::now(),
+            subtitles,
         });
+        self.load_cues();
     }
 
     /// Brings the player's controls back (pointer moved, key pressed) and restarts their timer.
@@ -1155,6 +1347,9 @@ impl App {
     }
 
     pub fn stop_playback(&mut self) {
+        // A stream still opening (a restart for a subtitle or quality change) mustn't reopen the
+        // player once it's closed.
+        self.opening = None;
         let Some(np) = self.playing.take() else {
             return;
         };
@@ -1240,8 +1435,18 @@ impl App {
             // A poll's changes land at once unless asked otherwise; these should fade.
             tx.animated();
         }
+        // The subtitle line follows the time; waking when it next changes keeps it on cue.
+        let line = np.subtitles.cues.as_ref().and_then(|c| c.text_at(time));
+        let line_changed = line != np.subtitles.line;
+        np.subtitles.line = line;
         if np.player.is_playing() || status == Status::Loading {
-            tx.wake_after(Duration::from_millis(250));
+            let until_cue = np
+                .subtitles
+                .cues
+                .as_ref()
+                .and_then(|c| c.next_change(time))
+                .map_or(0.25, |at| (at - time).clamp(0.02, 0.25));
+            tx.wake_after(Duration::from_secs_f64(until_cue));
         }
         if online
             && progress_due(time, np.last_report, np.player.speed())
@@ -1260,6 +1465,7 @@ impl App {
         // Redraw when the shown second (or the status) changes, not on every frame.
         let changed = hide
             || reveal
+            || line_changed
             || time as i64 != np.last_time as i64
             || np.last_status.as_ref() != Some(&status);
         if changed {
@@ -1502,13 +1708,20 @@ impl App {
         self.settings.download_dir = dir;
         best_effort("saving settings", self.settings.save(&self.paths));
 
-        // Downloads elsewhere (and reachable) move along; one on an unplugged drive stays put.
-        let to_move: Vec<(String, PathBuf, String)> = self
+        // Downloads elsewhere (and reachable) move along, subtitles and all; one on an unplugged
+        // drive stays put.
+        let to_move: Vec<(String, PathBuf, Vec<String>)> = self
             .downloads
             .items
             .iter()
             .filter(|(_, r)| r.dir(&self.paths) != target && !r.unavailable(&self.paths))
-            .map(|(id, r)| (id.clone(), r.path(&self.paths), r.file.clone()))
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    r.dir(&self.paths),
+                    r.files().map(Into::into).collect(),
+                )
+            })
             .collect();
         if to_move.is_empty() {
             return;
@@ -1518,10 +1731,21 @@ impl App {
         spawn("move-downloads", move || {
             let mut moved = Vec::new();
             let mut failed = Vec::new();
-            for (id, from, file) in to_move {
-                match store::move_file(&from, &target.join(&file)) {
+            for (id, from, files) in to_move {
+                let mut files = files.iter();
+                let Some(media) = files.next() else { continue };
+                match store::move_file(&from.join(media), &target.join(media)) {
                     Ok(()) => moved.push(id),
-                    Err(e) => failed.push(format!("{file}: {e}")),
+                    Err(e) => {
+                        failed.push(format!("{media}: {e}"));
+                        continue;
+                    }
+                }
+                for file in files {
+                    best_effort(
+                        "moving a subtitle file",
+                        store::move_file(&from.join(file), &target.join(file)),
+                    );
                 }
             }
             handle.update(move |s, _| {

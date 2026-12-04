@@ -11,7 +11,7 @@ use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
 use rune::tok::{self, TextStyle, Theme, type_};
 use rune::{
-    Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, ScrollSpec, Sequence,
+    Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, ScrollSpec, Sequence,
     SurfaceFit, Transition, Tx, col, el, row, text,
 };
 use rune_kit::shell::WindowTitlebar;
@@ -74,7 +74,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let insets = cx.chrome_insets();
     s.full_screen.set(cx.is_full_screen());
     let body = match &s.playing {
-        Some(np) => player_view(s, np, &t, dark, scale, insets, cx.is_full_screen()),
+        Some(np) => player_view(s, np, &t, dark, scale, insets, cx),
         None if s.session.is_none() && !s.browse_offline => sign_in_view(s, &t, dark, insets),
         None => shell(s, &t, dark, scale, insets),
     };
@@ -255,14 +255,19 @@ fn audio_select(
     })
 }
 
-/// The player's options button: one menu holding the audio track, the speed and the streaming
-/// quality, so the control bar keeps a single button however many options there are. It hides
+/// The player's options button: one menu holding the audio track, the subtitles, the speed and
+/// the streaming quality, so the control bar keeps a single button however many options there are. It hides
 /// while a stream with another track or quality is on its way, and when there's nothing to
 /// choose.
 fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> El {
     let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
     let audio = np.audio.switchable(np.local);
-    if reopening || (!audio && !SPEED_SUPPORTED && np.local) {
+    let subtitles = if np.subtitles.tracks.is_empty() || np.player.is_audio() {
+        Vec::new()
+    } else {
+        crate::subtitles::menu(&np.subtitles.tracks)
+    };
+    if reopening || (!audio && subtitles.is_empty() && !SPEED_SUPPORTED && np.local) {
         return el();
     }
     let mut menu = KitMenu::new("player/options")
@@ -287,8 +292,23 @@ fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> 
             );
         }
     }
-    if SPEED_SUPPORTED {
+    let has_subtitles = !subtitles.is_empty();
+    if has_subtitles {
         if audio {
+            menu = menu.separator();
+        }
+        menu = menu.group_label("Subtitles");
+        for (i, (label, pick)) in subtitles.into_iter().enumerate() {
+            menu = menu.item(
+                MenuItem::new(label)
+                    .key(format!("player/subtitles/{i}"))
+                    .checked(np.subtitles.chosen == pick)
+                    .on_select(move |s: &mut App| s.choose_subtitle(pick)),
+            );
+        }
+    }
+    if SPEED_SUPPORTED {
+        if audio || has_subtitles {
             menu = menu.separator();
         }
         menu = menu.group_label("Speed");
@@ -307,7 +327,7 @@ fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> 
         }
     }
     if !np.local {
-        if audio || SPEED_SUPPORTED {
+        if audio || has_subtitles || SPEED_SUPPORTED {
             menu = menu.separator();
         }
         menu = menu.group_label("Quality");
@@ -1594,8 +1614,10 @@ fn player_view(
     dark: bool,
     scale: f32,
     insets: ChromeInsets,
-    full_screen: bool,
+    cx: &Cx<App>,
 ) -> El {
+    let full_screen = cx.is_full_screen();
+    let (window_w, window_h) = cx.window_size();
     let p = &np.player;
     let status = p.status();
     let mut stage = el()
@@ -1666,6 +1688,37 @@ fn player_view(
         );
     }
 
+    if let Some(line) = &np.subtitles.line {
+        // Sized with the window, as a TV's are, and lifted clear of the controls when they show.
+        let size = (window_h * 0.045).clamp(18.0, 48.0);
+        let bottom = if np.controls {
+            CONTROLS_HEIGHT + 16.0
+        } else {
+            (window_h * 0.06).max(24.0)
+        };
+        stage = stage.child(
+            col()
+                .key("player/subtitle")
+                .pin(Some(0.0), None, Some(0.0), Some(bottom))
+                .items_center()
+                .child(
+                    el().px(size * 0.4)
+                        .py(size * 0.15)
+                        .radius(6.0)
+                        .fill(Color::BLACK.alpha(0.55))
+                        .max_w(window_w * 0.85)
+                        .child(
+                            text(line.clone())
+                                .font(TextStyle::new(size, 600.0).lh(size * 1.3))
+                                .color(Color::WHITE)
+                                .align(Align::Center)
+                                .wrap()
+                                .role("status"),
+                        ),
+                ),
+        );
+    }
+
     let time = np.scrub.unwrap_or_else(|| p.time());
     let duration = p
         .duration()
@@ -1694,7 +1747,7 @@ fn player_view(
     let bar = row()
         .key("player/controls")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
-        .h(56.0)
+        .h(CONTROLS_HEIGHT)
         .px(14.0)
         .gap(8.0)
         .items_center()
@@ -1739,7 +1792,8 @@ fn player_view(
             )
             .on_press(|s: &mut App| s.toggle_mute()),
         )
-        .child(volume)
+        .child(volume);
+    let bar = bar
         .child(
             ctl(
                 "player/fullscreen",
@@ -1819,6 +1873,9 @@ fn player_view(
         player.child(title).child(screen)
     }
 }
+
+/// How tall the player's control bar is.
+const CONTROLS_HEIGHT: f32 = 56.0;
 
 /// The translucent black the player's bars sit on over the video.
 const CHROME: Color = Color {
