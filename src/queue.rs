@@ -58,14 +58,19 @@ pub fn adjacent<'a>(
     )
 }
 
-/// The downloads in the same series or album as `item`, in the order they play, with `item`
-/// among them (downloaded or not, so what's either side of it can be found). Just `item` for
-/// anything else.
-pub fn downloaded_sequence(downloads: &DownloadIndex, item: &BaseItem) -> Vec<BaseItem> {
+/// The downloads from `server_id` in the same series or album as `item`, in the order they
+/// play, with `item` among them (downloaded or not, so what's either side of it can be found).
+/// Just `item` for anything else.
+pub fn downloaded_sequence(
+    downloads: &DownloadIndex,
+    server_id: &str,
+    item: &BaseItem,
+) -> Vec<BaseItem> {
     let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
     let mut list: Vec<BaseItem> = downloads
         .items
         .values()
+        .filter(|r| r.server_id == server_id)
         .map(|r| &r.item)
         .filter(|other| {
             other.kind == item.kind
@@ -133,10 +138,10 @@ mod tests {
         let mut index = DownloadIndex::default();
         for item in items {
             index.items.insert(
-                item.id.clone(),
+                crate::store::DownloadKey::new("s", &item.id),
                 DownloadRecord {
                     item,
-                    server_id: String::new(),
+                    server_id: "s".into(),
                     file: String::new(),
                     size: 0,
                     image: None,
@@ -264,9 +269,9 @@ mod tests {
             ep("other", "y", 1, 1),
             track("t1", Some("al"), "Album", 1),
         ]);
-        let list = downloaded_sequence(&downloads, &ep("s1e2", "x", 1, 2));
+        let list = downloaded_sequence(&downloads, "s", &ep("s1e2", "x", 1, 2));
         assert_eq!(ids(&list), ["s1e1", "s1e2", "s2e1"]);
-        let streamed = downloaded_sequence(&downloads, &ep("s1e3", "x", 1, 3));
+        let streamed = downloaded_sequence(&downloads, "s", &ep("s1e3", "x", 1, 3));
         assert_eq!(
             ids(&streamed),
             ["s1e1", "s1e2", "s1e3", "s2e1"],
@@ -289,7 +294,7 @@ mod tests {
             track("o1", Some("other"), "Other", 1),
             track("o2", Some("other2"), "Album", 1),
         ]);
-        let list = downloaded_sequence(&downloads, &track("t2", Some("al"), "Album", 2));
+        let list = downloaded_sequence(&downloads, "s", &track("t2", Some("al"), "Album", 2));
         assert_eq!(
             ids(&list),
             ["t1", "t2", "t3"],
@@ -301,9 +306,26 @@ mod tests {
             ..BaseItem::default()
         };
         assert_eq!(
-            ids(&downloaded_sequence(&downloads, &movie)),
+            ids(&downloaded_sequence(&downloads, "s", &movie)),
             ["m"],
             "movies have nothing either side"
+        );
+    }
+
+    #[test]
+    fn another_servers_downloads_are_not_up_next() {
+        let mut downloads = index(vec![ep("e1", "x", 1, 1), ep("e3", "x", 1, 3)]);
+        let mut elsewhere = downloads.items.values().next().cloned().unwrap();
+        elsewhere.server_id = "t".into();
+        elsewhere.item.id = "e2".into();
+        elsewhere.item.index_number = Some(2);
+        downloads
+            .items
+            .insert(crate::store::DownloadKey::new("t", "e2"), elsewhere);
+        assert_eq!(
+            ids(&downloaded_sequence(&downloads, "s", &ep("e1", "x", 1, 1))),
+            ["e1", "e3"],
+            "the same series on another server isn't this one"
         );
     }
 }

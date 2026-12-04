@@ -55,6 +55,10 @@ pub struct ItemsResult {
 #[serde(rename_all = "PascalCase", default)]
 pub struct BaseItem {
     pub id: String,
+    /// The server it's on. Jellyfin sends it with every item; a download keeps it, so the item
+    /// says where it came from offline. Empty when unknown (the server in use, then).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub server_id: String,
     pub name: String,
     #[serde(rename = "Type")]
     pub kind: String,

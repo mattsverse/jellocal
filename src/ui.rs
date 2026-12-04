@@ -77,7 +77,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.full_screen.set(cx.is_full_screen());
     let body = match &s.playing {
         Some(np) => player_view(s, np, &t, dark, scale, insets, cx),
-        None if s.session.is_none() && !s.browse_offline => sign_in_view(s, &t, dark, insets),
+        None if s.adding_server || (s.session.is_none() && !s.browse_offline) => {
+            sign_in_view(s, &t, dark, insets)
+        }
         None => shell(s, &t, dark, scale, insets),
     };
     let base = col()
@@ -89,8 +91,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             t.bg
         })
         .child(body);
-    if s.confirm_sign_out {
-        sign_out_dialog(dark);
+    if let Some(server_id) = &s.confirm_sign_out {
+        sign_out_dialog(s, server_id, dark);
     } else if s.updater.dialog && s.playing.is_none() {
         // Not over the player: it waits until playback stops.
         update_dialog(s, &t, dark);
@@ -106,16 +108,21 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     rune_kit::root(base, overlays)
 }
 
-/// Asks before signing out, over the page.
-fn sign_out_dialog(dark: bool) {
+/// Asks before signing out of the account on `server_id`, over the page.
+fn sign_out_dialog(s: &App, server_id: &str, dark: bool) {
     let k = kit(dark);
+    let title = if s.sessions.len() > 1 {
+        format!("Sign out of {}?", s.server_name(server_id))
+    } else {
+        "Sign out?".to_owned()
+    };
     let actions = row()
         .w_full()
         .gap(8.0)
         .justify_end()
         .child(
             Button::new("Cancel")
-                .on_press(|s: &mut App| s.confirm_sign_out = false)
+                .on_press(|s: &mut App| s.confirm_sign_out = None)
                 .build(k)
                 .key("signout-cancel"),
         )
@@ -127,12 +134,12 @@ fn sign_out_dialog(dark: bool) {
                 .key("signout-confirm"),
         );
     with_layer(|layer| {
-        Dialog::new("signout-dialog", "Sign out?")
+        Dialog::new("signout-dialog", &title)
             .description("Your downloads stay on this computer and keep playing.")
             .open(true)
             .width(380.0)
             .fit()
-            .on_close(|s: &mut App| s.confirm_sign_out = false)
+            .on_close(|s: &mut App| s.confirm_sign_out = None)
             .child(actions)
             .build(k, layer);
     });
@@ -454,7 +461,7 @@ fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El
 
 fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
     let (width, height) = poster_size(item);
-    let downloaded = s.downloads.get(&item.id).is_some();
+    let downloaded = s.download_of(item).is_some();
     let mut art = poster(s, item, width, height, scale, t);
     if downloaded {
         art = art.child(
@@ -467,7 +474,7 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
                 .child(text("↓").font(type_::LABEL).color(Color::WHITE)),
         );
     }
-    if let Some(job) = s.jobs.get(&item.id).filter(|j| j.is_running()) {
+    if let Some(job) = s.jobs.get(&s.key_of(item)).filter(|j| j.is_running()) {
         let fraction = job.fraction().unwrap_or(0.05);
         art = art.child(
             el().absolute(0.0, height - 4.0)
@@ -602,10 +609,15 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
         SignIn::Server { checking, error } => {
             card = card
                 .child(
-                    text("Sign in to your Jellyfin server with Quick Connect.")
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
+                    text(if s.adding_server {
+                        "Sign in to another Jellyfin server with Quick Connect. You stay signed \
+                         in to the others."
+                    } else {
+                        "Sign in to your Jellyfin server with Quick Connect."
+                    })
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .wrap(),
                 )
                 .child({
                     let mut field = TextField::new("Server address", &s.server_input)
@@ -618,7 +630,12 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                     field.build(kit(dark)).key("server-url")
                 });
             let mut actions = row().w_full().gap(10.0).items_center();
-            if !s.downloads.items.is_empty() {
+            if s.adding_server {
+                actions = actions.child(
+                    button("add-cancel", "Cancel", t, false, dark)
+                        .on_press(|s: &mut App| s.cancel_add_server()),
+                );
+            } else if !s.downloads.items.is_empty() {
                 actions = actions.child(
                     button(
                         "offline",
@@ -768,6 +785,9 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
             .truncate()
             .role("heading"),
     );
+    if s.session.is_some() {
+        right = right.child(server_switcher(s, dark));
+    }
     match (&s.connection, s.session.is_some()) {
         (_, false) => {
             right = right.child(button("signin", "Sign in", t, true, dark).on_press(
@@ -816,6 +836,52 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
         button("settings", "Settings", t, false, dark).on_press(|s: &mut App| s.open_settings()),
     );
     bar.trailing(right).build(kit(dark))
+}
+
+/// The header's server menu: the server in use, the others to switch to, and a way to add one.
+fn server_switcher(s: &App, dark: bool) -> El {
+    let k = kit(dark);
+    let open = s.menu == Some(Menu::Servers);
+    let current = s.session.as_ref().map_or("", |x| x.server_label());
+    let trigger = Button::new(format!("{current} ▾"))
+        .help("Switch server")
+        .expanded(open)
+        .on_press(|s: &mut App| s.toggle_menu(Menu::Servers))
+        .build(k)
+        .key("servers");
+    let mut menu = KitMenu::new("servers/menu")
+        .label("Servers")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .min_width(240.0)
+        .on_close(|s: &mut App| s.menu = None);
+    for session in &s.sessions {
+        let id = session.server_id.clone();
+        menu = menu.item(
+            MenuItem::new(session.server_label())
+                .key(format!("servers/{id}"))
+                .shortcut(session.user_name.clone())
+                .checked(id == s.active_server_id())
+                .on_select(move |s: &mut App| s.switch_server(&id)),
+        );
+    }
+    menu = menu
+        .separator()
+        .item(
+            MenuItem::new("Add server…")
+                .key("servers/add")
+                .on_select(|s: &mut App| s.add_server()),
+        )
+        .item(
+            MenuItem::new("Manage servers…")
+                .key("servers/manage")
+                .on_select(|s: &mut App| {
+                    s.menu = None;
+                    s.open_settings();
+                }),
+        );
+    with_layer(|layer| menu.build(k, layer))
 }
 
 /// The header's update button: it opens the update dialog, shows the download's progress, or
@@ -1023,7 +1089,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     if let Some(r) = item.runtime_seconds() {
         meta.push(format_time(r));
     }
-    let record = s.downloads.get(&item.id);
+    let record = s.download_of(&item);
     if let Some(rec) = record {
         meta.push(format!("Downloaded · {}", format_bytes(rec.size)));
     }
@@ -1054,8 +1120,12 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                         if let Some(ud) = fresh.user_data.as_mut() {
                             ud.playback_position_ticks = 0;
                         }
-                        if let Some(rec) = s.downloads.items.get_mut(&it.id) {
+                        let key = s.key_of(&it);
+                        if let Some(rec) = s.downloads.items.get_mut(&key) {
                             rec.position = 0.0;
+                            if let Err(e) = s.store.put_download(rec) {
+                                eprintln!("jellocal: saving a download failed: {e}");
+                            }
                         }
                         s.details.insert(fresh.id.clone(), fresh.clone());
                         s.play(&fresh);
@@ -1094,7 +1164,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         );
     }
     info = info.child(actions.mt(6.0));
-    if let Some(job) = s.jobs.get(&item.id) {
+    if let Some(job) = s.jobs.get(&s.key_of(&item)) {
         info = info.child(job_progress(job, dark));
     }
     if let Some(o) = item.overview.as_deref().filter(|o| !o.is_empty()) {
@@ -1168,35 +1238,36 @@ fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
 }
 
 fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
-    let id = item.id.clone();
-    if s.downloads.get(&item.id).is_some() {
+    let key = s.key_of(item);
+    if s.downloads.get(&key).is_some() {
         return button("dl-delete", "Remove download", t, false, dark)
-            .on_press(move |s: &mut App| s.delete_download(&id));
+            .on_press(move |s: &mut App| s.delete_download(&key));
     }
-    if let Some(job) = s.jobs.get(&item.id) {
+    if let Some(job) = s.jobs.get(&key) {
         return if job.is_running() {
             button("dl-cancel", "Cancel download", t, false, dark)
-                .on_press(move |s: &mut App| s.cancel_download(&id))
+                .on_press(move |s: &mut App| s.cancel_download(&key))
         } else {
-            let it = item.clone();
-            row()
-                .gap(6.0)
-                .items_center()
-                .child(
+            let mut controls = row().gap(6.0).items_center();
+            // Another server's download retries once it's the one in use.
+            if s.is_active_server(item) {
+                let (it, retry) = (item.clone(), key.clone());
+                controls = controls.child(
                     button("dl-retry", "Retry download", t, false, dark).on_press(
                         move |s: &mut App| {
-                            s.jobs.remove(&it.id);
+                            s.jobs.remove(&retry);
                             s.start_download(&it);
                         },
                     ),
-                )
-                .child(
-                    button("dl-discard", "Remove", t, false, dark)
-                        .on_press(move |s: &mut App| s.cancel_download(&id)),
-                )
+                );
+            }
+            controls.child(
+                button("dl-discard", "Remove", t, false, dark)
+                    .on_press(move |s: &mut App| s.cancel_download(&key)),
+            )
         };
     }
-    if !s.is_online() {
+    if !s.is_online() || !s.is_active_server(item) {
         return el();
     }
     if !s.can_download() {
@@ -1277,11 +1348,14 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
     let mut content = col();
     if !s.jobs.is_empty() {
         content = content.child(section("In progress", t));
-        for (id, job) in &s.jobs {
-            let it = job.item.clone();
+        for (key, job) in &s.jobs {
+            let it = BaseItem {
+                server_id: key.server_id.clone(),
+                ..job.item.clone()
+            };
             content = content.child(
                 row()
-                    .key(format!("job/{id}"))
+                    .key(format!("job/{}", key.file_stem()))
                     .w_full()
                     .gap(16.0)
                     .items_center()
@@ -1335,13 +1409,16 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             .color(t.text_secondary),
         );
     }
+    // With downloads from more than one server, each says which it's from.
+    let several_servers = s.downloads.server_count() > 1;
     for (group, records) in s.downloads.grouped() {
         content = content.child(section(&group, t));
         let mut list = col().w_full().gap(4.0);
         for rec in records {
             let (pw, ph) = poster_size(&rec.item);
             let thumb_w = 96.0;
-            let id = rec.item.id.clone();
+            let key = rec.key();
+            let id = key.file_stem();
             let it = rec.item.clone();
             let mut info = col().grow(1.0).min_w(0.0).gap(4.0).child(
                 text(rec.item.display_title())
@@ -1349,7 +1426,11 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .color(t.text)
                     .truncate(),
             );
-            let mut meta = vec![format_bytes(rec.size)];
+            let mut meta = Vec::new();
+            if several_servers {
+                meta.push(s.server_name(&rec.server_id).to_owned());
+            }
+            meta.push(format_bytes(rec.size));
             if rec.quality != Quality::Original {
                 meta.push(rec.quality.label().to_owned());
             }
@@ -1395,13 +1476,84 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     )
                     .child(
                         button(format!("dl/{id}/delete"), "Remove", t, false, dark)
-                            .on_press(move |s: &mut App| s.delete_download(&id)),
+                            .on_press(move |s: &mut App| s.delete_download(&key)),
                     ),
             );
         }
         content = content.child(list);
     }
     scroll_page("page/downloads", content)
+}
+
+/// Every server signed in to: the one in use, a way to switch to each other, sign out of
+/// each, and add another.
+fn servers_section(s: &App, t: &Theme, dark: bool) -> El {
+    let mut list = col().w_full().max_w(640.0).gap(4.0);
+    for session in &s.sessions {
+        let id = session.server_id.clone();
+        let active = id == s.active_server_id();
+        let mut actions = row().gap(8.0).items_center();
+        if active {
+            actions = actions.child(pill("In use", tok::accent(4, dark), t));
+        } else {
+            let to = id.clone();
+            actions = actions.child(
+                button(format!("server/{id}/switch"), "Switch", t, false, dark)
+                    .on_press(move |s: &mut App| s.switch_server(&to)),
+            );
+        }
+        let out = id.clone();
+        actions = actions.child(
+            button(format!("server/{id}/signout"), "Sign out", t, false, dark)
+                .on_press(move |s: &mut App| s.request_sign_out(&out)),
+        );
+        list = list.child(
+            row()
+                .key(format!("server/{id}"))
+                .w_full()
+                .gap(16.0)
+                .padding(10.0)
+                .radius(10.0)
+                .items_center()
+                .fill(if active { t.card } else { Color::TRANSPARENT })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(session.server_label().to_owned())
+                                .font(type_::TITLE)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{} · {}", session.user_name, session.server_url))
+                                .font(type_::LABEL)
+                                .color(t.text_secondary)
+                                .truncate(),
+                        ),
+                )
+                .child(actions),
+        );
+    }
+    col()
+        .gap(12.0)
+        .child(section("Servers", t))
+        .child(
+            text(SERVERS_BLURB)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap()
+                .max_w(560.0),
+        )
+        .child(list)
+        .child(
+            row().child(
+                button("server-add", "Add server", t, false, dark)
+                    .on_press(|s: &mut App| s.add_server()),
+            ),
+        )
 }
 
 fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
@@ -1446,28 +1598,8 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
         );
     }
     let mut content = col();
-    if let Some(session) = &s.session {
-        let server = if session.server_name.is_empty() {
-            &session.server_url
-        } else {
-            &session.server_name
-        };
-        content = content.child(
-            col()
-                .gap(12.0)
-                .child(section("Account", t))
-                .child(
-                    text(format!("Signed in as {} on {server}", session.user_name))
-                        .font(type_::BODY)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    row().child(
-                        button("signout", "Sign out", t, false, dark)
-                            .on_press(|s: &mut App| s.request_sign_out()),
-                    ),
-                ),
-        );
+    if !s.sessions.is_empty() {
+        content = content.child(servers_section(s, t, dark));
     }
     let quality_row = |label: &str, key: &str, menu: Menu| {
         row()
@@ -1620,6 +1752,8 @@ fn storage_section(s: &App, t: &Theme, dark: bool) -> El {
     group
 }
 
+const SERVERS_BLURB: &str = "Stay signed in to several servers and switch between them. \
+    Downloads from every server stay on this computer and play from any of them.";
 const STORAGE_BLURB: &str = "Where downloaded movies, episodes and music are kept. Choosing \
      another folder moves the ones you already have there.";
 const STREAM_QUALITY_BLURB: &str = "Streaming quality. Original plays the file as it is when this computer can; a lower quality \
@@ -2347,8 +2481,8 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 // --- Keys ----------------------------------------------------------------------------------------
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.confirm_sign_out && matches!(event.key, Key::Escape) {
-        s.confirm_sign_out = false;
+    if s.confirm_sign_out.is_some() && matches!(event.key, Key::Escape) {
+        s.confirm_sign_out = None;
         return true;
     }
     if s.updater.dialog && s.playing.is_none() {
@@ -2400,12 +2534,12 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if event.is_command('f') && (s.session.is_some() || s.browse_offline) {
+    if event.is_command('f') && (s.session.is_some() || s.browse_offline) && !s.adding_server {
         s.open_search(tx);
         return true;
     }
     match &event.key {
-        Key::Escape if s.confirm_sign_out => s.confirm_sign_out = false,
+        Key::Escape if s.adding_server => s.cancel_add_server(),
         Key::Escape if s.nav.len() > 1 => s.back(),
         _ => return false,
     }

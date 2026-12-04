@@ -8,7 +8,7 @@
 
 use crate::downloads::{self, Event};
 use crate::jellyfin::{ApiError, BaseItem, Client, Quality};
-use crate::store::{DownloadIndex, Paths};
+use crate::store::{Paths, Session, Store};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
@@ -107,7 +107,7 @@ fn quick_connect_browse_play_and_download() {
     let paths = Paths {
         root: dir.path().to_path_buf(),
     };
-    let mut index = DownloadIndex::default();
+    let store = test_store(&paths);
     for movie in &movies {
         let events = Mutex::new(Vec::new());
         downloads::run(
@@ -152,10 +152,9 @@ fn quick_connect_browse_play_and_download() {
         );
         assert_eq!(record.item.chapters, chapters);
         assert_eq!(record.segments, segments);
-        index.items.insert(movie.id.clone(), *record);
+        store.put_download(&record).unwrap();
     }
-    index.save(&paths).unwrap();
-    let reloaded = DownloadIndex::load(&paths);
+    let reloaded = store.downloads(&paths).unwrap();
     assert_eq!(reloaded.items.len(), movies.len());
 
     // Offline: a client pointed at a dead address reports Unreachable, which drives offline mode,
@@ -164,7 +163,11 @@ fn quick_connect_browse_play_and_download() {
         Client::new("http://127.0.0.1:9".into(), "x".into()).with_session("u".into(), "t".into());
     assert!(matches!(dead.views(), Err(ApiError::Unreachable(_))));
     for movie in &movies {
-        assert!(reloaded.local_path(&paths, &movie.id).is_some());
+        assert!(
+            reloaded
+                .local_path(&paths, &crate::store::DownloadKey::new("server", &movie.id))
+                .is_some()
+        );
     }
 
     client.logout().unwrap();
@@ -380,7 +383,7 @@ fn audio_tracks_stream_and_download() {
         let Some(Event::Finished(record)) = events.last().cloned() else {
             panic!("{:?}", events.last())
         };
-        let json = serde_json::to_string(&record).unwrap();
+        let json = serde_json::to_string(&record.item).unwrap();
         assert!(
             !json.contains("TranscodingUrl") && !json.contains("ApiKey"),
             "no token in the saved record: {json}"
@@ -541,13 +544,26 @@ fn subtitles_stream_burn_in_and_download() {
         let cues = Cues::parse(&std::fs::read_to_string(&file).unwrap());
         assert!(cues.text_at(2.0).is_some(), "{}", file.display());
     }
-    let mut index = DownloadIndex::default();
-    index.items.insert(movie.id.clone(), *record.clone());
-    index.remove(&paths, &movie.id).unwrap();
+    let store = test_store(&paths);
+    store.put_download(&record).unwrap();
+    let mut index = store.downloads(&paths).unwrap();
+    index.remove(&paths, &store, &record.key()).unwrap();
     for name in record.files() {
         assert!(!record.dir(&paths).join(name).exists(), "{name} is deleted");
     }
     client.logout().unwrap();
+}
+
+/// A database in `paths` that knows the server the downloads here say they're from.
+fn test_store(paths: &Paths) -> Store {
+    let store = Store::open(paths).unwrap();
+    store
+        .save_session(&Session {
+            server_id: "server".into(),
+            ..Session::default()
+        })
+        .unwrap();
+    store
 }
 
 /// The first library of `collection_type`, and its items.
