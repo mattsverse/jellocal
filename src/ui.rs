@@ -1127,7 +1127,10 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                                 eprintln!("jellocal: saving a download failed: {e}");
                             }
                         }
-                        s.details.insert(fresh.id.clone(), fresh.clone());
+                        // The details cache holds the server in use's items only.
+                        if s.is_active_server(&fresh) {
+                            s.details.insert(fresh.id.clone(), fresh.clone());
+                        }
                         s.play(&fresh);
                     },
                 ),
@@ -1346,6 +1349,8 @@ fn job_progress(job: &crate::downloads::Job, dark: bool) -> El {
 
 fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
     let mut content = col();
+    // With more than one server known, each download says which it's from.
+    let several_servers = s.server_names.len() > 1;
     if !s.jobs.is_empty() {
         content = content.child(section("In progress", t));
         for (key, job) in &s.jobs {
@@ -1378,6 +1383,11 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                                     .color(t.text)
                                     .truncate(),
                             )
+                            .children(several_servers.then(|| {
+                                text(s.server_name(&key.server_id).to_owned())
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary)
+                            }))
                             .child(job_progress(job, dark)),
                     )
                     .child(download_control(s, &it, t, dark)),
@@ -1409,8 +1419,6 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             .color(t.text_secondary),
         );
     }
-    // With downloads from more than one server, each says which it's from.
-    let several_servers = s.downloads.server_count() > 1;
     for (group, records) in s.downloads.grouped() {
         content = content.child(section(&group, t));
         let mut list = col().w_full().gap(4.0);

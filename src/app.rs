@@ -28,7 +28,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 200;
@@ -256,6 +256,14 @@ pub struct App {
     /// Signing in to another server while signed in to one: the sign-in screen shows, with a
     /// way back.
     pub adding_server: bool,
+    /// Counts the times the account in use changed: work started for an earlier one checks it
+    /// and drops its answer. Shared with threads, which check it before writing to a server.
+    pub session_gen: Arc<AtomicU64>,
+    /// Counts sign-in attempts, so a cancelled one's late answer is dropped.
+    sign_in_attempt: u64,
+    /// Why the downloads couldn't be read from the database, when they couldn't. Nothing is
+    /// known then about which half-written files are wanted, so none is tidied away.
+    downloads_error: Option<String>,
     pub client: Option<Client>,
     pub connection: Connection,
 
@@ -312,13 +320,16 @@ pub struct App {
 impl App {
     pub fn new(paths: Paths, handle: AppHandle<Self>) -> Self {
         let mut toast = None;
-        let store = Store::open(&paths).unwrap_or_else(|e| {
-            eprintln!("jellocal: couldn't open the database: {e}");
-            toast = Some(format!(
-                "Couldn't open Jellocal's database ({e}). Nothing will be kept after quitting."
-            ));
-            Store::in_memory()
-        });
+        let (store, persistent) = match Store::open(&paths) {
+            Ok(store) => (store, true),
+            Err(e) => {
+                eprintln!("jellocal: couldn't open the database: {e}");
+                toast = Some(format!(
+                    "Couldn't open Jellocal's database ({e}). Nothing will be kept after quitting."
+                ));
+                (Store::in_memory(), false)
+            }
+        };
         let device_id = store
             .device_id()
             .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
@@ -333,10 +344,17 @@ impl App {
             .find(|s| Some(&s.server_id) == active.as_ref())
             .or_else(|| sessions.first())
             .cloned();
-        let downloads = store.downloads(&paths).unwrap_or_else(|e| {
-            eprintln!("jellocal: couldn't read the downloads: {e}");
-            DownloadIndex::default()
-        });
+        let (downloads, downloads_error) = match store.downloads(&paths) {
+            Ok(downloads) if persistent => (downloads, None),
+            Ok(downloads) => (
+                downloads,
+                Some("the database couldn't be opened".to_owned()),
+            ),
+            Err(e) => {
+                eprintln!("jellocal: couldn't read the downloads: {e}");
+                (DownloadIndex::default(), Some(e.to_string()))
+            }
+        };
         let server_names = store.server_names().unwrap_or_default();
         let settings = store.settings();
         let server_input = TextEdit::new(session.as_ref().map_or_default(|s| s.server_url.clone()));
@@ -345,6 +363,9 @@ impl App {
             sessions,
             server_names,
             adding_server: false,
+            session_gen: Arc::new(AtomicU64::new(0)),
+            sign_in_attempt: 0,
+            downloads_error,
             handle,
             images: None,
             waker: None,
@@ -387,6 +408,11 @@ impl App {
             store,
             paths,
         }
+    }
+
+    /// Which account-in-use this is (see `session_gen`).
+    pub fn generation(&self) -> u64 {
+        self.session_gen.load(Ordering::Relaxed)
     }
 
     /// Saves the settings as they are now.
@@ -721,12 +747,11 @@ impl App {
             };
             let cues = loaded.map(|vtt| Cues::parse(&vtt));
             handle.update(move |s, _| {
-                // Only for what's still playing with that track chosen.
-                let Some(np) = s
-                    .playing
-                    .as_mut()
-                    .filter(|np| np.item.id == id && np.subtitles.chosen == Some(track.index))
-                else {
+                // Only for what's still playing (from the same server) with that track chosen.
+                let playing = s.playing.as_ref().map(|np| s.key_of(&np.item));
+                let Some(np) = s.playing.as_mut().filter(|np| {
+                    playing == key && np.item.id == id && np.subtitles.chosen == Some(track.index)
+                }) else {
                     return;
                 };
                 match cues {
@@ -813,22 +838,33 @@ impl App {
         self.connection = Connection::Checking;
         let handle = self.handle.clone();
         let device_id = self.device_id.clone();
+        let generation = self.generation();
         spawn("resume-session", move || {
             let token = session.token();
             handle.update(move |s, _| {
-                // Another server was switched to meanwhile.
-                if s.active_server_id() != session.server_id {
+                // Another account was switched to meanwhile.
+                if s.generation() != generation {
                     return;
                 }
-                if let Some(token) = token {
-                    s.client = Some(
-                        Client::new(session.server_url.clone(), device_id)
-                            .with_session(session.user_id, token),
-                    );
-                    s.refresh();
-                } else {
+                match token {
+                    Ok(Some(token)) => {
+                        s.client = Some(
+                            Client::new(session.server_url.clone(), device_id)
+                                .with_session(session.user_id, token),
+                        );
+                        s.refresh();
+                    }
                     // The token is gone (keychain cleared): sign in again, keeping downloads.
-                    s.drop_session("Your saved sign-in couldn't be read. Sign in again.".into());
+                    Ok(None) => s.drop_session(
+                        "Your saved sign-in couldn't be found. Sign in again.".into(),
+                    ),
+                    // Locked, or the prompt was declined: the account stays, and Retry asks
+                    // again.
+                    Err(e) => {
+                        s.connection =
+                            Connection::Offline(format!("Couldn't read the saved sign-in: {e}"));
+                        s.libraries = Loadable::Failed("Offline".into());
+                    }
                 }
             });
         });
@@ -838,6 +874,7 @@ impl App {
     /// read), and shows its home. Downloads from any server keep going.
     fn enter_session(&mut self, session: Session, client: Option<Client>) {
         self.stop_playback();
+        self.session_gen.fetch_add(1, Ordering::Relaxed);
         best_effort(
             "saving the active server",
             self.store.set_active(&session.server_id),
@@ -910,13 +947,15 @@ impl App {
     /// (Re)loads the libraries; also the "retry" when offline.
     pub fn refresh(&mut self) {
         let Some(client) = self.client.clone() else {
+            // The token couldn't be read yet (a locked keychain): try that again.
+            self.resume_session();
             return;
         };
         self.connection = Connection::Checking;
         self.libraries = Loadable::Loading;
         self.artwork.retry_failed();
         let handle = self.handle.clone();
-        let server = self.active_server_id().to_owned();
+        let generation = self.generation();
         spawn("libraries", move || {
             let res = client.views();
             // The admin may have changed the download permission since sign-in.
@@ -926,8 +965,8 @@ impl App {
                 .flatten()
                 .and_then(|u| u.policy);
             handle.update(move |s, _| match res {
-                // Another server was switched to meanwhile.
-                _ if s.active_server_id() != server => {}
+                // Another account was switched to meanwhile.
+                _ if s.generation() != generation => {}
                 Ok(views) => {
                     if let (Some(policy), Some(session)) = (policy, s.session.as_mut()) {
                         let can = policy.enable_content_downloading;
@@ -999,6 +1038,8 @@ impl App {
             checking: true,
             error: None,
         };
+        self.sign_in_attempt += 1;
+        let attempt = self.sign_in_attempt;
         let client = Client::new(url, self.device_id.clone());
         let handle = self.handle.clone();
         spawn("connect", move || {
@@ -1016,6 +1057,8 @@ impl App {
                 Ok((info, qc))
             })();
             handle.update(move |s, _| match res {
+                // Cancelled (or started again) meanwhile.
+                _ if s.sign_in_attempt != attempt => {}
                 Ok((info, qc)) => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     s.sign_in = SignIn::Code {
@@ -1037,6 +1080,7 @@ impl App {
     }
 
     pub fn cancel_quick_connect(&mut self) {
+        self.sign_in_attempt += 1;
         if let SignIn::Code { cancel, .. } = &self.sign_in {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -1072,16 +1116,18 @@ impl App {
         spawn("logout", move || {
             // Another server's session is signed out with its own token.
             let client = client.or_else(|| {
-                let token = session.token()?;
+                let token = session.token().ok()??;
                 Some(
                     Client::new(session.server_url.clone(), device_id)
                         .with_session(session.user_id.clone(), token),
                 )
             });
+            // Before the server's answer, which can take a while: a sign-in to the same server
+            // meanwhile writes a new token, which this mustn't delete.
+            Session::delete_token(&session.server_id);
             if let Some(client) = client {
                 best_effort("signing out on the server", client.logout());
             }
-            Session::delete_token(&session.server_id);
         });
         best_effort(
             "forgetting the sign-in",
@@ -1118,6 +1164,7 @@ impl App {
             return;
         }
         self.stop_playback();
+        self.session_gen.fetch_add(1, Ordering::Relaxed);
         self.session = None;
         self.client = None;
         self.connection = Connection::Checking;
@@ -1195,9 +1242,13 @@ impl App {
             results: Loadable::Loading,
         });
         let handle = self.handle.clone();
+        let generation = self.generation();
         spawn("search", move || {
             let res = client.search(&term, SEARCH_LIMIT);
             handle.update(move |s, _| {
+                if s.generation() != generation {
+                    return;
+                }
                 // A newer search has started since: this one's answer is stale.
                 let Some(search) = s.search.as_mut().filter(|x| x.term == term && !x.offline)
                 else {
@@ -1232,12 +1283,12 @@ impl App {
         self.folders.insert(parent.id.clone(), Loadable::Loading);
         let handle = self.handle.clone();
         let parent = parent.clone();
-        let server = self.active_server_id().to_owned();
+        let generation = self.generation();
         spawn("folder", move || {
             let res = client.children(&parent, 0, PAGE_SIZE);
             handle.update(move |s, _| match res {
-                // Another server was switched to meanwhile.
-                _ if s.active_server_id() != server => {}
+                // Another account was switched to meanwhile.
+                _ if s.generation() != generation => {}
                 Ok(r) => {
                     s.folders.insert(
                         parent.id.clone(),
@@ -1265,6 +1316,7 @@ impl App {
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             return;
         };
+        let generation = self.generation();
         let Some(Loadable::Ready(folder)) = self.folders.get_mut(&parent.id) else {
             return;
         };
@@ -1278,6 +1330,9 @@ impl App {
         spawn("folder-more", move || {
             let res = client.children(&parent, start, PAGE_SIZE);
             handle.update(move |s, _| {
+                if s.generation() != generation {
+                    return;
+                }
                 let Some(Loadable::Ready(folder)) = s.folders.get_mut(&parent.id) else {
                     return;
                 };
@@ -1300,11 +1355,11 @@ impl App {
         };
         let handle = self.handle.clone();
         let id = item.id.clone();
-        let server = self.active_server_id().to_owned();
+        let generation = self.generation();
         spawn("detail", move || {
             if let Ok(full) = client.item(&id) {
                 handle.update(move |s, _| {
-                    if s.active_server_id() == server {
+                    if s.generation() == generation {
                         s.details.insert(full.id.clone(), full);
                     }
                 });
@@ -1640,7 +1695,12 @@ impl App {
     /// Takes what the server answered; what it couldn't say keeps what was known.
     fn on_markers(&mut self, key: &DownloadKey, markers: Markers) {
         let Markers { chapters, segments } = markers;
-        if let Some(np) = self.playing.as_mut().filter(|np| np.item.id == key.item_id) {
+        let playing = self.playing.as_ref().map(|np| self.key_of(&np.item));
+        if let Some(np) = self
+            .playing
+            .as_mut()
+            .filter(|_| playing.as_ref() == Some(key))
+        {
             if let Some(segments) = segments.as_ref().filter(|s| **s != np.segments) {
                 // Indices into the old list mean nothing in the new one.
                 np.auto_skipped.clear();
@@ -1719,11 +1779,17 @@ impl App {
         }
         let handle = self.handle.clone();
         let item = item.clone();
+        let key = self.key_of(&item);
         spawn("up-next", move || {
             let sequence = client.sequence(&item);
             let sequence_err = sequence.as_ref().err().cloned();
             handle.update(move |s, _| {
-                let Some(np) = s.playing.as_mut().filter(|np| np.item.id == item.id) else {
+                let playing = s.playing.as_ref().map(|np| s.key_of(&np.item));
+                let Some(np) = s
+                    .playing
+                    .as_mut()
+                    .filter(|_| playing.as_ref() == Some(&key))
+                else {
                     return;
                 };
                 match sequence {
@@ -1979,7 +2045,12 @@ impl App {
             }
             self.save_download(&key);
         }
-        if let Some(d) = self.details.get_mut(&np.item.id).filter(|_| watched) {
+        let active = self.is_active_server(&np.item);
+        if let Some(d) = self
+            .details
+            .get_mut(&np.item.id)
+            .filter(|_| watched && active)
+        {
             let ud = d.user_data.get_or_insert_with(Default::default);
             ud.playback_position_ticks = (saved * crate::jellyfin::TICKS_PER_SECOND) as i64;
             ud.played |= finished;
@@ -2212,6 +2283,10 @@ impl App {
 
     /// Deletes half-written files no unfinished download will continue, off the UI thread.
     pub fn clean_up_partials(&self) {
+        if let Some(why) = &self.downloads_error {
+            eprintln!("jellocal: leaving partial downloads alone: {why}");
+            return;
+        }
         let mut dirs = vec![
             self.paths.media_dir(),
             self.settings.downloads_dir(&self.paths),
@@ -2249,6 +2324,7 @@ impl App {
             return;
         }
         let handle = self.handle.clone();
+        let (session_gen, generation) = (Arc::clone(&self.session_gen), self.generation());
         spawn("sync-positions", move || {
             let ids: Vec<String> = snapshot.iter().map(|(id, _)| id.clone()).collect();
             let server = match client.user_data(&ids) {
@@ -2265,6 +2341,10 @@ impl App {
                 else {
                     continue;
                 };
+                // Switched away meanwhile: what's left syncs when it's in use again.
+                if session_gen.load(Ordering::Relaxed) != generation {
+                    break;
+                }
                 match sync::decide(rec, &data) {
                     sync::Decision::Push => {
                         let at = rec.position_at.max(1);
@@ -2317,7 +2397,7 @@ impl App {
                             (position * crate::jellyfin::TICKS_PER_SECOND) as i64;
                         ud.played = played;
                         s.save_download(&key);
-                        if s.active_server_id() == server_id {
+                        if s.generation() == generation {
                             s.details.remove(&id);
                         }
                     }
@@ -2457,10 +2537,7 @@ impl App {
                 self.jobs.remove(key);
                 self.downloads.pending.remove(key);
                 let name = record.item.name.clone();
-                let saved = self
-                    .store
-                    .put_download(&record)
-                    .and_then(|()| self.store.delete_pending(key));
+                let saved = self.store.finish_download(&record);
                 self.downloads.items.insert(key.clone(), *record);
                 self.toast = Some(match saved {
                     Ok(()) => format!("“{name}” is available offline"),
@@ -2576,8 +2653,14 @@ fn poll_quick_connect(
                 token_fallback: None,
             };
             let token = auth.access_token.clone();
+            // Cancelled while signing in: it mustn't replace a token already kept for the server.
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             // Into the credential store here: it can block on a prompt.
-            session.keep_token(&token);
+            if let Err(e) = session.keep_token(&token) {
+                return fail(format!("Signed in, but {e}. Go back and try again."));
+            }
             let signed_in = client.clone().with_session(auth.user.id, token);
             handle.update(move |s, _| {
                 if cancel.load(Ordering::Relaxed) {

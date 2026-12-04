@@ -80,6 +80,35 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Makes `path` (created empty if it isn't there), and the WAL files beside it, readable and
+/// writable by its owner only.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    // A WAL left by a crash keeps the permissions it was made with.
+    for suffix in ["-wal", "-shm"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        let side = PathBuf::from(side);
+        if side.exists() {
+            std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
+/// Windows keeps a user's app data to that user already.
+#[cfg(not(unix))]
+const fn restrict_to_owner(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Identifies a download: an item id is only unique on its own server.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DownloadKey {
@@ -112,6 +141,9 @@ impl Store {
     pub fn open(paths: &Paths) -> Result<Self, String> {
         std::fs::create_dir_all(&paths.root)
             .map_err(|e| format!("couldn't make {}: {e}", paths.root.display()))?;
+        // Only this user can read it: it can hold a token where there's no credential store.
+        // SQLite gives the WAL and shared-memory files the same permissions.
+        restrict_to_owner(&paths.database()).map_err(|e| e.to_string())?;
         let conn = Connection::open(paths.database()).map_err(|e| e.to_string())?;
         // WAL: a crash mid-write never loses what was committed before it.
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -387,6 +419,15 @@ impl Store {
         Ok(())
     }
 
+    /// Saves a download that just finished, and forgets it as pending, together: a crash
+    /// between the two would start it again.
+    pub fn finish_download(&self, rec: &DownloadRecord) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.put_download(rec)?;
+        self.delete_pending(&rec.key())?;
+        tx.commit()
+    }
+
     pub fn delete_pending(&self, key: &DownloadKey) -> rusqlite::Result<()> {
         self.conn.execute(
             "DELETE FROM pending_downloads WHERE server_id = ?1 AND item_id = ?2",
@@ -547,27 +588,41 @@ impl Session {
         format!("{CREDENTIAL_SERVICE}:{server_id}")
     }
 
-    /// Puts `token` in the credential store, or in `token_fallback` where there is none (to be
-    /// saved with the session). Blocks on the credential store; call off the UI thread.
-    pub fn keep_token(&mut self, token: &str) {
-        let creds = rune::credentials::Credentials::system();
+    /// Puts `token` in the credential store. Only where the platform has none does it go in
+    /// `token_fallback`, to be saved with the session; a store that refuses it (a declined
+    /// prompt, a locked keychain) is an error. Blocks on the credential store; call off the UI
+    /// thread.
+    pub fn keep_token(&mut self, token: &str) -> Result<(), String> {
+        use rune::credentials::{CredentialError, Credentials};
+        let creds = Credentials::system();
         let service = Self::credential_service(&self.server_id);
         match creds.write(&service, &self.user_id, token.as_bytes()) {
-            Ok(()) if creds.is_persistent() => self.token_fallback = None,
-            _ => self.token_fallback = Some(token.to_owned()),
+            Ok(()) if creds.is_persistent() => {
+                self.token_fallback = None;
+                Ok(())
+            }
+            // In memory only (a headless run): it lasts as long as the process either way.
+            Ok(()) | Err(CredentialError::Unsupported) => {
+                self.token_fallback = Some(token.to_owned());
+                Ok(())
+            }
+            Err(e) => Err(format!("the sign-in couldn't be saved: {e}")),
         }
     }
 
-    /// The stored token. Blocks on the credential store; call off the UI thread.
-    pub fn token(&self) -> Option<String> {
+    /// The stored token: `Ok(None)` when there's none, an error when the credential store
+    /// couldn't be read (locked, or the prompt declined), which a retry may get past. Blocks on
+    /// the credential store; call off the UI thread.
+    pub fn token(&self) -> Result<Option<String>, String> {
         if let Some(t) = &self.token_fallback {
-            return Some(t.clone());
+            return Ok(Some(t.clone()));
         }
         let cred = rune::credentials::Credentials::system()
             .read(&Self::credential_service(&self.server_id))
-            .ok()??;
-        (cred.account() == self.user_id)
-            .then(|| String::from_utf8_lossy(cred.secret()).into_owned())
+            .map_err(|e| e.to_string())?;
+        Ok(cred
+            .filter(|c| c.account() == self.user_id)
+            .map(|c| String::from_utf8_lossy(c.secret()).into_owned()))
     }
 
     /// Removes `server_id`'s token from the credential store. Blocks; call off the UI thread.
@@ -774,13 +829,6 @@ impl DownloadIndex {
         }
         groups.into_iter().collect()
     }
-
-    /// How many servers the downloads come from.
-    pub fn server_count(&self) -> usize {
-        let mut servers: Vec<&str> = self.items.keys().map(|k| k.server_id.as_str()).collect();
-        servers.dedup();
-        servers.len()
-    }
 }
 
 pub fn now_secs() -> u64 {
@@ -972,7 +1020,6 @@ mod tests {
         put(&paths, &store, &record("two", "x", "Movie", None, 0));
         let index = store.downloads(&paths).unwrap();
         assert_eq!(index.items.len(), 2);
-        assert_eq!(index.server_count(), 2);
         assert_ne!(
             index.local_path(&paths, &DownloadKey::new("one", "x")),
             index.local_path(&paths, &DownloadKey::new("two", "x")),
@@ -1009,6 +1056,38 @@ mod tests {
         );
         store.delete_pending(&p.key()).unwrap();
         assert!(store.downloads(&paths).unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn finishing_a_download_forgets_it_as_pending() {
+        let (_dir, paths, store) = temp();
+        let rec = record("s", "a", "Movie", None, 0);
+        put(&paths, &store, &rec);
+        store
+            .put_pending(&PendingDownload {
+                server_id: "s".into(),
+                item: rec.item.clone(),
+                quality: rec.quality,
+                dir: paths.media_dir(),
+                audio: None,
+                language: None,
+            })
+            .unwrap();
+        store.finish_download(&rec).unwrap();
+        let index = store.downloads(&paths).unwrap();
+        assert!(index.pending.is_empty() && index.get(&rec.key()).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_its_owner_can_read_the_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, paths, _store) = temp();
+        let mode = std::fs::metadata(paths.database())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
