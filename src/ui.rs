@@ -1158,7 +1158,8 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     let key = s.key_of(&item);
     let available = s.downloads.local_path(&s.paths, &key).is_some()
         || (s.is_online() && s.is_active_server(&item));
-    let opening = s.opening.as_deref() == Some(item.id.as_str());
+    // Streams open only from the server in use: another's copy of the item isn't starting.
+    let opening = s.opening.as_deref() == Some(item.id.as_str()) && s.is_active_server(&item);
     let mut actions = row().gap(10.0).items_center();
     if opening {
         actions = actions.child(waiting("Starting…", t, dark));
@@ -1456,6 +1457,7 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                                 text(s.server_name(&key.server_id).to_owned())
                                     .font(type_::LABEL)
                                     .color(t.text_secondary)
+                                    .wrap()
                             }))
                             .child(job_progress(job, dark)),
                     )
