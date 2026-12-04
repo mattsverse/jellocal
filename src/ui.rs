@@ -10,6 +10,7 @@ use crate::jellyfin::audio::AudioTrack;
 use crate::player::{SPEED_SUPPORTED, Speed, Status, format_time};
 use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
+use crate::util::best_effort;
 use rune::tok::{self, TextStyle, Theme, type_};
 use rune::{
     Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, MediaKey, ScrollSpec,
@@ -17,7 +18,7 @@ use rune::{
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, Markdown,
     Menu as KitMenu, MenuItem, Placement, Progress, SegmentedControl, Select, Slider, Spinner,
     Switch, TextField, Toast, ToastRegion,
 };
@@ -90,6 +91,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(body);
     if s.confirm_sign_out {
         sign_out_dialog(dark);
+    } else if s.updater.dialog && s.playing.is_none() {
+        // Not over the player: it waits until playback stops.
+        update_dialog(s, &t, dark);
     }
     if let Some(msg) = &s.toast {
         let toast = Toast::new("toast", msg.clone())
@@ -769,19 +773,15 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     bar.trailing(right).build(kit(dark))
 }
 
-/// The header's update button: install, progress, or restart, depending on where it's at.
+/// The header's update button: it opens the update dialog, shows the download's progress, or
+/// restarts, depending on where it's at.
 fn update_control(s: &App, t: &Theme, dark: bool) -> Option<El> {
     let u = &s.updater;
     let version = u.latest()?;
     match &u.phase {
-        UpdatePhase::Available | UpdatePhase::InstallFailed(_) if u.can_install() => Some(
-            button("update", &format!("Update to {version}"), t, true, dark)
-                .on_press(|s: &mut App| s.install_update()),
-        ),
-        // A copy its package manager owns: Settings says how to update it.
-        UpdatePhase::Available => Some(
+        UpdatePhase::Available | UpdatePhase::InstallFailed(_) => Some(
             button("update", &format!("{version} available"), t, true, dark)
-                .on_press(|s: &mut App| s.open_settings()),
+                .on_press(|s: &mut App| s.updater.dialog = true),
         ),
         UpdatePhase::Downloading(percent) => {
             let label = percent.map_or_else(
@@ -1607,10 +1607,12 @@ fn update_status(s: &App, t: &Theme, dark: bool) -> El {
                 .wrap(),
         );
     }
-    if let Some(control) =
-        update_control(s, t, dark).filter(|_| u.can_install() || u.phase == UpdatePhase::Ready)
-    {
-        line = line.child(control);
+    if u.can_install() {
+        line = line.child(
+            button("update", "Update", t, true, dark).on_press(|s: &mut App| s.install_update()),
+        );
+    } else if u.phase == UpdatePhase::Ready {
+        line = line.children(update_control(s, t, dark));
     }
     if u.can_check() {
         line = line.child(
@@ -1638,26 +1640,177 @@ fn update_status(s: &App, t: &Theme, dark: bool) -> El {
                     ),
             );
         }
-        let changelog = available.changelog();
-        if !changelog.trim().is_empty() {
+        if let Some(notes) = release_notes(available, dark) {
             section = section.child(
                 col()
                     .key("update-changelog")
                     .max_w(640.0)
+                    .max_h(480.0)
                     .padding(14.0)
                     .radius(10.0)
                     .fill(t.card)
-                    .child(
-                        text(changelog)
-                            .font(type_::BODY)
-                            .color(t.text)
-                            .wrap()
-                            .max_lines(30),
-                    ),
+                    .scroll(ScrollSpec::default())
+                    .child(notes),
             );
         }
     }
     section
+}
+
+/// What changed since the running version, drawn from its Markdown; links open in the browser.
+fn release_notes(available: &updates::Available, dark: bool) -> Option<El> {
+    let changelog = available.changelog();
+    if changelog.trim().is_empty() {
+        return None;
+    }
+    Some(
+        Markdown::new(changelog)
+            .on_link_tx(|_: &mut App, url: &str, tx: &mut Tx| {
+                best_effort("opening a link", tx.open_url(url));
+            })
+            .selectable(true)
+            .wrap_anywhere(true)
+            .build(kit(dark))
+            .key("update-notes"),
+    )
+}
+
+/// rune-kit's dialog header padding, which the update dialog's body matches.
+const DIALOG_PADDING: f32 = 16.0;
+
+/// Says a new version is out, with what changed, and installs it (or says how to), shows the
+/// download, then offers to restart.
+fn update_dialog(s: &App, t: &Theme, dark: bool) {
+    let u = &s.updater;
+    let (Some(available), Some(version)) = (&u.available, u.latest()) else {
+        return;
+    };
+    let k = kit(dark);
+    let mut actions = row().w_full().gap(8.0).justify_end().items_center();
+    // What the dialog says past its description; the actions go last.
+    let mut body = col().w_full().gap(16.0).shrink().min_h(0.0);
+    let (title, description) = match &u.phase {
+        UpdatePhase::Downloading(percent) => {
+            let label = percent.map_or_else(
+                || format!("Downloading Jellocal {version}…"),
+                |p| format!("Downloading Jellocal {version}… {p}%"),
+            );
+            body = body.child(
+                Progress::new(percent.map(|p| f32::from(p) / 100.0))
+                    .label(label)
+                    .build(k)
+                    .key("update-dialog-progress"),
+            );
+            actions = actions.child(
+                Button::new("Hide")
+                    .on_press(|s: &mut App| s.updater.dismiss())
+                    .build(k)
+                    .key("update-dialog-later"),
+            );
+            (
+                "Updating Jellocal".to_owned(),
+                "You can keep using Jellocal while it downloads.".to_owned(),
+            )
+        }
+        UpdatePhase::Ready => {
+            actions = actions
+                .child(
+                    Button::new("Later")
+                        .on_press(|s: &mut App| s.updater.dismiss())
+                        .build(k)
+                        .key("update-dialog-later"),
+                )
+                .child(
+                    Button::new("Restart now")
+                        .variant(ButtonVariant::Submit)
+                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.restart_for_update(tx))
+                        .build(k)
+                        .key("update-dialog-restart"),
+                );
+            (
+                "Update installed".to_owned(),
+                format!("Jellocal {version} is installed. Restart to start using it."),
+            )
+        }
+        _ => {
+            if let UpdatePhase::InstallFailed(error) = &u.phase {
+                body = body.child(
+                    text(format!("Couldn't install the update: {error}"))
+                        .font(type_::BODY)
+                        .color(danger(dark))
+                        .wrap()
+                        .role("alert"),
+                );
+            }
+            if let Some(how) = u.install.instructions() {
+                body = body.child(text(how).font(type_::BODY).color(t.text_secondary).wrap());
+            }
+            if let Some(notes) = release_notes(available, dark) {
+                body = body.child(
+                    col()
+                        .key("update-dialog-notes")
+                        .w_full()
+                        .shrink()
+                        .min_h(0.0)
+                        .padding(14.0)
+                        .radius(10.0)
+                        .fill(t.card)
+                        .scroll(ScrollSpec::default())
+                        .child(notes),
+                );
+            }
+            actions = actions.child(
+                Button::new("Later")
+                    .on_press(|s: &mut App| s.updater.dismiss())
+                    .build(k)
+                    .key("update-dialog-later"),
+            );
+            actions = if u.can_install() {
+                actions.child(
+                    Button::new(if matches!(u.phase, UpdatePhase::InstallFailed(_)) {
+                        "Try again"
+                    } else {
+                        "Update"
+                    })
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut App| s.install_update())
+                    .build(k)
+                    .key("update-dialog-install"),
+                )
+            } else {
+                actions.child(
+                    Button::new("Open the release page")
+                        .variant(ButtonVariant::Submit)
+                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_release_page(tx))
+                        .build(k)
+                        .key("update-dialog-page"),
+                )
+            };
+            (
+                "A new version of Jellocal is available".to_owned(),
+                format!("Jellocal {version} is out. You have {}.", available.current),
+            )
+        }
+    };
+    with_layer(|layer| {
+        Dialog::new("update-dialog", title)
+            .description(description)
+            .open(true)
+            .width(560.0)
+            .fit()
+            .on_close(|s: &mut App| s.updater.dismiss())
+            // The dialog pads only its header; this lines the body up with it.
+            .child(
+                col()
+                    .w_full()
+                    .shrink()
+                    .min_h(0.0)
+                    .px(DIALOG_PADDING)
+                    .pb(DIALOG_PADDING)
+                    .child(body.child(actions)),
+            )
+            .build(k, layer);
+    });
 }
 
 // --- Player --------------------------------------------------------------------------------------
@@ -2152,6 +2305,14 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.confirm_sign_out && matches!(event.key, Key::Escape) {
         s.confirm_sign_out = false;
         return true;
+    }
+    if s.updater.dialog && s.playing.is_none() {
+        if matches!(event.key, Key::Escape) {
+            s.updater.dismiss();
+            return true;
+        }
+        // The page's shortcuts (Search, Back) stay off under the dialog; it and Rune get the key.
+        return false;
     }
     if s.menu.is_some() && matches!(event.key, Key::Escape) {
         s.menu = None;

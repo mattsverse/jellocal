@@ -16,8 +16,9 @@ tooling = ["rune/tooling"]
 [dependencies]
 # `native-file-dialog`: the folder picker for where downloads go.
 rune = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb", features = ["native-file-dialog"] }
-# The window titlebar band (`shell::WindowTitlebar`), clear of the window's own controls.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb", default-features = false }
+# The window titlebar band (`shell::WindowTitlebar`), clear of the window's own controls, and
+# `markdown` for release notes.
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f80b6982dee46f375e208f601c5f97de2000d3cb", default-features = false, features = ["markdown"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }

@@ -1,7 +1,7 @@
 //! Where checking for and installing an update has got to, and what each step's result changes.
 //! The work itself is in `updates`; `app.rs` runs it off the UI thread.
 
-use crate::updates::{Available, Install, Track};
+use crate::updates::{Available, Install, Track, Version};
 
 /// What the updater is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,11 @@ pub struct Updater {
     pub phase: Phase,
     /// The newest release, once a check found one newer than the running version.
     pub available: Option<Available>,
+    /// Whether the update dialog is open.
+    pub dialog: bool,
+    /// The version whose dialog was closed this session: a later check finding the same one
+    /// doesn't open it again.
+    pub dismissed: Option<Version>,
 }
 
 impl Default for Updater {
@@ -39,6 +44,8 @@ impl Default for Updater {
             install: Install::Unsupported,
             phase: Phase::Idle,
             available: None,
+            dialog: false,
+            dismissed: None,
         }
     }
 }
@@ -71,15 +78,21 @@ impl Updater {
             && matches!(self.phase, Phase::Available | Phase::InstallFailed(_))
     }
 
-    /// Takes in a check's result.
+    /// Takes in a check's result. A newer release opens the dialog, unless it was closed for that
+    /// release already and nobody asked for this check.
     pub fn checked(&mut self, result: Result<Option<Available>, String>) {
+        let manual = matches!(self.phase, Phase::Checking { manual: true });
         match result {
             Ok(Some(available)) => {
+                if manual || self.dismissed != Some(available.latest.version) {
+                    self.dialog = true;
+                }
                 self.available = Some(available);
                 self.phase = Phase::Available;
             }
             Ok(None) => {
                 self.available = None;
+                self.dialog = false;
                 self.phase = Phase::UpToDate;
             }
             Err(error) => {
@@ -91,6 +104,12 @@ impl Updater {
                 };
             }
         }
+    }
+
+    /// Closes the dialog; the same release won't open it again this session.
+    pub fn dismiss(&mut self) {
+        self.dialog = false;
+        self.dismissed = self.available.as_ref().map(|a| a.latest.version);
     }
 
     /// The version on offer, if any.
@@ -166,6 +185,37 @@ mod tests {
         };
         u.checked(Err("offline".into()));
         assert_eq!(u.phase, Phase::Available, "the earlier find stays");
+    }
+
+    #[test]
+    fn a_new_release_opens_the_dialog_once() {
+        let mut u = Updater {
+            phase: Phase::Checking { manual: false },
+            ..Updater::default()
+        };
+        u.checked(Ok(Some(available("0.2.0"))));
+        assert!(u.dialog, "a new release opens it");
+
+        u.dismiss();
+        u.phase = Phase::Checking { manual: false };
+        u.checked(Ok(Some(available("0.2.0"))));
+        assert!(
+            !u.dialog,
+            "a background check finding it again leaves it closed"
+        );
+
+        u.phase = Phase::Checking { manual: true };
+        u.checked(Ok(Some(available("0.2.0"))));
+        assert!(u.dialog, "Check for updates shows it again");
+
+        u.dismiss();
+        u.phase = Phase::Checking { manual: false };
+        u.checked(Ok(Some(available("0.3.0"))));
+        assert!(u.dialog, "a newer release opens it");
+
+        u.phase = Phase::Checking { manual: false };
+        u.checked(Ok(None));
+        assert!(!u.dialog, "a release gone from GitHub closes it");
     }
 
     #[test]
