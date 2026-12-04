@@ -484,11 +484,17 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
         );
     }
     let title = item.display_title();
-    let label = if downloaded {
+    // Another server's download, among several servers' (on Home, or in an offline search).
+    let elsewhere = (s.server_names.len() > 1 && !s.is_active_server(item))
+        .then(|| s.server_name(&item.server_id).to_owned());
+    let mut label = if downloaded {
         format!("{title}, downloaded")
     } else {
         title.clone()
     };
+    if let Some(server) = &elsewhere {
+        label = format!("{label} from {server}");
+    }
     let mut card = col()
         .key(format!("card/{}", s.key_of(item).file_stem()))
         .role("button")
@@ -509,15 +515,8 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
                 .truncate()
                 .w(width),
         );
-    // Another server's download, among several servers' (on Home, or in an offline search).
-    let elsewhere = (s.server_names.len() > 1 && !s.is_active_server(item))
-        .then(|| s.server_name(&item.server_id).to_owned());
-    if let Some(sub) = item
-        .subtitle()
-        .into_iter()
-        .chain(elsewhere)
-        .reduce(|a, b| format!("{a} · {b}"))
-    {
+    // Its own line, so a long subtitle can't clip it.
+    for sub in item.subtitle().into_iter().chain(elsewhere) {
         card = card.child(
             text(sub)
                 .font(type_::LABEL)
@@ -854,11 +853,15 @@ fn server_switcher(s: &App, dark: bool) -> El {
         .session
         .as_ref()
         .map_or("", |x| s.server_name(&x.server_id));
-    let trigger = Button::new(format!("{current} ▾"))
-        .help("Switch server")
+    // A long name (or a name and address) is cut short here; the menu and the help show it all.
+    let shown = format!("{current} ▾");
+    let trigger = Button::new(shown.clone())
+        .label_with(move |font, ink| text(shown).font(font).color(ink).truncate())
+        .help(format!("Switch server (now {current})"))
         .expanded(open)
         .on_press(|s: &mut App| s.toggle_menu(Menu::Servers))
         .build(k)
+        .max_w(120.0)
         .key("servers");
     let mut menu = KitMenu::new("servers/menu")
         .label("Servers")
@@ -1113,7 +1116,8 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         || "Play".to_owned(),
         |p| format!("Resume from {}", format_time(p)),
     );
-    let available = record.is_some() || s.is_online();
+    // Without a download, it streams from its own server, which has to be the one in use.
+    let available = record.is_some() || (s.is_online() && s.is_active_server(&item));
     let opening = s.opening.as_deref() == Some(item.id.as_str());
     let mut actions = row().gap(10.0).items_center();
     if opening {
@@ -1158,9 +1162,16 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         }
     } else {
         actions = actions.child(
-            text("Not downloaded, and the server can't be reached.")
-                .font(type_::BODY)
-                .color(t.text_secondary),
+            text(if s.is_active_server(&item) {
+                "Not downloaded, and the server can't be reached.".to_owned()
+            } else {
+                format!(
+                    "Not downloaded. Switch to {} to play it.",
+                    s.server_name(&item.server_id)
+                )
+            })
+            .font(type_::BODY)
+            .color(t.text_secondary),
         );
     }
     actions = actions.child(download_control(s, &item, t, dark));

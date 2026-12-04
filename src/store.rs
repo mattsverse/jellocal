@@ -323,7 +323,7 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let shared = |name: &str| rows.iter().filter(|(_, n, _)| n == name).count() > 1;
-        Ok(rows
+        let labels: Vec<(&String, String)> = rows
             .iter()
             .map(|(id, name, url)| {
                 let label = if name.is_empty() {
@@ -333,7 +333,21 @@ impl Store {
                 } else {
                     name.clone()
                 };
-                (id.clone(), label)
+                (id, label)
+            })
+            .collect();
+        // Still the same (a server reinstalled at the same address gets a new id): the start of
+        // the id tells them apart.
+        Ok(labels
+            .iter()
+            .map(|(id, label)| {
+                let twins = labels.iter().filter(|(_, l)| l == label).count() > 1;
+                let label = if twins {
+                    format!("{label} · {}", id.chars().take(6).collect::<String>())
+                } else {
+                    label.clone()
+                };
+                ((*id).clone(), label)
             })
             .collect())
     }
@@ -1015,6 +1029,15 @@ mod tests {
         assert_eq!(names["b"], "Jellyfin (https://b.example)");
         assert_eq!(names["c"], "https://c.example", "no name: its address");
         assert_eq!(names["d"], "d name");
+
+        // Reinstalled at the same address: a new id, the same name and address.
+        let mut again = session("e2e2e2e2", "eve");
+        again.server_name = "Jellyfin".into();
+        again.server_url = "https://a.example".into();
+        store.save_session(&again).unwrap();
+        let names = store.server_names().unwrap();
+        assert_eq!(names["a"], "Jellyfin (https://a.example) · a");
+        assert_eq!(names["e2e2e2e2"], "Jellyfin (https://a.example) · e2e2e2");
     }
 
     #[test]
