@@ -1118,14 +1118,28 @@ impl App {
                 // Already signed in there: approving a new code would revoke the saved sign-in,
                 // so this switches to it instead.
                 Ok((info, _)) if s.sessions.iter().any(|x| x.server_id == info.id) => {
-                    // The address just entered reached it, and may be new (the server moved).
-                    best_effort(
-                        "saving the server's address",
-                        s.store.set_server_url(&info.id, &client.base),
-                    );
-                    s.reload_sessions();
-                    s.toast = Some(format!("You're already signed in to {}.", info.server_name));
-                    s.switch_server(&info.id);
+                    let saved = s
+                        .sessions
+                        .iter()
+                        .find(|x| x.server_id == info.id)
+                        .map_or_default(|x| x.server_url.clone());
+                    if saved == client.base {
+                        s.toast =
+                            Some(format!("You're already signed in to {}.", info.server_name));
+                        s.switch_server(&info.id);
+                    } else {
+                        // The saved sign-in's token only ever goes to the address it was given
+                        // for: an unauthenticated answer from another can't redirect it.
+                        s.sign_in = SignIn::Server {
+                            checking: false,
+                            error: Some(format!(
+                                "You're signed in to {} at {saved}. To use this address \
+                                 instead, sign out of it in Settings (its downloads stay) and \
+                                 add it again.",
+                                info.server_name
+                            )),
+                        };
+                    }
                 }
                 Ok((info, _)) if s.busy_servers.contains(&info.id) => {
                     s.sign_in = SignIn::Server {
@@ -2822,9 +2836,9 @@ fn sign_in_with_code(code: &Code<'_>) {
             Err(e) => return fail(e.to_string()),
         }
     }
-    if cancel.load(Ordering::Relaxed) {
-        return;
-    }
+    // Approved: the server has made a session for it, so the code is exchanged even if Back
+    // was pressed meanwhile, and the session signed out below. (No saved sign-in can be replaced
+    // by it: a server already signed in to never gets a code.)
     let auth = match client.authenticate_with_quick_connect(secret) {
         Ok(a) => a,
         Err(e) => return fail(e.to_string()),
@@ -2832,6 +2846,13 @@ fn sign_in_with_code(code: &Code<'_>) {
     // Only the server that was checked and reserved: a proxy answering for another can't
     // overwrite that one's sign-in.
     if !auth.server_id.is_empty() && auth.server_id != info.id {
+        best_effort(
+            "signing out an unused sign-in",
+            client
+                .clone()
+                .with_session(auth.user.id, auth.access_token)
+                .logout(),
+        );
         return fail("The server answered as a different server. Go back and try again.".into());
     }
     let can_download = auth
