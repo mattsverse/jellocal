@@ -98,7 +98,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         update_dialog(s, &t, dark);
     }
     if let Some(msg) = &s.toast {
-        let toast = Toast::new("toast", msg.clone())
+        // The title is one line: a message of several sentences puts the rest in the
+        // description, which wraps, so what to do next isn't cut off.
+        let (title, rest) = msg
+            .split_once(". ")
+            .map_or((msg.as_str(), None), |(first, rest)| (first, Some(rest)));
+        let mut toast = Toast::new("toast", title.to_owned());
+        if let Some(rest) = rest {
+            toast = toast.description(rest.to_owned());
+        }
+        let toast = toast
             .closable()
             .on_close(|s: &mut App| s.toast = None)
             .build(kit(dark));
@@ -1525,7 +1534,8 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             info = info.child(
                 text(meta.join(" · "))
                     .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    .color(t.text_secondary)
+                    .wrap(),
             );
             list = list.child(
                 row()

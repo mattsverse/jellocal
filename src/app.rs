@@ -952,6 +952,8 @@ impl App {
     /// Shows the sign-in screen to add another server; the current one stays until it's done.
     pub fn add_server(&mut self) {
         self.menu = None;
+        // A stream still opening would take the screen over the form when it lands.
+        self.opening = None;
         self.cancel_quick_connect();
         self.adding_server = true;
         self.server_input = TextEdit::default();
