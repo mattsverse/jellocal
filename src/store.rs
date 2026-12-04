@@ -316,34 +316,38 @@ impl Store {
     }
 
     /// What to call every server known here, by id, to say where a download came from: its
-    /// name, its address when it has none, and both when another server has the same name.
+    /// name, or its address when it has none. Where labels are cut short, what tells servers
+    /// apart comes first: the address when another server has the same name, and the start of
+    /// the id when the address is the same too (a reinstall).
     pub fn server_names(&self) -> rusqlite::Result<BTreeMap<String, String>> {
         let mut stmt = self.conn.prepare("SELECT id, name, url FROM servers")?;
         let rows: Vec<(String, String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let host = |url: &str| {
+            let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+            rest.trim_end_matches('/').to_owned()
+        };
         let shared = |name: &str| rows.iter().filter(|(_, n, _)| n == name).count() > 1;
         let labels: Vec<(&String, String)> = rows
             .iter()
             .map(|(id, name, url)| {
                 let label = if name.is_empty() {
-                    url.clone()
+                    host(url)
                 } else if shared(name) {
-                    format!("{name} ({url})")
+                    format!("{} · {name}", host(url))
                 } else {
                     name.clone()
                 };
                 (id, label)
             })
             .collect();
-        // Still the same (a server reinstalled at the same address gets a new id): the start of
-        // the id tells them apart.
         Ok(labels
             .iter()
             .map(|(id, label)| {
                 let twins = labels.iter().filter(|(_, l)| l == label).count() > 1;
                 let label = if twins {
-                    format!("{label} · {}", id.chars().take(6).collect::<String>())
+                    format!("#{} {label}", id.chars().take(6).collect::<String>())
                 } else {
                     label.clone()
                 };
@@ -1025,9 +1029,12 @@ mod tests {
             store.save_session(s).unwrap();
         }
         let names = store.server_names().unwrap();
-        assert_eq!(names["a"], "Jellyfin (https://a.example)");
-        assert_eq!(names["b"], "Jellyfin (https://b.example)");
-        assert_eq!(names["c"], "https://c.example", "no name: its address");
+        assert_eq!(
+            names["a"], "a.example · Jellyfin",
+            "what differs comes first"
+        );
+        assert_eq!(names["b"], "b.example · Jellyfin");
+        assert_eq!(names["c"], "c.example", "no name: its address");
         assert_eq!(names["d"], "d name");
 
         // Reinstalled at the same address: a new id, the same name and address.
@@ -1036,8 +1043,8 @@ mod tests {
         again.server_url = "https://a.example".into();
         store.save_session(&again).unwrap();
         let names = store.server_names().unwrap();
-        assert_eq!(names["a"], "Jellyfin (https://a.example) · a");
-        assert_eq!(names["e2e2e2e2"], "Jellyfin (https://a.example) · e2e2e2");
+        assert_eq!(names["a"], "#a a.example · Jellyfin");
+        assert_eq!(names["e2e2e2e2"], "#e2e2e2 a.example · Jellyfin");
     }
 
     #[test]

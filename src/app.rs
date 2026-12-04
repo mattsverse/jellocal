@@ -878,16 +878,25 @@ impl App {
     /// Makes `session` the one in use, connected through `client` (`None`: once its token is
     /// read), and shows its home. Downloads from any server keep going.
     fn enter_session(&mut self, session: Session, client: Option<Client>) {
+        self.use_session(session, client, false);
+    }
+
+    /// [`enter_session`](Self::enter_session); with `keep_add_server`, an Add Server form that's
+    /// open stays open, attempt and all (the account in use changed under it, not by it).
+    fn use_session(&mut self, session: Session, client: Option<Client>, keep_add_server: bool) {
         self.stop_playback();
         self.session_gen.fetch_add(1, Ordering::Relaxed);
         best_effort(
             "saving the active server",
             self.store.set_active(&session.server_id),
         );
-        self.server_input = TextEdit::new(session.server_url.clone());
+        let keep_add_server = keep_add_server && self.adding_server;
+        if !keep_add_server {
+            self.server_input = TextEdit::new(session.server_url.clone());
+        }
         self.session = Some(session);
         self.reload_sessions();
-        self.adding_server = false;
+        self.adding_server = keep_add_server;
         self.browse_offline = false;
         self.menu = None;
         self.connection = Connection::Checking;
@@ -897,8 +906,10 @@ impl App {
         self.download_audio.clear();
         self.search = None;
         self.nav = vec![Page::Home];
-        // An Add Server attempt still running is over now, code and all.
-        self.cancel_quick_connect();
+        if !keep_add_server {
+            // An Add Server attempt still running is over now, code and all.
+            self.cancel_quick_connect();
+        }
         let connected = client.is_some();
         self.client = client;
         if connected {
@@ -1232,12 +1243,13 @@ impl App {
 
     /// Leaves the account in use, which is already forgotten: on to the most recently used one
     /// left, else the sign-in screen (saying `why`, when it says anything). Downloads stay.
+    /// An Add Server form that's open stays open.
     fn leave_session(&mut self, why: Option<String>) {
         if let Some(next) = self.sessions.first().cloned() {
             if let Some(why) = why {
                 self.toast = Some(why);
             }
-            self.enter_session(next, None);
+            self.use_session(next, None, true);
             return;
         }
         self.stop_playback();
@@ -1250,12 +1262,19 @@ impl App {
         self.details.clear();
         self.search = None;
         self.nav = vec![Page::Home];
-        self.cancel_quick_connect();
-        self.adding_server = false;
-        self.sign_in = SignIn::Server {
-            checking: false,
-            error: why,
-        };
+        if self.adding_server {
+            // The form carries on, now as the sign-in screen.
+            self.adding_server = false;
+            if let Some(why) = why {
+                self.toast = Some(why);
+            }
+        } else {
+            self.cancel_quick_connect();
+            self.sign_in = SignIn::Server {
+                checking: false,
+                error: why,
+            };
+        }
     }
 
     // --- Browsing ------------------------------------------------------------------------------

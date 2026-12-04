@@ -785,16 +785,25 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     }
 
     let mut right = row().gap(10.0).items_center();
-    let bar = bar.tabs(
-        text(page_title(s))
-            .font(HEADING)
-            .color(t.text)
-            .truncate()
-            .role("heading"),
-    );
-    if s.session.is_some() {
-        right = right.child(server_switcher(s, dark));
-    }
+    // The server menu sits with the title, which gives way first when the window is narrow. On
+    // Home, whose title is the server's name, it is the title.
+    let title = text(page_title(s))
+        .font(HEADING)
+        .color(t.text)
+        .truncate()
+        .role("heading");
+    let tabs = match (&s.session, s.page()) {
+        (None, _) => title,
+        (Some(_), Page::Home) => server_switcher(s, t.text, t, dark),
+        (Some(_), _) => row()
+            .gap(10.0)
+            .items_center()
+            .shrink()
+            .min_w(0.0)
+            .child(title.shrink().min_w(0.0))
+            .child(server_switcher(s, t.text_secondary, t, dark)),
+    };
+    let bar = bar.tabs(tabs);
     match (&s.connection, s.session.is_some()) {
         (_, false) => {
             right = right.child(button("signin", "Sign in", t, true, dark).on_press(
@@ -846,28 +855,45 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
 }
 
 /// The header's server menu: the server in use, the others to switch to, and a way to add one.
-fn server_switcher(s: &App, dark: bool) -> El {
+fn server_switcher(s: &App, ink: Color, t: &Theme, dark: bool) -> El {
     let k = kit(dark);
     let open = s.menu == Some(Menu::Servers);
     let current = s
         .session
         .as_ref()
         .map_or("", |x| s.server_name(&x.server_id));
-    // A long name (or a name and address) is cut short here; the menu and the help show it all.
-    let shown = format!("{current} ▾");
-    let trigger = Button::new(shown.clone())
-        .label_with(move |font, ink| text(shown).font(font).color(ink).truncate())
-        .help(format!("Switch server (now {current})"))
+    // Set like the title, and cut short like it when the window is narrow, before the header's
+    // buttons are; the menu shows every name whole.
+    let trigger = row()
+        .key("servers")
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(6.0)
+        .py(4.0)
+        .radius(8.0)
+        .items_center()
+        .role("button")
+        .label(format!("Server: {current}. Switch server"))
         .expanded(open)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(t.hover)
         .on_press(|s: &mut App| s.toggle_menu(Menu::Servers))
-        .build(k)
-        .max_w(120.0)
-        .key("servers");
+        .child(
+            text(current.to_owned())
+                .font(HEADING)
+                .color(ink)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(text("▾").font(type_::LABEL).color(t.text_secondary));
     let mut menu = KitMenu::new("servers/menu")
         .label("Servers")
         .trigger(trigger)
         .open(open)
-        .placement(Placement::BottomEnd)
+        .placement(Placement::BottomStart)
         .min_width(240.0)
         .on_close(|s: &mut App| s.menu = None);
     for session in &s.sessions {
@@ -895,7 +921,8 @@ fn server_switcher(s: &App, dark: bool) -> El {
                     s.open_settings();
                 }),
         );
-    with_layer(|layer| menu.build(k, layer))
+    // The menu's anchor gives way with the trigger inside it.
+    with_layer(|layer| menu.build(k, layer)).shrink().min_w(0.0)
 }
 
 /// The header's update button: it opens the update dialog, shows the download's progress, or
@@ -1117,7 +1144,11 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         |p| format!("Resume from {}", format_time(p)),
     );
     // Without a download, it streams from its own server, which has to be the one in use.
-    let available = record.is_some() || (s.is_online() && s.is_active_server(&item));
+    // A download plays when its file is there (its drive plugged in); otherwise it streams,
+    // from its own server, which has to be the one in use.
+    let key = s.key_of(&item);
+    let available = s.downloads.local_path(&s.paths, &key).is_some()
+        || (s.is_online() && s.is_active_server(&item));
     let opening = s.opening.as_deref() == Some(item.id.as_str());
     let mut actions = row().gap(10.0).items_center();
     if opening {
@@ -1162,16 +1193,11 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         }
     } else {
         actions = actions.child(
-            text(if s.is_active_server(&item) {
-                "Not downloaded, and the server can't be reached.".to_owned()
-            } else {
-                format!(
-                    "Not downloaded. Switch to {} to play it.",
-                    s.server_name(&item.server_id)
-                )
-            })
-            .font(type_::BODY)
-            .color(t.text_secondary),
+            text(unavailable_reason(s, &item, record.is_some()))
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap()
+                .max_w(420.0),
         );
     }
     actions = actions.child(download_control(s, &item, t, dark));
@@ -1216,6 +1242,25 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         .child(poster(s, &item, pw, ph, scale, t))
         .child(info);
     scroll_page(&format!("page/detail/{}", item.id), col().child(content))
+}
+
+/// Why `item` can't play now, for its detail page. `kept`: it has a download, whose folder
+/// isn't there.
+fn unavailable_reason(s: &App, item: &BaseItem, kept: bool) -> String {
+    let copy = if kept {
+        "Its download's drive isn't connected"
+    } else {
+        "Not downloaded"
+    };
+    if s.is_active_server(item) {
+        return format!("{copy}, and the server can't be reached.");
+    }
+    let server = s.server_name(&item.server_id);
+    if s.sessions.iter().any(|x| x.server_id == item.server_id) {
+        format!("{copy}. Switch to {server} to stream it.")
+    } else {
+        format!("{copy}. Sign in to {server} again to stream it.")
+    }
 }
 
 fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
