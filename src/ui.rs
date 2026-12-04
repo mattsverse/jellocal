@@ -1,6 +1,7 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
 use crate::app::{App, Connection, Loadable, Menu, Page, SignIn};
+use crate::chapters::{self, SKIPPABLE, SegmentAction};
 use crate::downloads::format_bytes;
 use crate::icons;
 use crate::jellyfin::BaseItem;
@@ -1464,9 +1465,50 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
         "page/settings",
         content
             .child(playback)
+            .child(skipping_section(s, t, dark))
             .child(storage_section(s, t, dark))
             .child(updates_col),
     )
+}
+
+/// What the player does at each kind of marked segment: offer a button, skip, or play it.
+fn skipping_section(s: &App, t: &Theme, dark: bool) -> El {
+    let k = kit(dark);
+    let labels = SegmentAction::ALL.map(SegmentAction::label);
+    let mut group = col()
+        .gap(12.0)
+        .child(section("Intros and credits", t))
+        .child(
+            text(SKIPPING_BLURB)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    for kind in SKIPPABLE {
+        let current = s.settings.skip.action(kind);
+        let name = chapters::kind_label(kind);
+        let picker = SegmentedControl::new(
+            &labels,
+            SegmentAction::ALL.iter().position(|a| *a == current),
+        )
+        .label(name)
+        .fit()
+        .on_pick(move |s: &mut App, i: usize, _: &mut Tx| {
+            if let Some(action) = SegmentAction::ALL.get(i) {
+                s.set_segment_action(kind, *action);
+            }
+        })
+        .build(k)
+        .key(format!("skip/{name}"));
+        group = group.child(
+            row()
+                .gap(12.0)
+                .items_center()
+                .child(text(name).font(type_::BODY).color(t.text).w(150.0))
+                .child(picker),
+        );
+    }
+    group
 }
 
 /// Where downloads are stored, and the controls to change or open it.
@@ -1531,6 +1573,9 @@ const STREAM_QUALITY_BLURB: &str = "Streaming quality. Original plays the file a
      has the server convert it, for slow connections. Downloads always play from the file.";
 const DOWNLOAD_QUALITY_BLURB: &str = "Download quality. A lower quality makes smaller files, converted by the server as they \
      download.";
+const SKIPPING_BLURB: &str = "On servers that mark them (Jellyfin 10.10 and later, with a plugin \
+     that finds them), the player can offer to skip intros, credits and the like, or skip them \
+     by itself.";
 const STABLE_BLURB: &str = "Tested releases.";
 const NIGHTLY_BLURB: &str =
     "Built every night from the latest changes, on top of releases. May break.";
@@ -1725,6 +1770,13 @@ fn player_view(
         .or_else(|| np.item.runtime_seconds())
         .unwrap_or(0.0);
     let playing = p.is_playing();
+    let chapter_list = np.chapters();
+    // A mark where each chapter after the first begins.
+    let marks: Vec<f64> = chapter_list
+        .iter()
+        .map(|c| c.start)
+        .filter(|start| *start > 0.0)
+        .collect();
     let fg = Color::WHITE;
     // The player's chrome is black whatever the system appearance, so it takes the dark kit.
     let pk = kit(true);
@@ -1774,7 +1826,7 @@ fn player_view(
             }),
         )
         .child(text(format_time(time)).font(type_::LABEL.mono()).color(fg))
-        .child(scrub_bar(time, duration, s.scrub_width, pk))
+        .child(scrub_bar(time, duration, &marks, s.scrub_width, pk))
         .child(
             text(format_time(duration))
                 .font(type_::LABEL.mono())
@@ -1792,7 +1844,8 @@ fn player_view(
             )
             .on_press(|s: &mut App| s.toggle_mute()),
         )
-        .child(volume);
+        .child(volume)
+        .child(chapter_menu(s, &chapter_list, time, pk));
     let bar = bar
         .child(
             ctl(
@@ -1844,6 +1897,18 @@ fn player_view(
     if np.controls {
         screen = screen.child(bar);
     }
+    if let Some(segment) = chapters::button(&np.segments, s.settings.skip, p.time()) {
+        // Over the video's bottom right, clear of the controls, whether or not they show.
+        screen = screen.child(
+            Button::new(chapters::skip_label(segment.kind))
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut App| s.skip_segment())
+                .build(pk)
+                .key("player/skip")
+                .pin(None, None, Some(24.0), Some(CONTROLS_HEIGHT + 16.0))
+                .transition(Transition::opacity()),
+        );
+    }
     let player = col()
         .key("player")
         .w_full()
@@ -1874,6 +1939,38 @@ fn player_view(
     }
 }
 
+/// The player's chapter list, behind one icon so the bar stays compact: the chapter playing now
+/// is checked, and picking one plays from its start. Nothing for an item without chapters.
+fn chapter_menu(s: &App, list: &[chapters::Chapter], time: f64, k: &Kit) -> El {
+    if list.is_empty() {
+        return el();
+    }
+    let current = chapters::current(list, time);
+    let trigger = IconButton::new(&icons::CHAPTERS)
+        .variant(IconButtonVariant::Ghost)
+        .label("Chapters")
+        .build(k)
+        .on_press(|s: &mut App| s.toggle_menu(Menu::Chapters));
+    let mut menu = KitMenu::new("player/chapters")
+        .label("Chapters")
+        .trigger(trigger)
+        .open(s.menu == Some(Menu::Chapters))
+        .placement(Placement::TopEnd)
+        .min_width(220.0)
+        .on_close(|s: &mut App| s.menu = None);
+    for (i, chapter) in list.iter().enumerate() {
+        let start = chapter.start;
+        menu = menu.item(
+            MenuItem::new(chapter.title.clone())
+                .key(format!("player/chapter-{i}"))
+                .shortcut(format_time(start))
+                .checked(current == Some(i))
+                .on_select(move |s: &mut App| s.jump_to(start)),
+        );
+    }
+    with_layer(|layer| menu.build(k, layer))
+}
+
 /// How tall the player's control bar is.
 const CONTROLS_HEIGHT: f32 = 56.0;
 
@@ -1887,7 +1984,10 @@ const CHROME: Color = Color {
 
 /// The playback position: a rune-kit slider as wide as the room the bar leaves it (measured by
 /// its wrapper). Dragging previews keyframes (`seek_fast`); letting go lands on the exact frame.
-fn scrub_bar(time: f64, duration: f64, width: f32, k: &Kit) -> El {
+fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El {
+    // The slider's knob at its small size, which travels the width less its own.
+    const KNOB: f32 = 14.0;
+    let width = width.max(40.0);
     let slider = Slider::new("player/scrub", time as f32)
         .range(0.0..=duration.max(1e-3) as f32)
         .label("Playback position")
@@ -1897,7 +1997,7 @@ fn scrub_bar(time: f64, duration: f64, width: f32, k: &Kit) -> El {
             format_time(time),
             format_time(duration)
         ))
-        .width(width.max(40.0))
+        .width(width)
         .control_size(ControlSize::Small)
         .on_change_tx(|s: &mut App, v: f32, done: bool, tx: &mut Tx| {
             let Some(np) = s.playing.as_mut() else { return };
@@ -1912,13 +2012,32 @@ fn scrub_bar(time: f64, duration: f64, width: f32, k: &Kit) -> El {
             }
         })
         .build(k);
+    // Chapter marks sit just above the track, where the knob doesn't pass over them, lined up
+    // with the knob's centre.
+    let travel = (width - KNOB).max(0.0);
+    let ticks = marks
+        .iter()
+        .filter(|_| duration > 0.0)
+        .map(|at| (at / duration) as f32)
+        .filter(|f| (0.0..1.0).contains(f))
+        .map(|f| {
+            el().absolute(f.mul_add(travel, KNOB * 0.5) - 1.0, 0.0)
+                .size(2.0, 5.0)
+                .radius(1.0)
+                .fill(Color::WHITE.alpha(0.75))
+        });
+    let strip = el()
+        .key("player/chapter-marks")
+        .size(width, 5.0)
+        .a11y_hidden()
+        .children(ticks);
     row()
         .key("player/scrub-room")
         .grow(1.0)
         .min_w(80.0)
         .items_center()
         .on_layout(|s: &mut App, rect: [f32; 4]| s.scrub_width = rect[2])
-        .child(slider)
+        .child(col().gap(1.0).child(strip).child(slider))
 }
 
 // --- Keys ----------------------------------------------------------------------------------------
@@ -1937,7 +2056,12 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(np) = &s.playing {
         let p = &np.player;
+        let shift = event.mods.shift;
         match &event.key {
+            Key::PageDown => s.step_chapter(true),
+            Key::PageUp => s.step_chapter(false),
+            Key::Right if shift => s.step_chapter(true),
+            Key::Left if shift => s.step_chapter(false),
             Key::Text(c) if c == " " || c == "k" => p.toggle(),
             Key::Left => p.seek(p.time() - 10.0),
             Key::Right => p.seek(p.time() + 30.0),

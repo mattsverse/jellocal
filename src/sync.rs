@@ -77,6 +77,7 @@ mod tests {
             subtitles: Vec::new(),
             pending_sync: pending,
             audio: None,
+            segments: Vec::new(),
         }
     }
 

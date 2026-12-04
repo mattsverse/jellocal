@@ -45,3 +45,9 @@ pub static OPTIONS: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6.9 1.8h2.2l.4 1.8 1.3.7 1.7-.7 1.1 1.9-1.3 1.2v1.5l1.3 1.2-1.1 1.9-1.7-.7-1.3.7-.4 1.8H6.9l-.4-1.8-1.3-.7-1.7.7-1.1-1.9 1.3-1.2V6.5L2.4 5.3l1.1-1.9 1.7.7 1.3-.7.4-1.8Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><circle cx="8" cy="7.9" r="2" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
 };
+
+pub static CHAPTERS: Icon = Icon {
+    name: "jellocal-chapters",
+    view: 16.0,
+    body: r#"<path d="M6 4h7.5M6 8h7.5M6 12h7.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><circle cx="3" cy="4" r="1" fill="currentColor"/><circle cx="3" cy="8" r="1" fill="currentColor"/><circle cx="3" cy="12" r="1" fill="currentColor"/>"#,
+};

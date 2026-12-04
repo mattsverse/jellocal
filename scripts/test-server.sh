@@ -18,8 +18,11 @@ retry() { for _ in $(seq 1 30); do "$@" && return 0; sleep 2; done; log "failed:
 mkdir -p "$ROOT/config" "$ROOT/cache" "$ROOT/media/movies/Test Pattern (2024)" "$ROOT/media/movies/Matroska Sample (2023)" \
   "$ROOT/media/movies/Two Voices (2022)" "$ROOT/media/movies/Subtitled Sample (2022)"
 cd "$ROOT/media/movies"
+# Three 20-second chapters, for the player's chapter marks and list.
+printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=20000\ntitle=Opening\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=20000\nEND=40000\ntitle=Middle\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=40000\nEND=60000\ntitle=Ending\n' > "$ROOT/chapters.txt"
 [ -f "Test Pattern (2024)/Test Pattern (2024).mp4" ] || ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=30 \
-  -f lavfi -i sine=frequency=440 -t 60 -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart "Test Pattern (2024)/Test Pattern (2024).mp4"
+  -f lavfi -i sine=frequency=440 -i "$ROOT/chapters.txt" -map 0:v -map 1:a -map_chapters 2 -t 60 \
+  -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart "Test Pattern (2024)/Test Pattern (2024).mp4"
 # Matroska with Opus: macOS has to be sent a transcode, which exercises that path.
 [ -f "Matroska Sample (2023)/Matroska Sample (2023).mkv" ] || ffmpeg -loglevel error -y -f lavfi -i smptebars=size=1280x720:rate=25 \
   -f lavfi -i sine=frequency=660 -t 45 -c:v libx264 -pix_fmt yuv420p -c:a libopus "Matroska Sample (2023)/Matroska Sample (2023).mkv"

@@ -285,11 +285,19 @@ fn finish(
 
     let subtitles = source.map_or_default(|source| save_subtitles(client, dir, &item.id, source));
 
+    // Chapters and skippable segments, so they work offline too. Without them (an older server,
+    // a blip) the download still plays; the player fills them in the next time it's online.
+    let markers = client.markers(&item.id);
+    let mut item = BaseItem {
+        media_sources: kept,
+        ..item.clone()
+    };
+    if let Some(chapters) = markers.chapters {
+        item.chapters = chapters;
+    }
+
     Ok(DownloadRecord {
-        item: BaseItem {
-            media_sources: kept,
-            ..item.clone()
-        },
+        segments: markers.segments.unwrap_or_default(),
         server_id: server_id.to_owned(),
         file: final_path
             .file_name()
@@ -311,6 +319,7 @@ fn finish(
         pending_sync: false,
         audio,
         subtitles,
+        item,
     })
 }
 

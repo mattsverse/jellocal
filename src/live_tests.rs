@@ -140,6 +140,18 @@ fn quick_connect_browse_play_and_download() {
             record.image.is_some(),
             "the poster is kept with the download"
         );
+        // Chapters and segments go with the download, as the server has them (a server before
+        // 10.10 has no segments, which isn't an error).
+        let markers = client.markers(&movie.id);
+        let (chapters, segments) = (markers.chapters.unwrap(), markers.segments.unwrap());
+        eprintln!(
+            "{}: {} chapters, {} segments",
+            movie.name,
+            chapters.len(),
+            segments.len()
+        );
+        assert_eq!(record.item.chapters, chapters);
+        assert_eq!(record.segments, segments);
         index.items.insert(movie.id.clone(), *record);
     }
     index.save(&paths).unwrap();

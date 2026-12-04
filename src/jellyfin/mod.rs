@@ -309,8 +309,34 @@ impl Client {
         let user = self.user_id()?;
         self.get(
             &format!("/Items/{id}"),
-            &[("userId", user), ("fields", "Overview,MediaSources")],
+            &[
+                ("userId", user),
+                ("fields", "Overview,MediaSources,Chapters"),
+            ],
         )
+    }
+
+    /// The intros, credits, recaps and the like marked in `item_id`. Servers before Jellyfin
+    /// 10.10 have no media segments and answer 404, which is the same as having none.
+    pub fn media_segments(&self, item_id: &str) -> ApiResult<Vec<MediaSegment>> {
+        match self.get::<MediaSegmentsResult>(&format!("/MediaSegments/{item_id}"), &[]) {
+            Ok(res) => Ok(res.items),
+            Err(ApiError::Status(404)) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `item_id`'s chapters and media segments, for the player and to keep with a download. Each
+    /// is fetched on its own: one that fails (logged) is `None`, and doesn't cost the other.
+    pub fn markers(&self, item_id: &str) -> Markers {
+        fn fetched<T>(what: &str, res: ApiResult<T>) -> Option<T> {
+            res.map_err(|e| eprintln!("jellocal: fetching {what} failed: {e}"))
+                .ok()
+        }
+        Markers {
+            chapters: fetched("chapters", self.item(item_id).map(|i| i.chapters)),
+            segments: fetched("media segments", self.media_segments(item_id)),
+        }
     }
 
     /// The children of `parent`, shaped by what it is: a library root lists its movies, series or
@@ -925,6 +951,72 @@ mod tests {
         assert!(h.starts_with("MediaBrowser Client=\"Jellocal\""));
         assert!(h.contains("DeviceId=\"dev-1\""));
         assert!(h.ends_with("Token=\"tok\""));
+    }
+
+    /// Answers each of `answers` (status line and body) to one request in turn, on a local port.
+    fn serve(answers: Vec<(&'static str, &'static str)>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf).unwrap();
+                write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn a_server_without_media_segments_has_none() {
+        let base = serve(vec![("404 Not Found", "")]);
+        let c = Client::new(base, "dev".into()).with_session("u".into(), "tok".into());
+        assert_eq!(c.media_segments("i1"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn reads_chapters_and_segments() {
+        let base = serve(vec![
+            (
+                "200 OK",
+                r#"{"id":"i1","name":"Ep","type":"Episode","chapters":[{"startPositionTicks":0,"name":"Start"},{"startPositionTicks":600000000,"name":"Main"}]}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"items":[{"id":"s","itemId":"i1","type":"Intro","startTicks":0,"endTicks":450000000}],"totalRecordCount":1,"startIndex":0}"#,
+            ),
+        ]);
+        let c = Client::new(base, "dev".into()).with_session("u".into(), "tok".into());
+        let markers = c.markers("i1");
+        let chapters = markers.chapters.unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].name.as_deref(), Some("Main"));
+        let segments = markers.segments.unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].kind, SegmentKind::Intro);
+    }
+
+    #[test]
+    fn a_failed_segment_request_keeps_the_chapters() {
+        let base = serve(vec![
+            (
+                "200 OK",
+                r#"{"Id":"i1","Chapters":[{"StartPositionTicks":0,"Name":"Start"}]}"#,
+            ),
+            ("500 Internal Server Error", ""),
+        ]);
+        let c = Client::new(base, "dev".into()).with_session("u".into(), "tok".into());
+        let markers = c.markers("i1");
+        assert_eq!(markers.chapters.map(|c| c.len()), Some(1));
+        assert_eq!(markers.segments, None, "unknown, not none");
     }
 
     #[test]

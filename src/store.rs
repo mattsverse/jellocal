@@ -118,6 +118,9 @@ pub struct Settings {
     /// Which subtitles a new item starts with: the language last picked in the player.
     #[serde(default)]
     pub subtitles: crate::subtitles::Preference,
+    /// What the player does at intros, credits and other marked segments.
+    #[serde(default)]
+    pub skip: crate::chapters::SkipSettings,
 }
 
 impl Settings {
@@ -259,6 +262,10 @@ pub struct DownloadRecord {
     /// Its text subtitle tracks, each saved as a file beside the media.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtitles: Vec<crate::subtitles::Track>,
+    /// Its intros, credits and the like, so they can be skipped offline. (Its chapters are kept
+    /// with `item`.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<crate::jellyfin::MediaSegment>,
 }
 
 impl DownloadRecord {
@@ -496,6 +503,7 @@ mod tests {
             pending_sync: false,
             audio: None,
             subtitles: Vec::new(),
+            segments: Vec::new(),
         }
     }
 
@@ -522,6 +530,52 @@ mod tests {
             loaded.local_path(&paths, "a"),
             Some(paths.media_dir().join("a.mp4"))
         );
+    }
+
+    #[test]
+    fn chapters_and_segments_are_kept_with_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().to_path_buf(),
+        };
+        std::fs::create_dir_all(paths.media_dir()).unwrap();
+        std::fs::write(paths.media_dir().join("a.mp4"), b"x").unwrap();
+        let mut rec = record("a", "Episode", Some("Show"), 1);
+        rec.item.chapters = vec![crate::jellyfin::ChapterInfo {
+            start_position_ticks: 600_000_000,
+            name: Some("Act two".into()),
+        }];
+        rec.segments = vec![crate::jellyfin::MediaSegment {
+            kind: crate::jellyfin::SegmentKind::Intro,
+            start_ticks: 0,
+            end_ticks: 450_000_000,
+        }];
+        let mut index = DownloadIndex::default();
+        index.items.insert("a".into(), rec.clone());
+        index.save(&paths).unwrap();
+        assert_eq!(DownloadIndex::load(&paths).get("a"), Some(&rec));
+
+        // An index written before chapters and segments were kept still loads, without them.
+        let mut old = serde_json::to_value(&index).unwrap();
+        old["items"]["a"]
+            .as_object_mut()
+            .unwrap()
+            .remove("segments");
+        old["items"]["a"]["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Chapters");
+        write_atomic(&paths.downloads_index(), old.to_string().as_bytes()).unwrap();
+        let loaded = DownloadIndex::load(&paths);
+        let a = loaded.get("a").unwrap();
+        assert!(a.segments.is_empty() && a.item.chapters.is_empty());
+    }
+
+    #[test]
+    fn settings_from_before_skipping_load_with_the_button() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"stream_quality":"original","download_dir":"/x"}"#).unwrap();
+        assert_eq!(settings.skip, crate::chapters::SkipSettings::default());
     }
 
     #[test]
