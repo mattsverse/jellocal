@@ -897,10 +897,8 @@ impl App {
         self.download_audio.clear();
         self.search = None;
         self.nav = vec![Page::Home];
-        self.sign_in = SignIn::Server {
-            checking: false,
-            error: None,
-        };
+        // An Add Server attempt still running is over now, code and all.
+        self.cancel_quick_connect();
         let connected = client.is_some();
         self.client = client;
         if connected {
@@ -1108,7 +1106,7 @@ impl App {
                         s.handle.clone(),
                         client,
                         info,
-                        (qc.secret, on_disk),
+                        (qc.secret, on_disk, attempt),
                         cancel,
                     );
                 }
@@ -1173,8 +1171,14 @@ impl App {
                         .with_session(session.user_id.clone(), token),
                 )
             });
-            // Before the server's answer, which can take a while.
-            let removed = Session::delete_token(&session.server_id);
+            // Before the server's answer, which can take a while. A token kept in the database
+            // (no credential store, or the in-memory fallback) has nothing there: what is there
+            // may be a saved account's.
+            let removed = if session.token_fallback.is_some() {
+                Ok(())
+            } else {
+                Session::delete_token(&session.server_id)
+            };
             let server_id = session.server_id.clone();
             handle.update(move |s, _| {
                 s.busy_servers.remove(&server_id);
@@ -1204,11 +1208,18 @@ impl App {
         self.busy_servers.insert(server_id.clone());
         let handle = self.handle.clone();
         let forgotten = server_id.clone();
+        // As in `sign_out`: only a token that's in the credential store.
+        let in_store = self
+            .session
+            .as_ref()
+            .is_some_and(|x| x.token_fallback.is_none());
         spawn("forget-token", move || {
-            best_effort(
-                "removing the saved token",
-                Session::delete_token(&forgotten),
-            );
+            if in_store {
+                best_effort(
+                    "removing the saved token",
+                    Session::delete_token(&forgotten),
+                );
+            }
             handle.update(move |s, _| {
                 s.busy_servers.remove(&forgotten);
             });
@@ -1239,6 +1250,7 @@ impl App {
         self.details.clear();
         self.search = None;
         self.nav = vec![Page::Home];
+        self.cancel_quick_connect();
         self.sign_in = SignIn::Server {
             checking: false,
             error: why,
@@ -2671,13 +2683,14 @@ impl App {
 
 /// Polls Quick Connect every two seconds until approved, cancelled, or expired (Jellyfin keeps a
 /// code for ten minutes), then finishes signing in. The server stays busy (`busy_servers`)
-/// until this is over, however it ends. `on_disk`: whether the database is the file, so the
-/// token can go in the credential store.
+/// until this is over, however it ends, including undoing a token whose account couldn't be
+/// saved. `on_disk`: whether the database is the file, so the token can go in the credential
+/// store; `attempt`: the sign-in attempt this belongs to.
 fn poll_quick_connect(
     handle: AppHandle<App>,
     client: Client,
     info: crate::jellyfin::PublicSystemInfo,
-    (secret, on_disk): (String, bool),
+    (secret, on_disk, attempt): (String, bool, u64),
     cancel: Arc<AtomicBool>,
 ) {
     let server_id = info.id.clone();
@@ -2685,8 +2698,15 @@ fn poll_quick_connect(
     let spawned = std::thread::Builder::new()
         .name("quick-connect".into())
         .spawn(move || {
-            sign_in_with_code(&handle, &client, &info, &secret, on_disk, &cancel);
-            // After any account it saved: updates land in order.
+            sign_in_with_code(&Code {
+                handle: &handle,
+                client: &client,
+                info: &info,
+                secret: &secret,
+                on_disk,
+                attempt,
+                cancel: &cancel,
+            });
             release.update(move |s, _| {
                 s.busy_servers.remove(&server_id);
             });
@@ -2694,18 +2714,36 @@ fn poll_quick_connect(
     best_effort("starting Quick Connect", spawned);
 }
 
-/// The body of [`poll_quick_connect`].
-fn sign_in_with_code(
-    handle: &AppHandle<App>,
-    client: &Client,
-    info: &crate::jellyfin::PublicSystemInfo,
-    secret: &str,
+/// A Quick Connect attempt, as [`sign_in_with_code`] works through it.
+struct Code<'a> {
+    handle: &'a AppHandle<App>,
+    client: &'a Client,
+    info: &'a crate::jellyfin::PublicSystemInfo,
+    secret: &'a str,
     on_disk: bool,
-    cancel: &AtomicBool,
-) {
+    attempt: u64,
+    cancel: &'a AtomicBool,
+}
+
+/// The body of [`poll_quick_connect`]. Returns once nothing more of it can touch the
+/// credential store.
+fn sign_in_with_code(code: &Code<'_>) {
+    let Code {
+        handle,
+        client,
+        info,
+        secret,
+        on_disk,
+        attempt,
+        cancel,
+    } = *code;
     let deadline = Instant::now() + Duration::from_secs(600);
     let fail = |msg: String| {
         handle.update(move |s, _| {
+            // Only on its own attempt's screen.
+            if s.sign_in_attempt != attempt {
+                return;
+            }
             if let SignIn::Code { error, .. } = &mut s.sign_in {
                 *error = Some(msg);
             }
@@ -2726,8 +2764,6 @@ fn sign_in_with_code(
             Err(e) => return fail(e.to_string()),
         }
     }
-    // Exchanging the code replaces the user's token for this device on the server: not once
-    // cancelled.
     if cancel.load(Ordering::Relaxed) {
         return;
     }
@@ -2735,19 +2771,19 @@ fn sign_in_with_code(
         Ok(a) => a,
         Err(e) => return fail(e.to_string()),
     };
+    // Only the server that was checked and reserved: a proxy answering for another can't
+    // overwrite that one's sign-in.
+    if !auth.server_id.is_empty() && auth.server_id != info.id {
+        return fail("The server answered as a different server. Go back and try again.".into());
+    }
     let can_download = auth
         .user
         .policy
         .as_ref()
         .is_none_or(|p| p.enable_content_downloading);
-    let server_id = if auth.server_id.is_empty() {
-        info.id.clone()
-    } else {
-        auth.server_id.clone()
-    };
     let mut session = Session {
         server_url: client.base.clone(),
-        server_id,
+        server_id: info.id.clone(),
         server_name: info.server_name.clone(),
         user_id: auth.user.id.clone(),
         user_name: auth.user.name.clone(),
@@ -2755,31 +2791,38 @@ fn sign_in_with_code(
         token_fallback: None,
     };
     let token = auth.access_token.clone();
+    // Cancelled while the code was exchanged: nothing is kept.
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     // Into the credential store here: it can block on a prompt.
     if let Err(e) = session.keep_token(&token, on_disk) {
         return fail(format!("Signed in, but {e}. Go back and try again."));
     }
+    let in_store = session.token_fallback.is_none();
     let signed_in = client.clone().with_session(auth.user.id, token);
     // From here the sign-in completes even if Back was pressed meanwhile: the token is kept,
     // and the account must be too, or the two would disagree.
+    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
     handle.update(move |s, _| {
-        if let Err(e) = s.store.save_session(&session) {
-            // Without its account, the token is forgotten too.
-            let server_id = session.server_id.clone();
-            spawn("forget-token", move || {
-                best_effort(
-                    "removing the saved token",
-                    Session::delete_token(&server_id),
-                );
-            });
-            s.sign_in = SignIn::Server {
-                checking: false,
-                error: Some(format!("Signed in, but the sign-in couldn't be saved: {e}")),
-            };
-            return;
+        let saved = s.store.save_session(&session);
+        let ok = saved.is_ok();
+        match saved {
+            Ok(()) => s.enter_session(session, Some(signed_in)),
+            Err(e) => {
+                s.sign_in = SignIn::Server {
+                    checking: false,
+                    error: Some(format!("Signed in, but the sign-in couldn't be saved: {e}")),
+                };
+            }
         }
-        s.enter_session(session, Some(signed_in));
+        // The thread waits for this; it's gone only when the app is quitting.
+        best_effort("reporting the sign-in", saved_tx.send(ok));
     });
+    // Without its account, the token is forgotten too, before the server is free again.
+    if saved_rx.recv() == Ok(false) && in_store {
+        best_effort("removing the saved token", Session::delete_token(&info.id));
+    }
 }
 
 /// Switches `player` to the track at stream index `track` among `source`'s, where the player
