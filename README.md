@@ -46,13 +46,15 @@ unavailable, and plays again once the drive is back.
 
 ### Downloads that outlive the app, and watched positions
 
-A download in progress is saved in `downloads.json` and picks up again the next time the app
-reaches the server: an original's download continues from its `.part` file with an HTTP range
+Downloads, sign-ins and settings are kept in one SQLite database, `jellocal.db` in the data
+directory (its schema is the numbered files in `migrations/`); access tokens stay in the OS
+credential store, one per server. A download in progress picks up again the next time the app
+reaches its server, while that server is the one in use: an original's download continues from its `.part` file with an HTTP range
 request; a converted one (any quality below Original) starts over, as the server converts it
 afresh. Half-written files nothing will continue are deleted at launch.
 
-Watching a download records the position with the time it changed. When the server can be
-reached (at launch, on Retry, and after watching), each download's position is compared with the
+Watching a download records the position with the time it changed. When its server is the one
+in use and can be reached (at launch, on Retry, and after watching), each download's position is compared with the
 server's: whichever changed last wins. A newer local one, such as one watched offline, is sent
 with the time it was watched (so Jellyfin shows when it happened, not when it synced); a newer
 server one, watched further on another device, becomes the download's resume point. Finishing it

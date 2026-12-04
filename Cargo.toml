@@ -27,6 +27,11 @@ uuid = { version = "1", features = ["v4"] }
 dirs = "6"
 # SHA-256 of update downloads (already in the tree through rustls).
 ring = "0.17"
+# The database (src/store.rs): SQLite compiled in, so there's no system library to need, and
+# u64 columns for sizes and timestamps.
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+# The schema's numbered migrations (migrations/*.sql), tracked with SQLite's user_version.
+rusqlite_migration = "2.9.0"
 
 # Rune's player has no Linux backend, so Linux decodes with GStreamer and pushes frames into a
 # Rune `NativeSurface` (see src/player/gst.rs).

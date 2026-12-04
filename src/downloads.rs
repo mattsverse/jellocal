@@ -1,13 +1,13 @@
 //! Offline downloads. Each runs on its own thread (a film can take a long time) and reports
 //! through a callback, so this module knows nothing about the UI.
 //!
-//! The file is written to `<id>.<ext>.part` and renamed when complete, so a half-written file is
+//! The file is written to `<server>_<id>.<ext>.part` and renamed when complete, so a half-written file is
 //! never mistaken for an offline copy. A download of the original file resumes from the `.part`
 //! with an HTTP range request; a server-converted one starts over.
 
 use crate::artwork;
 use crate::jellyfin::{BaseItem, Client, MediaSourceInfo, Opened, Quality, Stream};
-use crate::store::{DownloadRecord, Paths, now_secs};
+use crate::store::{DownloadKey, DownloadRecord, Paths, now_secs};
 use crate::subtitles::{self, Track};
 use crate::util::best_effort;
 use std::io::{Read, Write};
@@ -57,7 +57,6 @@ impl Job {
     }
 }
 
-/// Downloads `item` to the media directory. Blocks; call on a dedicated thread.
 /// What to download, and where.
 pub struct Request<'a> {
     pub client: &'a Client,
@@ -90,12 +89,14 @@ fn download(
     let Request {
         client,
         dir,
+        server_id,
         item,
         quality,
         audio,
         language,
         ..
     } = *req;
+    let key = DownloadKey::new(server_id, &item.id);
     // Asked at the original's bitrate: a capped download is converted whatever the source is.
     let info = client
         .playback_info(&item.id, Quality::Original)
@@ -115,7 +116,7 @@ fn download(
         .map(|source| kept_audio(source, converted, audio))
         .into_iter()
         .collect();
-    let final_path = Paths::media_file_in(dir, &item.id, &ext);
+    let final_path = Paths::media_file_in(dir, &key, &ext);
     let part = final_path.with_extension(format!("{ext}.part"));
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Couldn't use the downloads folder {}: {e}", dir.display()))?;
@@ -283,13 +284,15 @@ fn finish(
         }
     });
 
-    let subtitles = source.map_or_default(|source| save_subtitles(client, dir, &item.id, source));
+    let key = DownloadKey::new(server_id, &item.id);
+    let subtitles = source.map_or_default(|source| save_subtitles(client, dir, &key, source));
 
     // Chapters and skippable segments, so they work offline too. Without them (an older server,
     // a blip) the download still plays; the player fills them in the next time it's online.
     let markers = client.markers(&item.id);
     let mut item = BaseItem {
         media_sources: kept,
+        server_id: server_id.to_owned(),
         ..item.clone()
     };
     if let Some(chapters) = markers.chapters {
@@ -328,16 +331,16 @@ fn finish(
 fn save_subtitles(
     client: &Client,
     dir: &Path,
-    item_id: &str,
+    key: &DownloadKey,
     source: &MediaSourceInfo,
 ) -> Vec<Track> {
     subtitles::tracks(source)
         .into_iter()
         .filter(|t| t.text)
         .filter_map(|mut track| {
-            let path = Paths::subtitle_file_in(dir, item_id, track.index);
+            let path = Paths::subtitle_file_in(dir, key, track.index);
             let saved = client
-                .fetch_text(&client.subtitle_url(item_id, &source.id, track.index))
+                .fetch_text(&client.subtitle_url(&key.item_id, &source.id, track.index))
                 .map_err(|e| e.to_string())
                 .and_then(|vtt| {
                     crate::store::write_atomic(&path, vtt.as_bytes()).map_err(|e| e.to_string())
