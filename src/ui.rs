@@ -490,7 +490,7 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
         title.clone()
     };
     let mut card = col()
-        .key(format!("card/{}", item.id))
+        .key(format!("card/{}", s.key_of(item).file_stem()))
         .role("button")
         .label(label)
         .focusable(true)
@@ -509,7 +509,15 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
                 .truncate()
                 .w(width),
         );
-    if let Some(sub) = item.subtitle() {
+    // Another server's download, among several servers' (on Home, or in an offline search).
+    let elsewhere = (s.server_names.len() > 1 && !s.is_active_server(item))
+        .then(|| s.server_name(&item.server_id).to_owned());
+    if let Some(sub) = item
+        .subtitle()
+        .into_iter()
+        .chain(elsewhere)
+        .reduce(|a, b| format!("{a} · {b}"))
+    {
         card = card.child(
             text(sub)
                 .font(type_::LABEL)
@@ -842,7 +850,10 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
 fn server_switcher(s: &App, dark: bool) -> El {
     let k = kit(dark);
     let open = s.menu == Some(Menu::Servers);
-    let current = s.session.as_ref().map_or("", |x| x.server_label());
+    let current = s
+        .session
+        .as_ref()
+        .map_or("", |x| s.server_name(&x.server_id));
     let trigger = Button::new(format!("{current} ▾"))
         .help("Switch server")
         .expanded(open)
@@ -859,7 +870,7 @@ fn server_switcher(s: &App, dark: bool) -> El {
     for session in &s.sessions {
         let id = session.server_id.clone();
         menu = menu.item(
-            MenuItem::new(session.server_label())
+            MenuItem::new(s.server_name(&session.server_id))
                 .key(format!("servers/{id}"))
                 .shortcut(session.user_name.clone())
                 .checked(id == s.active_server_id())
@@ -1539,7 +1550,7 @@ fn servers_section(s: &App, t: &Theme, dark: bool) -> El {
                         .min_w(0.0)
                         .gap(2.0)
                         .child(
-                            text(session.server_label().to_owned())
+                            text(s.server_name(&session.server_id).to_owned())
                                 .font(type_::TITLE)
                                 .color(t.text)
                                 .truncate(),

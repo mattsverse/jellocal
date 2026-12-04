@@ -315,13 +315,27 @@ impl Store {
         Ok(())
     }
 
-    /// The name of every server known here, by id, to say where a download came from.
+    /// What to call every server known here, by id, to say where a download came from: its
+    /// name, its address when it has none, and both when another server has the same name.
     pub fn server_names(&self) -> rusqlite::Result<BTreeMap<String, String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, CASE name WHEN '' THEN url ELSE name END FROM servers")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect()
+        let mut stmt = self.conn.prepare("SELECT id, name, url FROM servers")?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let shared = |name: &str| rows.iter().filter(|(_, n, _)| n == name).count() > 1;
+        Ok(rows
+            .iter()
+            .map(|(id, name, url)| {
+                let label = if name.is_empty() {
+                    url.clone()
+                } else if shared(name) {
+                    format!("{name} ({url})")
+                } else {
+                    name.clone()
+                };
+                (id.clone(), label)
+            })
+            .collect())
     }
 
     // --- Downloads -----------------------------------------------------------------------------
@@ -580,15 +594,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// The server's name, or its address when it has none.
-    pub fn server_label(&self) -> &str {
-        if self.server_name.is_empty() {
-            &self.server_url
-        } else {
-            &self.server_name
-        }
-    }
-
     /// Where its token is kept in the credential store: one entry per server, since the store
     /// keeps one secret per service.
     fn credential_service(server_id: &str) -> String {
@@ -991,6 +996,25 @@ mod tests {
             Some("a name"),
             "the server is remembered for its downloads"
         );
+    }
+
+    #[test]
+    fn servers_with_the_same_name_are_told_apart() {
+        let (_dir, _paths, store) = temp();
+        let mut a = session("a", "ann");
+        let mut b = session("b", "bob");
+        a.server_name = "Jellyfin".into();
+        b.server_name = "Jellyfin".into();
+        let mut c = session("c", "cat");
+        c.server_name = String::new();
+        for s in [&a, &b, &c, &session("d", "dan")] {
+            store.save_session(s).unwrap();
+        }
+        let names = store.server_names().unwrap();
+        assert_eq!(names["a"], "Jellyfin (https://a.example)");
+        assert_eq!(names["b"], "Jellyfin (https://b.example)");
+        assert_eq!(names["c"], "https://c.example", "no name: its address");
+        assert_eq!(names["d"], "d name");
     }
 
     #[test]

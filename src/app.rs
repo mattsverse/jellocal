@@ -1251,6 +1251,7 @@ impl App {
         self.search = None;
         self.nav = vec![Page::Home];
         self.cancel_quick_connect();
+        self.adding_server = false;
         self.sign_in = SignIn::Server {
             checking: false,
             error: why,
@@ -2801,10 +2802,16 @@ fn sign_in_with_code(code: &Code<'_>) {
     }
     let in_store = session.token_fallback.is_none();
     let signed_in = client.clone().with_session(auth.user.id, token);
-    // From here the sign-in completes even if Back was pressed meanwhile: the token is kept,
-    // and the account must be too, or the two would disagree.
+    // The account is saved with it, or (cancelled, or the save failed) the token goes again
+    // below, while the server is still reserved: the two never disagree.
     let (saved_tx, saved_rx) = std::sync::mpsc::channel();
     handle.update(move |s, _| {
+        // Cancelled while the token was being kept (a slow prompt), perhaps with another
+        // attempt under way since: nothing is saved, and the token goes again.
+        if s.sign_in_attempt != attempt {
+            best_effort("reporting the sign-in", saved_tx.send(false));
+            return;
+        }
         let saved = s.store.save_session(&session);
         let ok = saved.is_ok();
         match saved {
