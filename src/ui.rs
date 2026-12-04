@@ -12,14 +12,14 @@ use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
 use rune::tok::{self, TextStyle, Theme, type_};
 use rune::{
-    Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, ScrollSpec, Sequence,
-    SurfaceFit, Transition, Tx, col, el, row, text,
+    Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, MediaKey, ScrollSpec,
+    Sequence, SurfaceFit, Transition, Tx, col, el, row, text,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
     Menu as KitMenu, MenuItem, Placement, Progress, SegmentedControl, Select, Slider, Spinner,
-    TextField, Toast, ToastRegion,
+    Switch, TextField, Toast, ToastRegion,
 };
 use std::cell::RefCell;
 
@@ -1460,7 +1460,15 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
             "Download quality",
             "download-quality",
             Menu::DownloadQuality,
-        ));
+        ))
+        .child(
+            Switch::new(s.settings.autoplay)
+                .label("Play the next episode automatically")
+                .description(AUTOPLAY_BLURB)
+                .on_toggle(|s: &mut App| s.set_autoplay(!s.settings.autoplay))
+                .build(k)
+                .key("autoplay"),
+        );
     scroll_page(
         "page/settings",
         content
@@ -1576,6 +1584,8 @@ const DOWNLOAD_QUALITY_BLURB: &str = "Download quality. A lower quality makes sm
 const SKIPPING_BLURB: &str = "On servers that mark them (Jellyfin 10.10 and later, with a plugin \
      that finds them), the player can offer to skip intros, credits and the like, or skip them \
      by itself.";
+const AUTOPLAY_BLURB: &str = "Near the end of an episode, the next one is shown with a countdown, \
+     then plays; at the end of a song, the album's next track plays.";
 const STABLE_BLURB: &str = "Tested releases.";
 const NIGHTLY_BLURB: &str =
     "Built every night from the latest changes, on top of releases. May break.";
@@ -1787,6 +1797,7 @@ fn player_view(
             .build(pk)
             .key(key.to_owned())
     };
+    let (previous, next) = s.neighbours();
     let level = if p.muted() { 0.0 } else { s.volume };
     let volume = Slider::new("player/volume", level)
         .label("Volume")
@@ -1813,6 +1824,14 @@ fn player_view(
                 },
             ),
         )
+        .children(previous.map(|item| {
+            ctl(
+                "player/previous",
+                &icons::PREVIOUS,
+                &format!("Previous: {}", item.display_title()),
+            )
+            .on_press(|s: &mut App| s.play_previous())
+        }))
         .child(
             ctl(
                 "player/toggle",
@@ -1825,6 +1844,14 @@ fn player_view(
                 }
             }),
         )
+        .children(next.map(|item| {
+            ctl(
+                "player/next",
+                &icons::NEXT,
+                &format!("Next: {}", item.display_title()),
+            )
+            .on_press(|s: &mut App| s.play_next())
+        }))
         .child(text(format_time(time)).font(type_::LABEL.mono()).color(fg))
         .child(scrub_bar(time, duration, &marks, s.scrub_width, pk))
         .child(
@@ -1897,7 +1924,10 @@ fn player_view(
     if np.controls {
         screen = screen.child(bar);
     }
-    if let Some(segment) = chapters::button(&np.segments, s.settings.skip, p.time()) {
+    if let Some((next, left)) = s.up_next_card() {
+        // The card does more than skip the credits, so it takes the skip button's place.
+        screen = screen.child(up_next_card(s, &next, left, np.controls, scale, t));
+    } else if let Some(segment) = chapters::button(&np.segments, s.settings.skip, p.time()) {
         // Over the video's bottom right, clear of the controls, whether or not they show.
         screen = screen.child(
             Button::new(chapters::skip_label(segment.kind))
@@ -1973,6 +2003,82 @@ fn chapter_menu(s: &App, list: &[chapters::Chapter], time: f64, k: &Kit) -> El {
 
 /// How tall the player's control bar is.
 const CONTROLS_HEIGHT: f32 = 56.0;
+
+/// The "Up next" card in the bottom corner, over the credits: the next item, its countdown, and
+/// buttons to start it now or keep watching. It sits above the controls while they show.
+fn up_next_card(s: &App, next: &BaseItem, left: f64, controls: bool, scale: f32, t: &Theme) -> El {
+    let pk = kit(true);
+    let (w, h) = poster_size(next);
+    let art_h = 90.0;
+    let seconds = left.ceil() as u64;
+    let what = if next.kind == "Episode" {
+        "Next episode"
+    } else {
+        "Up next"
+    };
+    let info = col()
+        .gap(4.0)
+        .w(220.0)
+        .child(
+            text(format!("{what} in {seconds} s"))
+                .font(type_::LABEL)
+                .color(Color::WHITE.alpha(0.7))
+                .role("timer"),
+        )
+        .child(
+            text(next.display_title())
+                .font(HEADING)
+                .color(Color::WHITE)
+                .wrap()
+                .max_lines(2),
+        )
+        .children(next.subtitle().map(|sub| {
+            text(sub)
+                .font(type_::LABEL)
+                .color(Color::WHITE.alpha(0.6))
+                .truncate()
+        }))
+        .child(
+            row()
+                .gap(8.0)
+                .pt(6.0)
+                .child(
+                    play_button("up-next/play", "Play now", true)
+                        .on_press(|s: &mut App| s.play_next()),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Neutral)
+                        .build(pk)
+                        .key("up-next/cancel")
+                        .on_press(|s: &mut App| s.cancel_up_next()),
+                ),
+        );
+    row()
+        .key("up-next")
+        .role("dialog")
+        .label(format!("Up next: {}", next.display_title()))
+        // A click on the card stays on it, rather than pausing the video under it.
+        .on_press(|_: &mut App| {})
+        .pin(
+            None,
+            None,
+            Some(24.0),
+            Some(if controls {
+                CONTROLS_HEIGHT + 16.0
+            } else {
+                24.0
+            }),
+        )
+        .px(14.0)
+        .py(14.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(Color::BLACK.alpha(0.8))
+        .transition(Transition::opacity())
+        .child(poster(s, next, art_h * w / h, art_h, scale, t))
+        .child(info)
+}
 
 /// The translucent black the player's bars sit on over the video.
 const CHROME: Color = Color {
@@ -2077,6 +2183,10 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Text(c) if c == "<" => s.step_speed(false),
             Key::Text(c) if c == ">" => s.step_speed(true),
             Key::Text(c) if c == "f" => tx.toggle_full_screen(),
+            Key::Text(c) if c == "N" => s.play_next(),
+            Key::Text(c) if c == "P" => s.play_previous(),
+            Key::Media(MediaKey::Next) => s.play_next(),
+            Key::Media(MediaKey::Previous) => s.play_previous(),
             // The first Escape leaves full screen; only one in a window closes the player.
             Key::Escape if s.full_screen.get() => tx.set_full_screen(false),
             Key::Escape => s.stop_playback(),

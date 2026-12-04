@@ -93,7 +93,7 @@ pub fn load_or_create_device_id(paths: &Paths) -> String {
 }
 
 /// Preferences that outlive a session.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Settings {
     /// The update channel picked in Settings; the build's own channel until one is picked.
     #[serde(default)]
@@ -121,6 +121,29 @@ pub struct Settings {
     /// What the player does at intros, credits and other marked segments.
     #[serde(default)]
     pub skip: crate::chapters::SkipSettings,
+    /// Whether the next episode (or track) starts by itself when one ends. On unless turned off.
+    #[serde(default = "on")]
+    pub autoplay: bool,
+}
+
+const fn on() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            update_channel: None,
+            stream_quality: crate::jellyfin::Quality::default(),
+            download_quality: crate::jellyfin::Quality::default(),
+            download_dir: None,
+            audio_speed: crate::player::Speed::default(),
+            audio_language: None,
+            subtitles: crate::subtitles::Preference::default(),
+            skip: crate::chapters::SkipSettings::default(),
+            autoplay: true,
+        }
+    }
 }
 
 impl Settings {
@@ -639,6 +662,19 @@ mod tests {
             ["e1", "e2"]
         );
         assert!(groups.iter().any(|(k, _)| k == "Movies"));
+    }
+
+    #[test]
+    fn autoplay_is_on_unless_turned_off() {
+        assert!(Settings::default().autoplay);
+        let older: Settings = serde_json::from_str(r#"{"stream_quality":"original"}"#).unwrap();
+        assert!(older.autoplay, "settings saved before the option had it on");
+        let off = Settings {
+            autoplay: false,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&off).unwrap();
+        assert!(!serde_json::from_str::<Settings>(&json).unwrap().autoplay);
     }
 
     #[test]

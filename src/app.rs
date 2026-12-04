@@ -12,6 +12,7 @@ use crate::jellyfin::{
     StreamChoice, Tracks, normalize_server_url, profile,
 };
 use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
+use crate::queue;
 use crate::store::{
     self, DownloadIndex, DownloadRecord, Paths, PendingDownload, Session, Settings,
 };
@@ -21,6 +22,7 @@ use crate::updater::{Phase, Updater};
 use crate::updates::{self, Track};
 use crate::util::best_effort;
 use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -192,6 +194,10 @@ pub struct NowPlaying {
     pub auto_skipped: Vec<usize>,
     /// The segment the skip button was for at the last poll, to redraw as it comes and goes.
     pub last_segment: Option<usize>,
+    /// The series' episodes or the album's tracks in order, once the server has sent them.
+    /// Until then (or with no server), the downloads say what comes next.
+    pub sequence: Loadable<Vec<BaseItem>>,
+    pub onward: Onward,
 }
 
 impl NowPlaying {
@@ -203,6 +209,19 @@ impl NowPlaying {
             .or_else(|| self.item.runtime_seconds());
         chapters::chapters(&self.item.chapters, duration)
     }
+}
+
+/// Where the playing item stands on moving on to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Onward {
+    /// The "Up next" card shows near the end, and autoplay moves on.
+    Pending,
+    /// The card was cancelled: this plays to its end and stops there.
+    Cancelled,
+    /// Another item is starting in its place. `finished` when it was left at the credits,
+    /// which counts as watching to the end; `resume` when it was playing, to play on if the
+    /// other can't start.
+    Leaving { finished: bool, resume: bool },
 }
 
 pub struct App {
@@ -728,6 +747,19 @@ impl App {
                     s.libraries = Loadable::Ready(views);
                     s.resume_pending_downloads();
                     s.sync_positions();
+                    // Playback that started before the server answered took its order from the
+                    // downloads; ask the server now.
+                    if let Some(item) = s
+                        .playing
+                        .as_ref()
+                        .filter(|np| matches!(np.sequence, Loadable::Failed(_)))
+                        .map(|np| np.item.clone())
+                    {
+                        let sequence = s.load_sequence(&item);
+                        if let Some(np) = s.playing.as_mut() {
+                            np.sequence = sequence;
+                        }
+                    }
                     s.folders.clear();
                     // Reload whatever folder is on screen.
                     if let Page::Folder(item) = s.page().clone() {
@@ -1237,7 +1269,23 @@ impl App {
                             np.asked_speed = asked;
                         }
                     }
-                    Err(e) => s.on_api_error(e),
+                    Err(e) => {
+                        // Moving on failed: the item plays on. Without the server, what comes next
+                        // is worked out again from the downloads; any other error leaves it be.
+                        if let Some(np) = s.playing.as_mut()
+                            && let Onward::Leaving { resume, .. } = np.onward
+                        {
+                            np.onward = if matches!(e, ApiError::Unreachable(_)) {
+                                Onward::Pending
+                            } else {
+                                Onward::Cancelled
+                            };
+                            if resume {
+                                np.player.play();
+                            }
+                        }
+                        s.on_api_error(e);
+                    }
                 }
             });
         });
@@ -1253,7 +1301,14 @@ impl App {
         (audio, mut subtitles): (Audio, Subtitles),
     ) {
         subtitles.requested = subtitles.chosen;
-        self.stop_playback();
+        // The same item again (at another quality) keeps a cancelled "Up next".
+        let onward = match &self.playing {
+            Some(np) if np.item.id == item.id && np.onward == Onward::Cancelled => {
+                Onward::Cancelled
+            }
+            _ => Onward::Pending,
+        };
+        let stopped = self.end_playback();
         player.set_volume(self.volume);
         if speed != Speed::NORMAL {
             player.set_speed(speed);
@@ -1267,18 +1322,28 @@ impl App {
             Vec::new()
         };
         self.load_markers(&item.id);
-        if let (Some(client), Some(choice)) = (
-            self.client.clone().filter(|_| self.is_online()),
-            choice.clone(),
-        ) {
+        let started = self
+            .client
+            .clone()
+            .filter(|_| self.is_online())
+            .zip(choice.clone());
+        if stopped.is_some() || started.is_some() {
             let id = item.id.clone();
+            // In order: the server forgets the session's item on a stop, so the stop of the one
+            // before must land first.
             spawn("report-start", move || {
-                best_effort(
-                    "reporting playback start",
-                    client.report_start(&id, &choice, start),
-                );
+                if let Some(stopped) = stopped {
+                    stopped();
+                }
+                if let Some((client, choice)) = started {
+                    best_effort(
+                        "reporting playback start",
+                        client.report_start(&id, &choice, start),
+                    );
+                }
             });
         }
+        let sequence = self.load_sequence(&item);
         self.playing = Some(NowPlaying {
             item,
             player,
@@ -1296,6 +1361,8 @@ impl App {
             segments,
             auto_skipped: Vec::new(),
             last_segment: None,
+            sequence,
+            onward,
         });
         self.load_cues();
     }
@@ -1385,6 +1452,159 @@ impl App {
         best_effort("saving settings", self.settings.save(&self.paths));
     }
 
+    /// Asks the server for the series' episodes or the album's tracks around `item`. Without an
+    /// answer, the downloads say what comes next.
+    fn load_sequence(&self, item: &BaseItem) -> Loadable<Vec<BaseItem>> {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return Loadable::Failed("Offline".into());
+        };
+        if !matches!(item.kind.as_str(), "Episode" | "Audio") {
+            return Loadable::Failed("Plays on its own".into());
+        }
+        let handle = self.handle.clone();
+        let item = item.clone();
+        spawn("up-next", move || {
+            let sequence = client.sequence(&item);
+            let sequence_err = sequence.as_ref().err().cloned();
+            handle.update(move |s, _| {
+                let Some(np) = s.playing.as_mut().filter(|np| np.item.id == item.id) else {
+                    return;
+                };
+                match sequence {
+                    Ok(list) if !list.is_empty() => np.sequence = Loadable::Ready(list),
+                    Ok(_) => np.sequence = Loadable::Failed("Not in a series".into()),
+                    Err(e) => {
+                        eprintln!("jellocal: couldn't look up what plays next: {e}");
+                        np.sequence = Loadable::Failed(e.to_string());
+                    }
+                }
+                // Unreachable: only downloads can play next.
+                if let Some(ApiError::Unreachable(why)) = sequence_err {
+                    s.connection = Connection::Offline(why);
+                }
+            });
+        });
+        Loadable::Loading
+    }
+
+    /// Whether `item` can start now: downloaded (and its drive plugged in), or the server is
+    /// reachable to stream it.
+    fn can_play_now(&self, item: &BaseItem) -> bool {
+        self.is_online() || self.downloads.local_path(&self.paths, &item.id).is_some()
+    }
+
+    /// What plays before and after the item playing, among what can play now.
+    pub fn neighbours(&self) -> (Option<BaseItem>, Option<BaseItem>) {
+        let Some(np) = &self.playing else {
+            return (None, None);
+        };
+        let list: Cow<'_, [BaseItem]> = match &np.sequence {
+            Loadable::Ready(list) => Cow::Borrowed(list),
+            // The server's order is on its way: the downloads alone could skip what streams.
+            Loadable::Loading if self.is_online() => return (None, None),
+            Loadable::Loading | Loadable::Failed(_) => {
+                Cow::Owned(queue::downloaded_sequence(&self.downloads, &np.item))
+            }
+        };
+        let (previous, next) = queue::adjacent(&list, &np.item.id, |i| self.can_play_now(i));
+        (previous.cloned(), next.cloned())
+    }
+
+    /// When the "Up next" card shows and the next item starts, for the video playing.
+    fn up_next_times(np: &NowPlaying) -> Option<queue::UpNext> {
+        if np.player.is_audio() {
+            return None;
+        }
+        let duration = np.player.duration().or_else(|| np.item.runtime_seconds())?;
+        queue::up_next(duration, queue::credits_start(&np.segments))
+    }
+
+    /// The "Up next" card, while it shows: the next item, and the seconds left before it starts.
+    pub fn up_next_card(&self) -> Option<(BaseItem, f64)> {
+        let np = self
+            .playing
+            .as_ref()
+            .filter(|np| self.settings.autoplay && np.onward == Onward::Pending)?;
+        if self.opening.is_some() || matches!(np.player.status(), Status::Failed(_)) {
+            return None;
+        }
+        let times = Self::up_next_times(np)?;
+        let time = np.player.time();
+        let ended = np.player.status() == Status::Ended;
+        if time < times.show_at && !ended {
+            return None;
+        }
+        let next = self.neighbours().1?;
+        Some((next, (times.advance_at - time).max(0.0)))
+    }
+
+    /// Whether the countdown has run out (or the item ended) and autoplay should move on.
+    fn should_advance(&self) -> bool {
+        let Some(np) = self.playing.as_ref().filter(|np| {
+            self.settings.autoplay && np.onward == Onward::Pending && np.scrub.is_none()
+        }) else {
+            return false;
+        };
+        if self.opening.is_some() {
+            return false;
+        }
+        let due = match np.player.status() {
+            Status::Ended => true,
+            // Not while paused: a seek past the countdown waits for play.
+            Status::Playing => {
+                Self::up_next_times(np).is_some_and(|t| np.player.time() >= t.advance_at)
+            }
+            Status::Paused | Status::Loading | Status::Failed(_) => false,
+        };
+        due && self.neighbours().1.is_some()
+    }
+
+    /// Plays the next episode or track. Moving on from the credits counts as watching to the
+    /// end, so the one playing is marked played.
+    pub fn play_next(&mut self) {
+        let Some(next) = self.neighbours().1 else {
+            return;
+        };
+        let credits = self.playing.as_ref().is_some_and(|np| {
+            Self::up_next_times(np).is_some_and(|t| np.player.time() >= t.show_at)
+        });
+        self.switch_to(&next, credits);
+    }
+
+    pub fn play_previous(&mut self) {
+        if let Some(previous) = self.neighbours().0 {
+            self.switch_to(&previous, false);
+        }
+    }
+
+    /// Plays `item` in place of the one playing, which pauses until it's ready (a stream takes
+    /// a moment to open) and is then closed, `finished` or not.
+    fn switch_to(&mut self, item: &BaseItem, finished: bool) {
+        if let Some(np) = self.playing.as_mut() {
+            // A second press while the first hand-off is still opening keeps whether the item
+            // was playing before either, so a failed hand-off resumes it.
+            let resume = match np.onward {
+                Onward::Leaving { resume, .. } => resume,
+                _ => np.player.is_playing(),
+            };
+            np.onward = Onward::Leaving { finished, resume };
+            np.player.pause();
+        }
+        self.play(item);
+    }
+
+    /// Hides the "Up next" card; the item plays to its end and stops there.
+    pub const fn cancel_up_next(&mut self) {
+        if let Some(np) = self.playing.as_mut() {
+            np.onward = Onward::Cancelled;
+        }
+    }
+
+    pub fn set_autoplay(&mut self, on: bool) {
+        self.settings.autoplay = on;
+        best_effort("saving settings", self.settings.save(&self.paths));
+    }
+
     /// Brings the player's controls back (pointer moved, key pressed) and restarts their timer.
     pub fn show_player_controls(&mut self) {
         if let Some(np) = self.playing.as_mut() {
@@ -1464,14 +1684,21 @@ impl App {
     }
 
     pub fn stop_playback(&mut self) {
+        if let Some(report) = self.end_playback() {
+            spawn("report-stop", report);
+        }
+    }
+
+    /// Closes what's playing (and any stream still opening), saving where it got to. Returns
+    /// what's left to tell the server, to send before anything that follows.
+    fn end_playback(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
         // A stream still opening (a restart for a subtitle or quality change) mustn't reopen the
         // player once it's closed.
         self.opening = None;
-        let Some(np) = self.playing.take() else {
-            return;
-        };
+        let np = self.playing.take()?;
         let position = np.player.time();
-        let finished = np.player.status() == Status::Ended
+        let finished = matches!(np.onward, Onward::Leaving { finished: true, .. })
+            || np.player.status() == Status::Ended
             || np.player.duration().is_some_and(|d| position > d * 0.95);
         let saved = if finished { 0.0 } else { position };
         // Only a playback that got going says where the user is: a file that failed to open, or
@@ -1500,22 +1727,37 @@ impl App {
         if let Some(d) = self.details.get_mut(&np.item.id).filter(|_| watched) {
             let ud = d.user_data.get_or_insert_with(Default::default);
             ud.playback_position_ticks = (saved * crate::jellyfin::TICKS_PER_SECOND) as i64;
+            ud.played |= finished;
         }
-        if let (Some(client), Some(choice)) =
-            (self.client.clone().filter(|_| self.is_online()), np.choice)
-        {
-            let id = np.item.id.clone();
-            spawn("report-stop", move || {
-                best_effort(
-                    "reporting playback stop",
-                    client.report_stopped(&id, &choice, position),
-                );
+        let report = self
+            .client
+            .clone()
+            .filter(|_| self.is_online())
+            .zip(np.choice)
+            .map(|(client, choice)| {
+                let id = np.item.id.clone();
+                let mark_played = finished && watched;
+                Box::new(move || {
+                    best_effort(
+                        "reporting playback stop",
+                        client.report_stopped(&id, &choice, position),
+                    );
+                    // The server marks an item played only past its own threshold (90% unless
+                    // changed), which leaving at the credits may not reach. After the stop, so the
+                    // stop can't undo it.
+                    if mark_played {
+                        best_effort(
+                            "marking it played",
+                            client.set_user_data(&id, 0.0, true, store::now_secs()),
+                        );
+                    }
+                }) as Box<dyn FnOnce() + Send>
             });
-        }
         drop(np.player);
         if np.local {
             self.sync_positions();
         }
+        report
     }
 
     /// Runs every frame while something plays: progress reports and redraws for the time label.
@@ -1602,6 +1844,10 @@ impl App {
             np.last_time = time;
             np.last_status = Some(status);
             np.last_segment = segment;
+        }
+        if self.should_advance() {
+            self.play_next();
+            return true;
         }
         changed
     }

@@ -11,6 +11,7 @@ mod icons;
 mod jellyfin;
 mod mp4;
 mod player;
+mod queue;
 mod store;
 mod subtitles;
 mod sync;

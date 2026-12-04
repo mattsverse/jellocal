@@ -422,7 +422,36 @@ impl Client {
         Ok(res.items)
     }
 
-    /// Asks the server how to play `item_id` with this platform's device profile.
+    /// What plays before and after `item`, in order: every episode of its series across seasons
+    /// (only those with a file), or every track of its album. Empty for anything else.
+    pub fn sequence(&self, item: &BaseItem) -> ApiResult<Vec<BaseItem>> {
+        let user = self.user_id()?;
+        let common = [
+            ("userId", user),
+            ("fields", "Overview,PrimaryImageAspectRatio"),
+            ("enableImageTypes", "Primary"),
+            ("imageTypeLimit", "1"),
+        ];
+        let res: ItemsResult = match (item.kind.as_str(), &item.series_id, &item.album_id) {
+            ("Episode", Some(series), _) => {
+                let mut q = common.to_vec();
+                q.push(("isMissing", "false"));
+                self.get(&format!("/Shows/{series}/Episodes"), &q)?
+            }
+            ("Audio", _, Some(album)) => {
+                let mut q = common.to_vec();
+                q.extend([
+                    ("parentId", album.as_str()),
+                    ("includeItemTypes", "Audio"),
+                    ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
+                ]);
+                self.get("/Items", &q)?
+            }
+            _ => return Ok(Vec::new()),
+        };
+        Ok(res.items)
+    }
+
     /// The user's data (position, played, last played) for `ids`, in one request.
     pub fn user_data(&self, ids: &[String]) -> ApiResult<Vec<BaseItem>> {
         if ids.is_empty() {

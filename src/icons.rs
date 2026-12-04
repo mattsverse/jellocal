@@ -51,3 +51,15 @@ pub static CHAPTERS: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6 4h7.5M6 8h7.5M6 12h7.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><circle cx="3" cy="4" r="1" fill="currentColor"/><circle cx="3" cy="8" r="1" fill="currentColor"/><circle cx="3" cy="12" r="1" fill="currentColor"/>"#,
 };
+
+pub static PREVIOUS: Icon = Icon {
+    name: "jellocal-previous",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="3" width="1.6" height="10" rx=".8" fill="currentColor"/><path d="M13.5 3.7v8.6a.6.6 0 0 1-.9.5L5.8 8.5a.6.6 0 0 1 0-1l6.8-4.3a.6.6 0 0 1 .9.5Z" fill="currentColor"/>"#,
+};
+
+pub static NEXT: Icon = Icon {
+    name: "jellocal-next",
+    view: 16.0,
+    body: r#"<rect x="11.9" y="3" width="1.6" height="10" rx=".8" fill="currentColor"/><path d="M2.5 3.7v8.6a.6.6 0 0 0 .9.5l6.8-4.3a.6.6 0 0 0 0-1L3.4 3.2a.6.6 0 0 0-.9.5Z" fill="currentColor"/>"#,
+};
