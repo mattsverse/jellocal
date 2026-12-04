@@ -903,7 +903,16 @@ impl App {
     /// [`enter_session`](Self::enter_session); with `keep_add_server`, an Add Server form that's
     /// open stays open, attempt and all (the account in use changed under it, not by it).
     fn use_session(&mut self, session: Session, client: Option<Client>, keep_add_server: bool) {
-        self.stop_playback();
+        // Another server's download playing (as if offline: it reports to no server) carries
+        // on through a change the user didn't make, an expired sign-in; anything else was the
+        // account in use's, and stops.
+        let unrelated = self
+            .playing
+            .as_ref()
+            .is_some_and(|np| np.local && np.choice.is_none());
+        if !(keep_add_server && unrelated) {
+            self.stop_playback();
+        }
         self.session_gen.fetch_add(1, Ordering::Relaxed);
         best_effort(
             "saving the active server",
@@ -1526,15 +1535,20 @@ impl App {
 
     /// Plays `item`, preferring the downloaded copy, so it plays with or without the server.
     pub fn play(&mut self, item: &BaseItem) {
+        self.play_at(item, None);
+    }
+
+    /// [`play`](Self::play) from `at` seconds (`Some(0.0)`: from the start), or from where it
+    /// was left. Where it gets to is saved when it stops, as for any playback.
+    pub fn play_at(&mut self, item: &BaseItem, at: Option<f64>) {
         let item = self.best_item(item);
         let waker = self.waker.clone();
         let speed = self.starting_speed(&item);
         let key = self.key_of(&item);
         if let Some(path) = self.downloads.local_path(&self.paths, &key) {
             let record = self.downloads.get(&key);
-            let start = record
-                .map(|r| r.position)
-                .filter(|p| *p > 0.0)
+            let start = at
+                .or_else(|| record.map(|r| r.position).filter(|p| *p > 0.0))
                 .or_else(|| item.resume_seconds())
                 .unwrap_or(0.0);
             // The tracks the file holds, as the download recorded them.
@@ -1580,7 +1594,7 @@ impl App {
             );
             return;
         }
-        self.open_stream(item, None, speed, (None, SubtitlePick::Preferred));
+        self.open_stream(item, at, speed, (None, SubtitlePick::Preferred));
     }
 
     /// The speed `item` starts at (see `Settings::starting_speed`).

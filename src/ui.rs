@@ -1171,33 +1171,8 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
             let it = item.clone();
             actions = actions.child(
                 button("play-start", "Play from start", t, false, dark).on_press(
-                    move |s: &mut App| {
-                        let mut fresh = s.best_item(&it);
-                        if let Some(ud) = fresh.user_data.as_mut() {
-                            ud.playback_position_ticks = 0;
-                        }
-                        let key = s.key_of(&it);
-                        if let Some(rec) = s.downloads.items.get_mut(&key) {
-                            rec.position = 0.0;
-                            // A change of its own, newer than any sync already under way.
-                            // Later than the change before it, even within its second.
-                            rec.position_at = crate::store::now_secs().max(rec.position_at + 1);
-                            rec.pending_sync = true;
-                            // Its saved item says where to resume too, when it's played from
-                            // the download.
-                            if let Some(ud) = rec.item.user_data.as_mut() {
-                                ud.playback_position_ticks = 0;
-                            }
-                            if let Err(e) = s.store.put_download(rec) {
-                                eprintln!("jellocal: saving a download failed: {e}");
-                            }
-                        }
-                        // The details cache holds the server in use's items only.
-                        if s.is_active_server(&fresh) {
-                            s.details.insert(fresh.id.clone(), fresh.clone());
-                        }
-                        s.play(&fresh);
-                    },
+                    // Nothing is saved until it plays: where it gets to is, when it stops.
+                    move |s: &mut App| s.play_at(&it, Some(0.0)),
                 ),
             );
         }
@@ -1457,7 +1432,7 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                                 text(s.server_name(&key.server_id).to_owned())
                                     .font(type_::LABEL)
                                     .color(t.text_secondary)
-                                    .wrap()
+                                    .wrap_anywhere()
                             }))
                             .child(job_progress(job, dark)),
                     )
