@@ -1118,6 +1118,12 @@ impl App {
                 // Already signed in there: approving a new code would revoke the saved sign-in,
                 // so this switches to it instead.
                 Ok((info, _)) if s.sessions.iter().any(|x| x.server_id == info.id) => {
+                    // The address just entered reached it, and may be new (the server moved).
+                    best_effort(
+                        "saving the server's address",
+                        s.store.set_server_url(&info.id, &client.base),
+                    );
+                    s.reload_sessions();
                     s.toast = Some(format!("You're already signed in to {}.", info.server_name));
                     s.switch_server(&info.id);
                 }
@@ -2843,16 +2849,21 @@ fn sign_in_with_code(code: &Code<'_>) {
         token_fallback: None,
     };
     let token = auth.access_token.clone();
+    let signed_in = client.clone().with_session(auth.user.id, token.clone());
+    // A sign-in that isn't kept is signed out on the server too: it's a session there, which
+    // counts towards the user's limit.
+    let discard = || best_effort("signing out an unused sign-in", signed_in.logout());
     // Cancelled while the code was exchanged: nothing is kept.
     if cancel.load(Ordering::Relaxed) {
-        return;
+        return discard();
     }
     // Into the credential store here: it can block on a prompt.
     if let Err(e) = session.keep_token(&token, on_disk) {
+        discard();
         return fail(format!("Signed in, but {e}. Go back and try again."));
     }
     let in_store = session.token_fallback.is_none();
-    let signed_in = client.clone().with_session(auth.user.id, token);
+    let entered = signed_in.clone();
     // The account is saved with it, or (cancelled, or the save failed) the token goes again
     // below, while the server is still reserved: the two never disagree.
     let (saved_tx, saved_rx) = std::sync::mpsc::channel();
@@ -2866,7 +2877,7 @@ fn sign_in_with_code(code: &Code<'_>) {
         let saved = s.store.save_session(&session);
         let ok = saved.is_ok();
         match saved {
-            Ok(()) => s.enter_session(session, Some(signed_in)),
+            Ok(()) => s.enter_session(session, Some(entered)),
             Err(e) => {
                 s.sign_in = SignIn::Server {
                     checking: false,
@@ -2878,8 +2889,11 @@ fn sign_in_with_code(code: &Code<'_>) {
         best_effort("reporting the sign-in", saved_tx.send(ok));
     });
     // Without its account, the token is forgotten too, before the server is free again.
-    if saved_rx.recv() == Ok(false) && in_store {
-        best_effort("removing the saved token", Session::delete_token(&info.id));
+    if saved_rx.recv() == Ok(false) {
+        if in_store {
+            best_effort("removing the saved token", Session::delete_token(&info.id));
+        }
+        discard();
     }
 }
 

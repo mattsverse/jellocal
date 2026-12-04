@@ -283,6 +283,15 @@ impl Store {
         tx.commit()
     }
 
+    /// Records where `server_id` is now reached (it moved to another address).
+    pub fn set_server_url(&self, server_id: &str, url: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE servers SET url = ?2 WHERE id = ?1",
+            params![server_id, url],
+        )?;
+        Ok(())
+    }
+
     /// Makes `server_id`'s account the one in use.
     pub fn set_active(&self, server_id: &str) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -1002,13 +1011,32 @@ mod tests {
         store.set_active("a").unwrap();
         assert_eq!(store.active_server().unwrap().as_deref(), Some("a"));
 
+        store.set_server_url("b", "https://moved.example").unwrap();
+        assert_eq!(
+            store
+                .sessions()
+                .unwrap()
+                .iter()
+                .find(|x| x.server_id == "b")
+                .unwrap()
+                .server_url,
+            "https://moved.example",
+            "a server that moved is reached at its new address"
+        );
+
         store.forget_session("a").unwrap();
         assert_eq!(
             store.active_server().unwrap(),
             None,
             "signed out of the active one"
         );
-        assert_eq!(store.sessions().unwrap(), [session("b", "bob")]);
+        assert_eq!(
+            store.sessions().unwrap(),
+            [Session {
+                server_url: "https://moved.example".into(),
+                ..session("b", "bob")
+            }]
+        );
         assert_eq!(
             store.server_names().unwrap().get("a").map(String::as_str),
             Some("a name"),
