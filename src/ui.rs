@@ -1191,14 +1191,6 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 ),
             );
         }
-    } else {
-        actions = actions.child(
-            text(unavailable_reason(s, &item, record.is_some()))
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap()
-                .max_w(420.0),
-        );
     }
     actions = actions.child(download_control(s, &item, t, dark));
 
@@ -1223,6 +1215,17 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 .color(t.text_secondary),
         );
     }
+    // Why it can't play, on its own line: wrapped to the column, beside nothing it could push
+    // out of the window.
+    if !opening && !available {
+        info = info.child(
+            text(s.unavailable_reason(&item))
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap()
+                .mt(6.0),
+        );
+    }
     info = info.child(actions.mt(6.0));
     if let Some(job) = s.jobs.get(&s.key_of(&item)) {
         info = info.child(job_progress(job, dark));
@@ -1242,25 +1245,6 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         .child(poster(s, &item, pw, ph, scale, t))
         .child(info);
     scroll_page(&format!("page/detail/{}", item.id), col().child(content))
-}
-
-/// Why `item` can't play now, for its detail page. `kept`: it has a download, whose folder
-/// isn't there.
-fn unavailable_reason(s: &App, item: &BaseItem, kept: bool) -> String {
-    let copy = if kept {
-        "Its download's drive isn't connected"
-    } else {
-        "Not downloaded"
-    };
-    if s.is_active_server(item) {
-        return format!("{copy}, and the server can't be reached.");
-    }
-    let server = s.server_name(&item.server_id);
-    if s.sessions.iter().any(|x| x.server_id == item.server_id) {
-        format!("{copy}. Switch to {server} to stream it.")
-    } else {
-        format!("{copy}. Sign in to {server} again to stream it.")
-    }
 }
 
 fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {

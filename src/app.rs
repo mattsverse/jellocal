@@ -466,6 +466,25 @@ impl App {
         }
     }
 
+    /// Why `item` can't play now: its download isn't there (or there isn't one), and it can't
+    /// stream, its server being unreachable, not the one in use, or signed out of.
+    pub fn unavailable_reason(&self, item: &BaseItem) -> String {
+        let copy = match self.download_of(item) {
+            Some(rec) if rec.unavailable(&self.paths) => "Its download's drive isn't connected",
+            Some(_) => "Its downloaded file is missing",
+            None => "Not downloaded",
+        };
+        if self.is_active_server(item) {
+            return format!("{copy}, and the server can't be reached.");
+        }
+        let server = self.server_name(&item.server_id);
+        if self.sessions.iter().any(|x| x.server_id == item.server_id) {
+            format!("{copy}. Switch to {server} to stream it.")
+        } else {
+            format!("{copy}. Sign in to {server} again to stream it.")
+        }
+    }
+
     /// The name of the server with `id`, for labels.
     pub fn server_name(&self, id: &str) -> &str {
         self.server_names
@@ -1583,14 +1602,7 @@ impl App {
         (track, subtitle): (Option<i32>, SubtitlePick),
     ) {
         let Some(client) = self.client_for(&item) else {
-            self.toast = Some(if self.is_active_server(&item) {
-                "This isn't downloaded, and the server can't be reached.".into()
-            } else {
-                format!(
-                    "This isn't downloaded. Switch to {} to stream it.",
-                    self.server_name(&item.server_id)
-                )
-            });
+            self.toast = Some(self.unavailable_reason(&item));
             return;
         };
         if self.opening.as_deref() == Some(&item.id) {
