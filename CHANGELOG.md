@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.4.0](https://github.com/mattsverse/jellocal/compare/v0.3.0...v0.4.0) (2026-12-04)
+
+
+### Features
+
+* **servers:** stay signed in to several servers and keep records in SQLite ([ae069e5](https://github.com/mattsverse/jellocal/commit/ae069e59ade160880132b1fb7e50442bbe2b967c))
+* show each player option as one row that opens its list ([361f016](https://github.com/mattsverse/jellocal/commit/361f016cd17dc97ad04b55fb85578e65bba72eb9))
+* **updates:** announce a new version in a dialog with its release notes ([df172eb](https://github.com/mattsverse/jellocal/commit/df172ebb7fad189f1acaa8270ac0009388b147b5))
+
+
+### Bug Fixes
+
+* **servers:** drop cancelled sign-ins and tell same-named servers apart ([583c748](https://github.com/mattsverse/jellocal/commit/583c74836e799129eca20c5ae0bcdd028fb61fee))
+* **servers:** follow a server to its new address and sign out unused sign-ins ([49c8cc9](https://github.com/mattsverse/jellocal/commit/49c8cc9a190bc501d9c469357eaf20115138950b))
+* **servers:** give the reason an item can't play its own line, and one wording ([388f84f](https://github.com/mattsverse/jellocal/commit/388f84f8299f20864d4b20f5faf34245f5967edf))
+* **servers:** guard switches, sign-outs and stored tokens ([365fccc](https://github.com/mattsverse/jellocal/commit/365fccc44d7445dfe6a336ede42fcb777b9cbe35))
+* **servers:** keep another server's download playing when the last sign-in expires ([37aae9c](https://github.com/mattsverse/jellocal/commit/37aae9ca5b9cc8cd87e57e86ba1fa1dc16988ec3))
+* **servers:** keep sign-in cleanup inside its server's reservation ([2b7ac0f](https://github.com/mattsverse/jellocal/commit/2b7ac0f764e7189a2811ae78d01c7bdc8bdb9692))
+* **servers:** keep the header in the window and say which server a card is from ([037a120](https://github.com/mattsverse/jellocal/commit/037a1205b482fd03bd27bb51db7370321f52eea6))
+* **servers:** play from the start without saving first, and keep unrelated playback ([3825c9f](https://github.com/mattsverse/jellocal/commit/3825c9f04a63c074642699fe479e781e5c967922))
+* **servers:** put the server menu in the title and lead labels with what differs ([f124646](https://github.com/mattsverse/jellocal/commit/f124646e1f8d206c4b2fdb0b649ff4ef16d547bd))
+* **servers:** reserve a server through each sign-in and keep accounts in headless runs ([6b807f9](https://github.com/mattsverse/jellocal/commit/6b807f9fd041e4fb3a130c9d4962e81947525fb8))
+* **servers:** send a saved token only to its own address ([8fe0784](https://github.com/mattsverse/jellocal/commit/8fe0784315d5cf16ff7ab2318870b2326bdd2860))
+* **servers:** serialize sign-out with sign-in and keep memory tokens off disk ([bcbdd8d](https://github.com/mattsverse/jellocal/commit/bcbdd8d9e8c421fe58a7a1e2cdfe42be3ce46ff8))
+* **servers:** show long messages whole and keep Add Server in front ([9f0b2b2](https://github.com/mattsverse/jellocal/commit/9f0b2b248b5f79aa87bccbf8b2f68b9601e6811c))
+* **servers:** wrap a running download's server and scope "Starting…" to its server ([04d4688](https://github.com/mattsverse/jellocal/commit/04d46884657ed4f9d2c12501149aa2bb7888acde))
+* **store:** keep the Windows permissions stub's signature past clippy ([739155d](https://github.com/mattsverse/jellocal/commit/739155df0562859766fb6b9fc373444b4c346ab2))
+* **updates:** keep page shortcuts off under the update dialog ([67d31b5](https://github.com/mattsverse/jellocal/commit/67d31b597c53bf4131c23e428d7cc2511fef368d))
+
 ## [0.3.0](https://github.com/mattsverse/jellocal/compare/v0.2.0...v0.3.0) (2026-12-04)
 
 
