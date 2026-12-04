@@ -1123,6 +1123,9 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                         let key = s.key_of(&it);
                         if let Some(rec) = s.downloads.items.get_mut(&key) {
                             rec.position = 0.0;
+                            // A change of its own, newer than any sync already under way.
+                            rec.position_at = crate::store::now_secs();
+                            rec.pending_sync = true;
                             // Its saved item says where to resume too, when it's played from
                             // the download.
                             if let Some(ud) = rec.item.user_data.as_mut() {

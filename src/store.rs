@@ -134,6 +134,8 @@ impl DownloadKey {
 /// The SQLite database behind the app's records. Lives on the UI thread; every call is quick.
 pub struct Store {
     conn: Connection,
+    /// Whether it's the file on disk, not the in-memory fallback.
+    on_disk: bool,
 }
 
 impl Store {
@@ -148,7 +150,7 @@ impl Store {
         // WAL: a crash mid-write never loses what was committed before it.
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| e.to_string())?;
-        Self::prepare(conn)
+        Self::prepare(conn, true)
     }
 
     /// A database that lives only as long as the app: the fallback when the file can't be
@@ -160,10 +162,10 @@ impl Store {
     )]
     pub fn in_memory() -> Self {
         let conn = Connection::open_in_memory().expect("SQLite opens an in-memory database");
-        Self::prepare(conn).expect("the migrations apply to an empty database")
+        Self::prepare(conn, false).expect("the migrations apply to an empty database")
     }
 
-    fn prepare(mut conn: Connection) -> Result<Self, String> {
+    fn prepare(mut conn: Connection, on_disk: bool) -> Result<Self, String> {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| e.to_string())?;
         MIGRATIONS
@@ -174,7 +176,12 @@ impl Store {
             [uuid::Uuid::new_v4().to_string()],
         )
         .map_err(|e| e.to_string())?;
-        Ok(Self { conn })
+        Ok(Self { conn, on_disk })
+    }
+
+    /// Whether it's the database file, not the in-memory fallback for when that can't open.
+    pub const fn is_on_disk(&self) -> bool {
+        self.on_disk
     }
 
     /// This install's id, sent to every server.
@@ -590,10 +597,16 @@ impl Session {
 
     /// Puts `token` in the credential store. Only where the platform has none does it go in
     /// `token_fallback`, to be saved with the session; a store that refuses it (a declined
-    /// prompt, a locked keychain) is an error. Blocks on the credential store; call off the UI
-    /// thread.
-    pub fn keep_token(&mut self, token: &str) -> Result<(), String> {
+    /// prompt, a locked keychain) is an error. With `on_disk` false (the database couldn't
+    /// open, so this run's sign-ins live in memory) it stays in `token_fallback` too: the
+    /// credential store may hold a saved account's token for the server, which it mustn't
+    /// replace. Blocks on the credential store; call off the UI thread.
+    pub fn keep_token(&mut self, token: &str, on_disk: bool) -> Result<(), String> {
         use rune::credentials::{CredentialError, Credentials};
+        if !on_disk {
+            self.token_fallback = Some(token.to_owned());
+            return Ok(());
+        }
         let creds = Credentials::system();
         let service = Self::credential_service(&self.server_id);
         match creds.write(&service, &self.user_id, token.as_bytes()) {
@@ -618,20 +631,26 @@ impl Session {
         if let Some(t) = &self.token_fallback {
             return Ok(Some(t.clone()));
         }
-        let cred = rune::credentials::Credentials::system()
+        let creds = rune::credentials::Credentials::system();
+        let cred = creds
             .read(&Self::credential_service(&self.server_id))
             .map_err(|e| e.to_string())?;
-        Ok(cred
-            .filter(|c| c.account() == self.user_id)
-            .map(|c| String::from_utf8_lossy(c.secret()).into_owned()))
+        match cred.filter(|c| c.account() == self.user_id) {
+            Some(c) => Ok(Some(String::from_utf8_lossy(c.secret()).into_owned())),
+            // A headless run's in-memory store can't see the system's: the token may well be
+            // there, so the account is kept.
+            None if !creds.is_persistent() => {
+                Err("this run doesn't use the system credential store".to_owned())
+            }
+            None => Ok(None),
+        }
     }
 
     /// Removes `server_id`'s token from the credential store. Blocks; call off the UI thread.
-    pub fn delete_token(server_id: &str) {
-        best_effort(
-            "removing the saved token",
-            rune::credentials::Credentials::system().delete(&Self::credential_service(server_id)),
-        );
+    pub fn delete_token(server_id: &str) -> Result<(), String> {
+        rune::credentials::Credentials::system()
+            .delete(&Self::credential_service(server_id))
+            .map_err(|e| e.to_string())
     }
 }
 

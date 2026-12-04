@@ -261,9 +261,10 @@ pub struct App {
     pub session_gen: Arc<AtomicU64>,
     /// Counts sign-in attempts, so a cancelled one's late answer is dropped.
     sign_in_attempt: u64,
-    /// Servers whose token is still being removed after a sign-out. Signing in to one waits
-    /// until that's done, so the removal can't take the new token with it.
-    signing_out: BTreeSet<String>,
+    /// Servers whose credential is being changed: a sign-out removing its token, or a sign-in
+    /// between asking for a code and saving the account. Another sign-in to one waits until
+    /// that's done, so the two can't overwrite or delete each other's token.
+    busy_servers: BTreeSet<String>,
     /// Why the downloads couldn't be read from the database, when they couldn't. Nothing is
     /// known then about which half-written files are wanted, so none is tidied away.
     downloads_error: Option<String>,
@@ -368,7 +369,7 @@ impl App {
             adding_server: false,
             session_gen: Arc::new(AtomicU64::new(0)),
             sign_in_attempt: 0,
-            signing_out: BTreeSet::new(),
+            busy_servers: BTreeSet::new(),
             downloads_error,
             handle,
             images: None,
@@ -1046,6 +1047,13 @@ impl App {
         let attempt = self.sign_in_attempt;
         let client = Client::new(url, self.device_id.clone());
         let handle = self.handle.clone();
+        // Servers that mustn't get a new code: signed in already, or busy.
+        let known: BTreeSet<String> = self
+            .sessions
+            .iter()
+            .map(|x| x.server_id.clone())
+            .chain(self.busy_servers.iter().cloned())
+            .collect();
         spawn("connect", move || {
             let res = (|| {
                 let info = client.public_info().map_err(|e| match e {
@@ -1054,11 +1062,14 @@ impl App {
                     }
                     other => other.to_string(),
                 })?;
+                if known.contains(&info.id) {
+                    return Ok((info, None));
+                }
                 if !client.quick_connect_enabled().unwrap_or(false) {
                     return Err(QUICK_CONNECT_OFF.to_owned());
                 }
                 let qc = client.quick_connect_initiate().map_err(|e| e.to_string())?;
-                Ok((info, qc))
+                Ok((info, Some(qc)))
             })();
             handle.update(move |s, _| match res {
                 // Cancelled (or started again) meanwhile.
@@ -1069,16 +1080,20 @@ impl App {
                     s.toast = Some(format!("You're already signed in to {}.", info.server_name));
                     s.switch_server(&info.id);
                 }
-                Ok((info, _)) if s.signing_out.contains(&info.id) => {
+                Ok((info, _)) if s.busy_servers.contains(&info.id) => {
                     s.sign_in = SignIn::Server {
                         checking: false,
                         error: Some(format!(
-                            "Still signing out of {}. Try again in a moment.",
+                            "Still finishing with {}. Try again in a moment.",
                             info.server_name
                         )),
                     };
                 }
-                Ok((info, qc)) => {
+                Ok((_, None)) => {
+                    // Known when this started, but neither signed in nor busy now: start again.
+                    s.submit_server();
+                }
+                Ok((info, Some(qc))) => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     s.sign_in = SignIn::Code {
                         server_name: info.server_name.clone(),
@@ -1086,7 +1101,16 @@ impl App {
                         cancel: Arc::clone(&cancel),
                         error: None,
                     };
-                    poll_quick_connect(s.handle.clone(), client, info, qc.secret, cancel);
+                    // Held until this attempt has saved its account, or given up.
+                    s.busy_servers.insert(info.id.clone());
+                    let on_disk = s.store.is_on_disk();
+                    poll_quick_connect(
+                        s.handle.clone(),
+                        client,
+                        info,
+                        (qc.secret, on_disk),
+                        cancel,
+                    );
                 }
                 Err(e) => {
                     s.sign_in = SignIn::Server {
@@ -1129,11 +1153,17 @@ impl App {
         else {
             return;
         };
+        // Forgotten here first: a token left behind is overwritten by the next sign-in, while
+        // an account left behind would keep coming back.
+        if let Err(e) = self.store.forget_session(&server_id) {
+            self.toast = Some(format!("Couldn't sign out: {e}"));
+            return;
+        }
         let active = server_id == self.active_server_id();
         let client = self.client.clone().filter(|_| active && self.is_online());
         let device_id = self.device_id.clone();
         let handle = self.handle.clone();
-        self.signing_out.insert(server_id.clone());
+        self.busy_servers.insert(server_id);
         spawn("logout", move || {
             // Another server's session is signed out with its own token.
             let client = client.or_else(|| {
@@ -1143,21 +1173,19 @@ impl App {
                         .with_session(session.user_id.clone(), token),
                 )
             });
-            // Before the server's answer, which can take a while: a sign-in to the same server
-            // meanwhile writes a new token, which this mustn't delete.
-            Session::delete_token(&session.server_id);
+            // Before the server's answer, which can take a while.
+            let removed = Session::delete_token(&session.server_id);
             let server_id = session.server_id.clone();
             handle.update(move |s, _| {
-                s.signing_out.remove(&server_id);
+                s.busy_servers.remove(&server_id);
+                if let Err(e) = removed {
+                    s.toast = Some(format!("Signed out, but the saved token stayed: {e}"));
+                }
             });
             if let Some(client) = client {
                 best_effort("signing out on the server", client.logout());
             }
         });
-        best_effort(
-            "forgetting the sign-in",
-            self.store.forget_session(&server_id),
-        );
         self.reload_sessions();
         if active {
             self.leave_session(None);
@@ -1173,15 +1201,21 @@ impl App {
             "forgetting the sign-in",
             self.store.forget_session(&server_id),
         );
-        self.signing_out.insert(server_id.clone());
+        self.busy_servers.insert(server_id.clone());
         let handle = self.handle.clone();
+        let forgotten = server_id.clone();
         spawn("forget-token", move || {
-            Session::delete_token(&server_id);
+            best_effort(
+                "removing the saved token",
+                Session::delete_token(&forgotten),
+            );
             handle.update(move |s, _| {
-                s.signing_out.remove(&server_id);
+                s.busy_servers.remove(&forgotten);
             });
         });
         self.reload_sessions();
+        // Even if the database couldn't forget it, it isn't the one to move on to.
+        self.sessions.retain(|x| x.server_id != server_id);
         self.leave_session(Some(why));
     }
 
@@ -2636,83 +2670,116 @@ impl App {
 }
 
 /// Polls Quick Connect every two seconds until approved, cancelled, or expired (Jellyfin keeps a
-/// code for ten minutes), then finishes signing in.
+/// code for ten minutes), then finishes signing in. The server stays busy (`busy_servers`)
+/// until this is over, however it ends. `on_disk`: whether the database is the file, so the
+/// token can go in the credential store.
 fn poll_quick_connect(
     handle: AppHandle<App>,
     client: Client,
     info: crate::jellyfin::PublicSystemInfo,
-    secret: String,
+    (secret, on_disk): (String, bool),
     cancel: Arc<AtomicBool>,
 ) {
+    let server_id = info.id.clone();
+    let release = handle.clone();
     let spawned = std::thread::Builder::new()
         .name("quick-connect".into())
         .spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(600);
-            let fail = |msg: String| {
-                handle.update(move |s, _| {
-                    if let SignIn::Code { error, .. } = &mut s.sign_in {
-                        *error = Some(msg);
-                    }
-                });
-            };
-            loop {
-                std::thread::sleep(Duration::from_secs(2));
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if Instant::now() > deadline {
-                    return fail("This code expired. Go back and start again.".into());
-                }
-                match client.quick_connect_state(&secret) {
-                    Ok(state) if state.authenticated => break,
-                    // Not approved yet, or a blip in the connection: keep waiting.
-                    Ok(_) | Err(ApiError::Unreachable(_)) => {}
-                    Err(e) => return fail(e.to_string()),
-                }
-            }
-            let auth = match client.authenticate_with_quick_connect(&secret) {
-                Ok(a) => a,
-                Err(e) => return fail(e.to_string()),
-            };
-            let can_download = auth
-                .user
-                .policy
-                .as_ref()
-                .is_none_or(|p| p.enable_content_downloading);
-            let server_id = if auth.server_id.is_empty() {
-                info.id.clone()
-            } else {
-                auth.server_id.clone()
-            };
-            let mut session = Session {
-                server_url: client.base.clone(),
-                server_id,
-                server_name: info.server_name.clone(),
-                user_id: auth.user.id.clone(),
-                user_name: auth.user.name.clone(),
-                can_download,
-                token_fallback: None,
-            };
-            let token = auth.access_token.clone();
-            // Cancelled while signing in: it mustn't replace a token already kept for the server.
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            // Into the credential store here: it can block on a prompt.
-            if let Err(e) = session.keep_token(&token) {
-                return fail(format!("Signed in, but {e}. Go back and try again."));
-            }
-            let signed_in = client.clone().with_session(auth.user.id, token);
-            // From here the sign-in completes even if Back was pressed meanwhile: the token is
-            // kept, and the account must be too, or the two would disagree.
-            handle.update(move |s, _| {
-                if let Err(e) = s.store.save_session(&session) {
-                    s.toast = Some(format!("Signed in, but the sign-in couldn't be saved: {e}"));
-                }
-                s.enter_session(session, Some(signed_in));
+            sign_in_with_code(&handle, &client, &info, &secret, on_disk, &cancel);
+            // After any account it saved: updates land in order.
+            release.update(move |s, _| {
+                s.busy_servers.remove(&server_id);
             });
         });
     best_effort("starting Quick Connect", spawned);
+}
+
+/// The body of [`poll_quick_connect`].
+fn sign_in_with_code(
+    handle: &AppHandle<App>,
+    client: &Client,
+    info: &crate::jellyfin::PublicSystemInfo,
+    secret: &str,
+    on_disk: bool,
+    cancel: &AtomicBool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let fail = |msg: String| {
+        handle.update(move |s, _| {
+            if let SignIn::Code { error, .. } = &mut s.sign_in {
+                *error = Some(msg);
+            }
+        });
+    };
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if Instant::now() > deadline {
+            return fail("This code expired. Go back and start again.".into());
+        }
+        match client.quick_connect_state(secret) {
+            Ok(state) if state.authenticated => break,
+            // Not approved yet, or a blip in the connection: keep waiting.
+            Ok(_) | Err(ApiError::Unreachable(_)) => {}
+            Err(e) => return fail(e.to_string()),
+        }
+    }
+    // Exchanging the code replaces the user's token for this device on the server: not once
+    // cancelled.
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let auth = match client.authenticate_with_quick_connect(secret) {
+        Ok(a) => a,
+        Err(e) => return fail(e.to_string()),
+    };
+    let can_download = auth
+        .user
+        .policy
+        .as_ref()
+        .is_none_or(|p| p.enable_content_downloading);
+    let server_id = if auth.server_id.is_empty() {
+        info.id.clone()
+    } else {
+        auth.server_id.clone()
+    };
+    let mut session = Session {
+        server_url: client.base.clone(),
+        server_id,
+        server_name: info.server_name.clone(),
+        user_id: auth.user.id.clone(),
+        user_name: auth.user.name.clone(),
+        can_download,
+        token_fallback: None,
+    };
+    let token = auth.access_token.clone();
+    // Into the credential store here: it can block on a prompt.
+    if let Err(e) = session.keep_token(&token, on_disk) {
+        return fail(format!("Signed in, but {e}. Go back and try again."));
+    }
+    let signed_in = client.clone().with_session(auth.user.id, token);
+    // From here the sign-in completes even if Back was pressed meanwhile: the token is kept,
+    // and the account must be too, or the two would disagree.
+    handle.update(move |s, _| {
+        if let Err(e) = s.store.save_session(&session) {
+            // Without its account, the token is forgotten too.
+            let server_id = session.server_id.clone();
+            spawn("forget-token", move || {
+                best_effort(
+                    "removing the saved token",
+                    Session::delete_token(&server_id),
+                );
+            });
+            s.sign_in = SignIn::Server {
+                checking: false,
+                error: Some(format!("Signed in, but the sign-in couldn't be saved: {e}")),
+            };
+            return;
+        }
+        s.enter_session(session, Some(signed_in));
+    });
 }
 
 /// Switches `player` to the track at stream index `track` among `source`'s, where the player
