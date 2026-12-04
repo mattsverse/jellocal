@@ -109,14 +109,21 @@ have=$(curl -sf "$B/Library/VirtualFolders" -H "$A")
 for lib in "Movies movies movies" "Shows tvshows shows" "Music music music"; do
   read -r name kind dir <<<"$lib"
   if ! grep -q "\"Name\":\"$name\"" <<<"$have"; then
-    curl -sf -X POST "$B/Library/VirtualFolders?name=$name&collectionType=$kind&paths=%2Fmedia%2F$dir&refreshLibrary=true" \
+    curl -sf -X POST "$B/Library/VirtualFolders?name=$name&collectionType=$kind&paths=%2Fmedia%2F$dir&refreshLibrary=false" \
       -H "$A" -H "$J" -d '{"LibraryOptions":{}}'
     SCAN=1
   fi
 done
+# One scan once every library is there: a scan already running misses libraries added during it.
 if [ "${SCAN:-0}" = 1 ]; then
   log "Scanning the libraries…"
-  sleep 20
+  curl -sf -X POST "$B/Library/Refresh" -H "$A"
+  scanning() {
+    curl -sf "$B/ScheduledTasks?isHidden=false" -H "$A" \
+      | python3 -c 'import json,sys; sys.exit(0 if any(t["Key"] == "RefreshLibrary" and t["State"] != "Idle" for t in json.load(sys.stdin)) else 1)'
+  }
+  for _ in $(seq 1 5); do scanning && break; sleep 1; done
+  for _ in $(seq 1 90); do scanning || break; sleep 2; done
 fi
 echo "export JELLOCAL_TEST_SERVER=$B"
 echo "export JELLOCAL_TEST_ADMIN_TOKEN=$TOKEN"
