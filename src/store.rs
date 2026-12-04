@@ -597,12 +597,13 @@ impl Session {
         let creds = Credentials::system();
         let service = Self::credential_service(&self.server_id);
         match creds.write(&service, &self.user_id, token.as_bytes()) {
-            Ok(()) if creds.is_persistent() => {
+            // In the store, or in its in-memory stand-in (a headless run), which reads it back
+            // for as long as the process lasts and must never put it on disk.
+            Ok(()) => {
                 self.token_fallback = None;
                 Ok(())
             }
-            // In memory only (a headless run): it lasts as long as the process either way.
-            Ok(()) | Err(CredentialError::Unsupported) => {
+            Err(CredentialError::Unsupported) => {
                 self.token_fallback = Some(token.to_owned());
                 Ok(())
             }

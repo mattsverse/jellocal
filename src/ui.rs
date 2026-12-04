@@ -1123,6 +1123,11 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                         let key = s.key_of(&it);
                         if let Some(rec) = s.downloads.items.get_mut(&key) {
                             rec.position = 0.0;
+                            // Its saved item says where to resume too, when it's played from
+                            // the download.
+                            if let Some(ud) = rec.item.user_data.as_mut() {
+                                ud.playback_position_ticks = 0;
+                            }
                             if let Err(e) = s.store.put_download(rec) {
                                 eprintln!("jellocal: saving a download failed: {e}");
                             }

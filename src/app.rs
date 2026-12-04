@@ -25,7 +25,7 @@ use crate::util::best_effort;
 use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -261,6 +261,9 @@ pub struct App {
     pub session_gen: Arc<AtomicU64>,
     /// Counts sign-in attempts, so a cancelled one's late answer is dropped.
     sign_in_attempt: u64,
+    /// Servers whose token is still being removed after a sign-out. Signing in to one waits
+    /// until that's done, so the removal can't take the new token with it.
+    signing_out: BTreeSet<String>,
     /// Why the downloads couldn't be read from the database, when they couldn't. Nothing is
     /// known then about which half-written files are wanted, so none is tidied away.
     downloads_error: Option<String>,
@@ -365,6 +368,7 @@ impl App {
             adding_server: false,
             session_gen: Arc::new(AtomicU64::new(0)),
             sign_in_attempt: 0,
+            signing_out: BTreeSet::new(),
             downloads_error,
             handle,
             images: None,
@@ -1059,6 +1063,21 @@ impl App {
             handle.update(move |s, _| match res {
                 // Cancelled (or started again) meanwhile.
                 _ if s.sign_in_attempt != attempt => {}
+                // Already signed in there: approving a new code would revoke the saved sign-in,
+                // so this switches to it instead.
+                Ok((info, _)) if s.sessions.iter().any(|x| x.server_id == info.id) => {
+                    s.toast = Some(format!("You're already signed in to {}.", info.server_name));
+                    s.switch_server(&info.id);
+                }
+                Ok((info, _)) if s.signing_out.contains(&info.id) => {
+                    s.sign_in = SignIn::Server {
+                        checking: false,
+                        error: Some(format!(
+                            "Still signing out of {}. Try again in a moment.",
+                            info.server_name
+                        )),
+                    };
+                }
                 Ok((info, qc)) => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     s.sign_in = SignIn::Code {
@@ -1113,6 +1132,8 @@ impl App {
         let active = server_id == self.active_server_id();
         let client = self.client.clone().filter(|_| active && self.is_online());
         let device_id = self.device_id.clone();
+        let handle = self.handle.clone();
+        self.signing_out.insert(server_id.clone());
         spawn("logout", move || {
             // Another server's session is signed out with its own token.
             let client = client.or_else(|| {
@@ -1125,6 +1146,10 @@ impl App {
             // Before the server's answer, which can take a while: a sign-in to the same server
             // meanwhile writes a new token, which this mustn't delete.
             Session::delete_token(&session.server_id);
+            let server_id = session.server_id.clone();
+            handle.update(move |s, _| {
+                s.signing_out.remove(&server_id);
+            });
             if let Some(client) = client {
                 best_effort("signing out on the server", client.logout());
             }
@@ -1148,7 +1173,14 @@ impl App {
             "forgetting the sign-in",
             self.store.forget_session(&server_id),
         );
-        spawn("forget-token", move || Session::delete_token(&server_id));
+        self.signing_out.insert(server_id.clone());
+        let handle = self.handle.clone();
+        spawn("forget-token", move || {
+            Session::delete_token(&server_id);
+            handle.update(move |s, _| {
+                s.signing_out.remove(&server_id);
+            });
+        });
         self.reload_sessions();
         self.leave_session(Some(why));
     }
@@ -1780,10 +1812,14 @@ impl App {
         let handle = self.handle.clone();
         let item = item.clone();
         let key = self.key_of(&item);
+        let generation = self.generation();
         spawn("up-next", move || {
             let sequence = client.sequence(&item);
             let sequence_err = sequence.as_ref().err().cloned();
             handle.update(move |s, _| {
+                if s.generation() != generation {
+                    return;
+                }
                 let playing = s.playing.as_ref().map(|np| s.key_of(&np.item));
                 let Some(np) = s
                     .playing
@@ -2188,6 +2224,11 @@ impl App {
             ));
             return;
         }
+        if let Some(why) = &self.downloads_error {
+            // Not knowing what's downloaded, a new download could overwrite one.
+            self.toast = Some(format!("Downloads are unavailable: {why}."));
+            return;
+        }
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             self.toast = Some("Connect to the server to download.".into());
             return;
@@ -2380,7 +2421,9 @@ impl App {
                         s.save_download(&key);
                     }
                 }
-                for (id, was_at, position, played, at) in adopted {
+                // Another account in use now: the server's positions wait for the next sync.
+                let current = s.generation() == generation;
+                for (id, was_at, position, played, at) in adopted.into_iter().filter(|_| current) {
                     let key = DownloadKey::new(&server_id, &id);
                     if let Some(rec) = s
                         .downloads
@@ -2397,9 +2440,7 @@ impl App {
                             (position * crate::jellyfin::TICKS_PER_SECOND) as i64;
                         ud.played = played;
                         s.save_download(&key);
-                        if s.generation() == generation {
-                            s.details.remove(&id);
-                        }
+                        s.details.remove(&id);
                     }
                 }
             });
@@ -2662,10 +2703,9 @@ fn poll_quick_connect(
                 return fail(format!("Signed in, but {e}. Go back and try again."));
             }
             let signed_in = client.clone().with_session(auth.user.id, token);
+            // From here the sign-in completes even if Back was pressed meanwhile: the token is
+            // kept, and the account must be too, or the two would disagree.
             handle.update(move |s, _| {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
                 if let Err(e) = s.store.save_session(&session) {
                     s.toast = Some(format!("Signed in, but the sign-in couldn't be saved: {e}"));
                 }
