@@ -105,6 +105,10 @@ fn restrict_to_owner(path: &Path) -> io::Result<()> {
 
 /// Windows keeps a user's app data to that user already.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the Unix version, which can fail"
+)]
 const fn restrict_to_owner(_: &Path) -> io::Result<()> {
     Ok(())
 }
