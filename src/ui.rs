@@ -1,6 +1,6 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
-use crate::app::{App, Connection, Loadable, Menu, Page, SignIn};
+use crate::app::{App, Connection, Loadable, Menu, Page, PlayerSection, SignIn};
 use crate::downloads::format_bytes;
 use crate::icons;
 use crate::jellyfin::BaseItem;
@@ -17,8 +17,8 @@ use rune::{
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit,
-    Menu as KitMenu, MenuItem, Placement, Progress, SegmentedControl, Select, Slider, Spinner,
-    TextField, Toast, ToastRegion,
+    Menu as KitMenu, MenuEntry, MenuItem, Placement, Progress, SegmentedControl, Select, Slider,
+    Spinner, TextField, Toast, ToastRegion,
 };
 use std::cell::RefCell;
 
@@ -255,73 +255,109 @@ fn audio_select(
     })
 }
 
-/// The player's options button: one menu holding the audio track, the speed and the streaming
-/// quality, so the control bar keeps a single button however many options there are. It hides
-/// while a stream with another track or quality is on its way, and when there's nothing to
-/// choose.
+/// The player's options button: one menu with a row per option (audio track, speed, streaming
+/// quality) that shows its current value and opens its list beside it, so neither the control
+/// bar nor the menu grows much as options are added. It hides while a stream with another track
+/// or quality is on its way, and when there's nothing to choose.
 fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> El {
     let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
     let audio = np.audio.switchable(np.local);
     if reopening || (!audio && !SPEED_SUPPORTED && np.local) {
         return el();
     }
+    let open = s.menu == Some(Menu::Player);
+    // One row: its value on the right, its list (`entries`) opening to the left, as the menu
+    // sits at the window's right edge.
+    let section = |name: &str, value: &str, section: PlayerSection, entries: Vec<MenuEntry>| {
+        MenuItem::new(name)
+            .key(format!("player/options/{}", name.to_lowercase()))
+            .shortcut(value)
+            .submenu(entries, open && s.player_section == Some(section))
+            .on_submenu(move |s: &mut App, show: bool| {
+                if show {
+                    s.player_section = Some(section);
+                } else if s.player_section == Some(section) {
+                    s.player_section = None;
+                }
+            })
+            // A click opens it too, not only resting the pointer on it or the arrow keys.
+            .on_select(move |s: &mut App| s.player_section = Some(section))
+            .submenu_placement(Placement::LeftStart)
+            .submenu_min_width(200.0)
+    };
     let mut menu = KitMenu::new("player/options")
         .label("Playback options")
         .trigger(button.on_press(|s: &mut App| s.toggle_menu(Menu::Player)))
         .placement(Placement::TopEnd)
-        .min_width(260.0)
-        .open(s.menu == Some(Menu::Player))
+        .min_width(220.0)
+        .open(open)
         .on_close(|s: &mut App| s.menu = None);
     if audio {
-        menu = menu.group_label("Audio");
-        for track in &np.audio.tracks {
-            let index = track.index;
-            menu = menu.item(
-                MenuItem::new(&track.label)
-                    .key(format!("player/audio/{index}"))
-                    .checked(np.audio.current == Some(index))
-                    .on_select(move |s: &mut App| {
-                        s.menu = None;
-                        s.set_audio(index);
-                    }),
-            );
-        }
+        let current = np
+            .audio
+            .tracks
+            .iter()
+            .find(|t| Some(t.index) == np.audio.current);
+        // The language alone; the list shows codec, channels and title.
+        let value = current
+            .and_then(|t| t.label.split(" · ").next())
+            .unwrap_or("Default");
+        let tracks = np
+            .audio
+            .tracks
+            .iter()
+            .map(|track| {
+                let index = track.index;
+                MenuEntry::item(
+                    MenuItem::new(&track.label)
+                        .key(format!("player/audio/{index}"))
+                        .checked(np.audio.current == Some(index))
+                        .on_select(move |s: &mut App| s.set_audio(index)),
+                )
+            })
+            .collect();
+        menu = menu.item(section("Audio", value, PlayerSection::Audio, tracks));
     }
     if SPEED_SUPPORTED {
-        if audio {
-            menu = menu.separator();
-        }
-        menu = menu.group_label("Speed");
         let current = np.player.speed();
-        for speed in Speed::ALL {
-            let label = speed.label();
-            menu = menu.item(
-                MenuItem::new(&label)
-                    .key(format!("player/speed/{label}"))
-                    .checked(current == speed)
-                    .on_select(move |s: &mut App| {
-                        s.menu = None;
-                        s.set_speed(speed);
-                    }),
-            );
-        }
+        let speeds = Speed::ALL
+            .into_iter()
+            .map(|speed| {
+                let label = speed.label();
+                MenuEntry::item(
+                    MenuItem::new(&label)
+                        .key(format!("player/speed/{label}"))
+                        .checked(current == speed)
+                        .on_select(move |s: &mut App| s.set_speed(speed)),
+                )
+            })
+            .collect();
+        menu = menu.item(section(
+            "Speed",
+            &current.label(),
+            PlayerSection::Speed,
+            speeds,
+        ));
     }
     if !np.local {
-        if audio || SPEED_SUPPORTED {
-            menu = menu.separator();
-        }
-        menu = menu.group_label("Quality");
-        for q in Quality::ALL {
-            menu = menu.item(
-                MenuItem::new(q.label())
-                    .key(format!("player/quality/{}", q.label()))
-                    .checked(s.settings.stream_quality == q)
-                    .on_select(move |s: &mut App| {
-                        s.menu = None;
-                        s.set_stream_quality(q);
-                    }),
-            );
-        }
+        let current = s.settings.stream_quality;
+        let qualities = Quality::ALL
+            .into_iter()
+            .map(|q| {
+                MenuEntry::item(
+                    MenuItem::new(q.label())
+                        .key(format!("player/quality/{}", q.label()))
+                        .checked(current == q)
+                        .on_select(move |s: &mut App| s.set_stream_quality(q)),
+                )
+            })
+            .collect();
+        menu = menu.item(section(
+            "Quality",
+            current.label(),
+            PlayerSection::Quality,
+            qualities,
+        ));
     }
     with_layer(|layer| menu.build(k, layer))
 }

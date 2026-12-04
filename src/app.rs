@@ -70,6 +70,14 @@ pub enum Menu {
     DownloadAudio,
 }
 
+/// The list open beside the player's options menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerSection {
+    Audio,
+    Speed,
+    Quality,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
     Home,
@@ -188,6 +196,8 @@ pub struct App {
     pub menu: Option<Menu>,
     /// Audio tracks picked beside a Download button, by item id, before it's pressed.
     pub download_audio: HashMap<String, i32>,
+    /// Which of the player's options shows its list, while the options menu is open.
+    pub player_section: Option<PlayerSection>,
     pub settings: Settings,
     pub toast_since: Option<f64>,
     /// The folder existing downloads are moving to, while they move.
@@ -238,6 +248,7 @@ impl App {
             updater: Updater::new(),
             menu: None,
             download_audio: HashMap::new(),
+            player_section: None,
             full_screen: Cell::new(false),
             settings: Settings::load(&paths),
             toast_since: None,
@@ -363,6 +374,8 @@ impl App {
     }
 
     pub fn toggle_menu(&mut self, menu: Menu) {
+        // The options menu opens with every list closed.
+        self.player_section = None;
         self.menu = if self.menu == Some(menu) {
             None
         } else {
