@@ -1512,7 +1512,7 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                 text(meta.join(" · "))
                     .font(type_::LABEL)
                     .color(t.text_secondary)
-                    .wrap(),
+                    .wrap_anywhere(),
             );
             list = list.child(
                 row()

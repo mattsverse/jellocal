@@ -485,6 +485,15 @@ impl App {
         }
     }
 
+    /// Whether what's playing is another server's download, played as if offline (it reports
+    /// to no server): it carries on through an account change the user didn't make, an expired
+    /// sign-in, while anything else was the account in use's, and stops.
+    fn playing_unrelated(&self) -> bool {
+        self.playing
+            .as_ref()
+            .is_some_and(|np| np.local && np.choice.is_none())
+    }
+
     /// The name of the server with `id`, for labels.
     pub fn server_name(&self, id: &str) -> &str {
         self.server_names
@@ -903,14 +912,7 @@ impl App {
     /// [`enter_session`](Self::enter_session); with `keep_add_server`, an Add Server form that's
     /// open stays open, attempt and all (the account in use changed under it, not by it).
     fn use_session(&mut self, session: Session, client: Option<Client>, keep_add_server: bool) {
-        // Another server's download playing (as if offline: it reports to no server) carries
-        // on through a change the user didn't make, an expired sign-in; anything else was the
-        // account in use's, and stops.
-        let unrelated = self
-            .playing
-            .as_ref()
-            .is_some_and(|np| np.local && np.choice.is_none());
-        if !(keep_add_server && unrelated) {
+        if !(keep_add_server && self.playing_unrelated()) {
             self.stop_playback();
         }
         self.session_gen.fetch_add(1, Ordering::Relaxed);
@@ -1282,7 +1284,9 @@ impl App {
             self.use_session(next, None, true);
             return;
         }
-        self.stop_playback();
+        if !self.playing_unrelated() {
+            self.stop_playback();
+        }
         self.session_gen.fetch_add(1, Ordering::Relaxed);
         self.session = None;
         self.client = None;
