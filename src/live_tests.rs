@@ -549,3 +549,123 @@ fn subtitles_stream_burn_in_and_download() {
     }
     client.logout().unwrap();
 }
+
+/// The first library of `collection_type`, and its items.
+fn library(client: &Client, collection_type: &str) -> Vec<BaseItem> {
+    let views = client.views().unwrap();
+    let view = views
+        .iter()
+        .find(|v| v.collection_type.as_deref() == Some(collection_type))
+        .unwrap_or_else(|| panic!("a {collection_type} library"));
+    client.children(view, 0, 50).unwrap().items
+}
+
+/// What plays next runs through a series across its seasons and through an album; leaving an
+/// episode at the credits marks it played. Skipped unless the test server is configured (see
+/// the top of this file).
+#[test]
+fn next_episode_and_track() {
+    let Some((server, admin)) = env() else {
+        eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
+        return;
+    };
+    let client = quick_connect(&server, &admin);
+
+    // The server's metadata lookup may rename the show, so it's found by what it is.
+    let show = library(&client, "tvshows")
+        .into_iter()
+        .find(|s| s.kind == "Series")
+        .expect("the test show");
+    let season_one = client.children(&show, 0, 10).unwrap().items;
+    let season_one = season_one
+        .iter()
+        .find(|s| s.index_number == Some(1))
+        .expect("season 1");
+    let episodes = client.children(season_one, 0, 10).unwrap().items;
+    let last_of_season = episodes
+        .iter()
+        .find(|e| e.index_number == Some(2))
+        .expect("S01E02");
+    let sequence = client.sequence(last_of_season).unwrap();
+    let order: Vec<_> = sequence
+        .iter()
+        .map(|e| (e.parent_index_number, e.index_number))
+        .collect();
+    assert_eq!(
+        order,
+        [(Some(1), Some(1)), (Some(1), Some(2)), (Some(2), Some(1))],
+        "every episode, in order"
+    );
+    let (previous, next) = crate::queue::adjacent(&sequence, &last_of_season.id, |_| true);
+    assert_eq!(previous.and_then(|e| e.index_number), Some(1));
+    let next = next.expect("a next episode");
+    assert_eq!(
+        (next.parent_index_number, next.index_number),
+        (Some(2), Some(1)),
+        "the next season's first"
+    );
+    assert!(
+        next.primary_image_tag().is_some(),
+        "with a poster for the card"
+    );
+    // This server has no credits marked (no plugin), and says so without an error.
+    assert_eq!(
+        client.media_segments(&last_of_season.id).unwrap(),
+        Vec::new()
+    );
+
+    // Left at the credits: the stop is reported where it was, then the episode marked played.
+    // (Jellyfin marks anything under five minutes played on any stop, so it's first unmarked
+    // here to see the explicit mark do it.)
+    let info = client
+        .playback_info(&last_of_season.id, Quality::Original)
+        .unwrap();
+    let choice = client
+        .stream_url(last_of_season, &info, Quality::Original, None)
+        .unwrap();
+    client
+        .report_start(&last_of_season.id, &choice, 0.0)
+        .unwrap();
+    client
+        .report_stopped(&last_of_season.id, &choice, 20.0)
+        .unwrap();
+    let now = crate::store::now_secs();
+    client
+        .set_user_data(&last_of_season.id, 20.0, false, now)
+        .unwrap();
+    let before = client
+        .user_data(std::slice::from_ref(&last_of_season.id))
+        .unwrap();
+    assert!(!before[0].user_data.as_ref().unwrap().played);
+    client
+        .set_user_data(&last_of_season.id, 0.0, true, now)
+        .unwrap();
+    let after = client
+        .user_data(std::slice::from_ref(&last_of_season.id))
+        .unwrap();
+    let data = after[0].user_data.clone().unwrap();
+    assert!(data.played, "marked played");
+    assert_eq!(data.playback_position_ticks, 0, "and starts over next time");
+
+    let album = library(&client, "music")
+        .into_iter()
+        .find(|a| a.name == "Test Album")
+        .expect("the test album");
+    let tracks = client.children(&album, 0, 10).unwrap().items;
+    let first = tracks
+        .iter()
+        .find(|t| t.index_number == Some(1))
+        .expect("track 1");
+    assert_eq!(
+        first.album_id.as_deref(),
+        Some(album.id.as_str()),
+        "a track knows its album"
+    );
+    let sequence = client.sequence(first).unwrap();
+    let names: Vec<_> = sequence.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["First", "Second", "Third"]);
+    let (_, next) = crate::queue::adjacent(&sequence, &first.id, |_| true);
+    assert_eq!(next.map(|t| t.name.as_str()), Some("Second"));
+
+    client.logout().unwrap();
+}

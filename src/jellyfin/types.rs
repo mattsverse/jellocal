@@ -67,6 +67,7 @@ pub struct BaseItem {
     pub series_id: Option<String>,
     pub season_name: Option<String>,
     pub album: Option<String>,
+    pub album_id: Option<String>,
     pub album_artist: Option<String>,
     pub index_number: Option<i32>,
     pub parent_index_number: Option<i32>,

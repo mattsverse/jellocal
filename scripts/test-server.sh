@@ -7,16 +7,17 @@
 # Needs docker, ffmpeg, curl and python3. Stop it with: docker rm -f jellocal-test
 # (JELLOCAL_TEST_CONTAINER, _ROOT and _PORT run a second one beside it.)
 set -euo pipefail
-NAME="${JELLOCAL_TEST_CONTAINER:-jellocal-test}"
 ROOT="${JELLOCAL_TEST_ROOT:-/tmp/jellocal-test-server}"
 PORT="${JELLOCAL_TEST_PORT:-18096}"
+NAME="${JELLOCAL_TEST_CONTAINER:-jellocal-test}"
 B="http://127.0.0.1:$PORT"
 log() { echo "$@" >&2; }
 # Jellyfin answers its public info before the setup endpoints are ready, so calls retry.
 retry() { for _ in $(seq 1 30); do "$@" && return 0; sleep 2; done; log "failed: $*"; return 1; }
 
 mkdir -p "$ROOT/config" "$ROOT/cache" "$ROOT/media/movies/Test Pattern (2024)" "$ROOT/media/movies/Matroska Sample (2023)" \
-  "$ROOT/media/movies/Two Voices (2022)" "$ROOT/media/movies/Subtitled Sample (2022)"
+  "$ROOT/media/movies/Two Voices (2022)" "$ROOT/media/movies/Subtitled Sample (2022)" \
+  "$ROOT/media/shows/Test Show/Season 01" "$ROOT/media/shows/Test Show/Season 02" "$ROOT/media/music/Test Artist/Test Album"
 cd "$ROOT/media/movies"
 # Three 20-second chapters, for the player's chapter marks and list.
 printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=20000\ntitle=Opening\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=20000\nEND=40000\ntitle=Middle\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=40000\nEND=60000\ntitle=Ending\n' > "$ROOT/chapters.txt"
@@ -69,6 +70,19 @@ PY
     -c:v libx264 -pix_fmt yuv420p -c:a aac -c:s:0 srt -c:s:1 copy \
     -metadata:s:s:0 language=eng -metadata:s:s:1 language=fre "$SUBS/$SUBS.mkv"
 fi
+# A show over two seasons and an album, for what plays next (across the season boundary).
+for ep in "Season 01/Test Show S01E01" "Season 01/Test Show S01E02" "Season 02/Test Show S02E01"; do
+  [ -f "$ROOT/media/shows/Test Show/$ep.mp4" ] || ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=25 \
+    -f lavfi -i sine=frequency=550 -t 30 -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart "$ROOT/media/shows/Test Show/$ep.mp4"
+done
+n=0
+for title in First Second Third; do
+  n=$((n + 1))
+  f="$ROOT/media/music/Test Artist/Test Album/0$n $title.m4a"
+  [ -f "$f" ] || ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=$((300 + n * 100))" -t 8 -c:a aac \
+    -metadata title="$title" -metadata track="$n" -metadata album="Test Album" \
+    -metadata artist="Test Artist" -metadata album_artist="Test Artist" "$f"
+done
 
 if ! docker inspect "$NAME" >/dev/null 2>&1; then
   docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8096" -v "$ROOT/config:/config" -v "$ROOT/cache:/cache" \
@@ -86,15 +100,22 @@ if curl -s "$B/System/Info/Public" | grep -qi '"startupWizardCompleted":false'; 
   retry curl -sf -X POST "$B/Startup/User" -H "$H" -H "$J" -d '{"Name":"admin","Password":"testpass123"}'
   retry curl -sf -X POST "$B/Startup/RemoteAccess" -H "$H" -H "$J" -d '{"EnableRemoteAccess":true,"EnableAutomaticPortMapping":false}'
   retry curl -sf -X POST "$B/Startup/Complete" -H "$H"
-  NEW=1
 fi
 TOKEN=$(curl -sf -X POST "$B/Users/AuthenticateByName" -H "$H" -H "$J" -d '{"Username":"admin","Pw":"testpass123"}' \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["AccessToken"])')
-if [ "${NEW:-0}" = 1 ]; then
-  A="$H, Token=\"$TOKEN\""
-  curl -sf -X POST "$B/Library/VirtualFolders?name=Movies&collectionType=movies&paths=%2Fmedia%2Fmovies&refreshLibrary=true" \
-    -H "$A" -H "$J" -d '{"LibraryOptions":{}}'
-  log "Scanning the library…"
+A="$H, Token=\"$TOKEN\""
+# Libraries missing from an older test server are added too.
+have=$(curl -sf "$B/Library/VirtualFolders" -H "$A")
+for lib in "Movies movies movies" "Shows tvshows shows" "Music music music"; do
+  read -r name kind dir <<<"$lib"
+  if ! grep -q "\"Name\":\"$name\"" <<<"$have"; then
+    curl -sf -X POST "$B/Library/VirtualFolders?name=$name&collectionType=$kind&paths=%2Fmedia%2F$dir&refreshLibrary=true" \
+      -H "$A" -H "$J" -d '{"LibraryOptions":{}}'
+    SCAN=1
+  fi
+done
+if [ "${SCAN:-0}" = 1 ]; then
+  log "Scanning the libraries…"
   sleep 20
 fi
 echo "export JELLOCAL_TEST_SERVER=$B"

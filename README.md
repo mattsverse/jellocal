@@ -88,6 +88,21 @@ nothing. Older servers have no segments, and everything else works as before. Bo
 with a download, so they work offline; a download made before this is filled in the next time
 it plays with the server reachable.
 
+### Up next
+
+Near the end of an episode, an *Up next* card shows the next one with a countdown (20 s of
+playback, so pausing pauses it), with **Play now** and **Cancel**; when it runs out, the next
+episode plays, into the next season too. When the server has the credits marked (an outro
+segment, Jellyfin 10.10+ with a plugin such as Intro Skipper), the card shows as they start, and
+the rest of the credits are skipped; otherwise it shows 20 s before the end. At the end of a song,
+the album's next track plays. Settings → Playback turns this off. The player's previous and next
+buttons (and Shift+P / Shift+N, or the media keys) move through the same order.
+
+The order comes from the server, or, when it can't be reached, from the downloads, and only what
+can play is offered: with no server, the next *downloaded* episode. Moving on from the credits
+counts as watching to the end, so the episode is marked played (on the server, or locally to be
+synced later), even before the server's own 90% mark.
+
 ### Quality
 
 Streams and downloads each have a quality: Original, or a cap from 1080p at 20 Mbps down to 360p
@@ -176,6 +191,8 @@ Repository secrets, the same as Postden's:
 - `src/artwork.rs`: poster fetch and disk cache (Rune has no native HTTP image loader).
 - `src/player/`: one playback API over Rune's `Player` and the Linux GStreamer backend.
 - `src/subtitles.rs`: subtitle tracks, the remembered language, and reading WebVTT/SRT cues.
+- `src/queue.rs`: what plays next (the series or album order, online or from the downloads) and
+  when the *Up next* card shows.
 - `src/updates/`: finding releases on GitHub, versions and tracks, and putting an update in
   place (ported from Postden's `postden-update`); `src/updater.rs`: the update state the UI shows.
 - `scripts/`: `release.py` (versions and tags), `bundle-macos.sh`, `sign-macos.sh`,
@@ -185,8 +202,8 @@ Repository secrets, the same as Postden's:
 ## Keys
 
 In the player: Space or K play/pause, ←/→ back 10 s / forward 30 s, Shift+←/→ or Page Up/Down
-previous/next chapter, ↑/↓ volume, M mute, < / > slower / faster, F full screen, Esc close.
-Elsewhere Esc goes back.
+previous/next chapter, Shift+P / Shift+N previous / next episode or track, ↑/↓ volume, M mute,
+< / > slower / faster, F full screen, Esc close. Elsewhere Esc goes back.
 
 ## Linting and formatting
 
@@ -212,9 +229,9 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
 The live test signs in with Quick Connect (approving the code as an admin), browses, resolves
-stream URLs, reports playback, downloads every movie, and checks offline detection. It also
-fetches, burns in and downloads the subtitles of the sample the script makes with an embedded
-SRT, a PGS track and an external `.srt`.
+stream URLs, reports playback, downloads every movie, checks offline detection, and finds the next
+episode (across seasons) and the next track. It also fetches, burns in and downloads the
+subtitles of the sample the script makes with an embedded SRT, a PGS track and an external `.srt`.
 
 Rune debug builds can be driven headlessly, which is how the UI flows were checked:
 
