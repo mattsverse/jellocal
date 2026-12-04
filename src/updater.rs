@@ -92,6 +92,7 @@ impl Updater {
             }
             Ok(None) => {
                 self.available = None;
+                self.dialog = false;
                 self.phase = Phase::UpToDate;
             }
             Err(error) => {
@@ -211,6 +212,10 @@ mod tests {
         u.phase = Phase::Checking { manual: false };
         u.checked(Ok(Some(available("0.3.0"))));
         assert!(u.dialog, "a newer release opens it");
+
+        u.phase = Phase::Checking { manual: false };
+        u.checked(Ok(None));
+        assert!(!u.dialog, "a release gone from GitHub closes it");
     }
 
     #[test]

@@ -2306,9 +2306,13 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         s.confirm_sign_out = false;
         return true;
     }
-    if s.updater.dialog && s.playing.is_none() && matches!(event.key, Key::Escape) {
-        s.updater.dismiss();
-        return true;
+    if s.updater.dialog && s.playing.is_none() {
+        if matches!(event.key, Key::Escape) {
+            s.updater.dismiss();
+            return true;
+        }
+        // The page's shortcuts (Search, Back) stay off under the dialog; it and Rune get the key.
+        return false;
     }
     if s.menu.is_some() && matches!(event.key, Key::Escape) {
         s.menu = None;
