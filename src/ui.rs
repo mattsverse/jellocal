@@ -1252,6 +1252,7 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     let mut sections = vec![
         item_header(s, &item, Vec::new(), t, scale),
         col()
+            .key("item/children")
             .gap(12.0)
             .child(section(children_heading(&item), t))
             .child(content.w_full().gap(26.0)),
@@ -1333,7 +1334,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 .mt(6.0),
         );
     }
-    below.push(actions.mt(6.0));
+    below.push(actions.key("actions").mt(6.0));
     if let Some(job) = s.jobs.get(&key) {
         below.push(job_progress(job, dark));
     }
@@ -1361,7 +1362,10 @@ fn item_page(s: &App, key: &str, item: &BaseItem, sections: Vec<El>, t: &Theme, 
     } else {
         28.0
     };
+    // Keyed down to each section, so a part arriving late (a tagline, a backdrop, a section in
+    // place of its placeholder) doesn't move the focused control to another element.
     let body = col()
+        .key("item/body")
         .w_full()
         .px(28.0)
         .pt(top)
@@ -1436,13 +1440,19 @@ fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) 
         (w, h) if (w - h).abs() < f32::EPSILON => (260.0, 260.0),
         _ => (240.0, 360.0),
     };
-    let mut info = col().grow(1.0).min_w(0.0).gap(10.0).max_w(760.0).child(
-        text(item.display_title())
-            .font(HERO)
-            .color(t.text)
-            .wrap()
-            .role("heading"),
-    );
+    let mut info = col()
+        .key("item/info")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .max_w(760.0)
+        .child(
+            text(item.display_title())
+                .font(HERO)
+                .color(t.text)
+                .wrap()
+                .role("heading"),
+        );
     if let Some(tagline) = item.tagline() {
         info = info.child(
             text(tagline.to_owned())
@@ -1500,6 +1510,7 @@ fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) 
         info = info.child(skeleton_lines("loading/credits", 3, t).mt(4.0));
     }
     row()
+        .key("item/header")
         .w_full()
         .gap(28.0)
         .items_start()
@@ -1597,7 +1608,13 @@ fn file_section(s: &App, item: &BaseItem, t: &Theme) -> Option<El> {
     } else {
         "Media info"
     };
-    Some(col().gap(12.0).child(section(title, t)).child(body))
+    Some(
+        col()
+            .key("item/file")
+            .gap(12.0)
+            .child(section(title, t))
+            .child(body),
+    )
 }
 
 /// Cast and crew, with their photos, in a row that scrolls sideways.
@@ -1614,7 +1631,13 @@ fn cast_section(s: &App, item: &BaseItem, t: &Theme, scale: f32) -> Option<El> {
     } else {
         return None;
     };
-    Some(col().gap(12.0).child(section("Cast & crew", t)).child(body))
+    Some(
+        col()
+            .key("item/cast")
+            .gap(12.0)
+            .child(section("Cast & crew", t))
+            .child(body),
+    )
 }
 
 /// Someone in the cast or crew: their photo, name and part. (Opening a person's own page is
@@ -1641,11 +1664,15 @@ fn person_card(
         .as_ref()
         .map_or_else(|| person.name.clone(), |c| format!("{}, {c}", person.name));
     let key = format!("person/{index}/{}", person.id);
+    // Nothing to press, but the arrows reach it, so a row of them scrolls into view.
     let mut card = col()
         .key(key.clone())
         .w(w)
         .gap(4.0)
         .label(label)
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring_radius(12.0)
         .child(picture(
             image,
             pending,
@@ -1686,6 +1713,7 @@ fn similar_section(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) 
     };
     Some(
         col()
+            .key("item/similar")
             .gap(12.0)
             .child(section("More like this", t))
             .child(body),

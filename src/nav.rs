@@ -155,19 +155,26 @@ impl Nav {
             .focus
             .as_ref()
             .filter(|_| resized && entry.focus_in_page);
-        let restore = y > 0.0 && reveal.is_none();
-        entry.restoring.set(restore);
-        if restore {
+        // The offset goes back whenever the window is the size it was (at the top too), so a
+        // reveal below moves only a row that scrolls sideways.
+        entry.restoring.set(y > 0.0 && reveal.is_none());
+        if reveal.is_none() {
             tx.scroll_to_instant(key.clone(), 0.0, y);
         }
         match &entry.focus {
             Some(focus) => {
                 tx.focus(focus.clone(), ring);
-                if reveal.is_some() {
+                // Into view, in its row too (a strip that scrolls sideways, whose offset isn't
+                // kept). Rune reveals before it restores offsets, so the page's own offset,
+                // when restored, still wins.
+                if entry.focus_in_page {
                     tx.scroll_into_view(focus.clone());
                 }
             }
-            None if ring => tx.focus(key, true),
+            None if ring => {
+                LANDING.set(true);
+                tx.focus(key, true);
+            }
             None => {}
         }
     }
@@ -197,7 +204,16 @@ pub fn track_scroll(view: El, nav: &Nav) -> El {
         Rc::clone(&nav.window),
         Rc::clone(&entry.restoring),
     );
-    view.on_scroll_offset(move |at: ScrollPos| {
+    view.on_focus_within_change_any(|within, tx: &mut Tx| {
+        if within
+            && LANDING.take()
+            && let Some(key) = tx.focused()
+        {
+            let key = key.to_owned();
+            tx.scroll_into_view(key);
+        }
+    })
+    .on_scroll_offset(move |at: ScrollPos| {
         // A fresh layout at the top before the restore lands; any movement ends the wait, as
         // does a page grown too short to scroll that far (the jump, clamped, goes nowhere).
         if restoring.get() && at.source == ScrollSource::None && at.max[1] + 0.5 >= scroll.get() {
@@ -220,6 +236,9 @@ thread_local! {
     static WITHIN: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The page [`unhandled_arrow`] last tried to land on, finding it had nothing to focus.
     static LANDED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Set while focus is asked to land on a page's first control, which [`track_scroll`]'s
+    /// view then scrolls into view (focusing doesn't, and it may be below a tall header).
+    static LANDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Lets Up and Down leave `control` (keyed `key`, named `label`) for the control above or below,
@@ -311,6 +330,7 @@ pub fn unhandled_arrow(ev: &KeyEvent, tx: &mut Tx, landing: Landing) -> bool {
             }
             _ => {
                 LANDED.set(Some(landing.page.clone()));
+                LANDING.set(true);
                 Some(landing.page)
             }
         }
@@ -402,6 +422,9 @@ mod tests {
         field: rune::TextEdit,
         /// The controls page without the buttons above and below; the cards page without cards.
         bare: bool,
+        /// The cards page as a detail page: a tall header, then a row of cards that scrolls
+        /// sideways.
+        strip: bool,
     }
 
     impl S {
@@ -415,8 +438,25 @@ mod tests {
         cx.press_on_return();
         let nav = s.nav.as_ref();
         let page = nav.map_or(&Page::Home, Nav::page);
+        let card = |i: usize| {
+            el().key(format!("card/{i}"))
+                .size(100.0, 100.0)
+                .focusable(true)
+                .role("button")
+                .label(format!("Card {i}"))
+                .on_press(|s: &mut S| {
+                    s.opened += 1;
+                    s.nav().push(Page::Downloads);
+                })
+        };
         let content = if s.bare {
             col()
+        } else if s.strip && page == &Page::Home {
+            col().w_full().child(el().size(100.0, 400.0)).child(
+                el().w_full()
+                    .scroll_x()
+                    .child(row().gap(10.0).children((0..10).map(card))),
+            )
         } else if page == &Page::Home {
             row()
                 .w_full()
@@ -638,6 +678,33 @@ mod tests {
             (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
             "and the page is scrolled as before: {} vs {scrolled}",
             rt.state.nav().scroll().get()
+        );
+    }
+
+    #[test]
+    fn a_card_in_a_sideways_row_shows_again_after_going_back() {
+        let state = S {
+            strip: true,
+            ..S::default()
+        };
+        let mut rt = run(state, cards);
+        press(&mut rt, Key::Down);
+        let (_, y) = rt.find("card/0").expect("the first card");
+        assert!(
+            (0.0..300.0).contains(&y),
+            "landing below a tall header shows it: {y}"
+        );
+        for _ in 0..6 {
+            press(&mut rt, Key::Right);
+        }
+        assert_eq!(focus(&rt), Some("card/6"), "along the row");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Escape);
+        assert_eq!(focus(&rt), Some("card/6"), "the same card has focus");
+        let (x, y) = rt.find("card/6").expect("the card is shown");
+        assert!(
+            (0.0..450.0).contains(&x) && (0.0..300.0).contains(&y),
+            "and is in view: {x}, {y}"
         );
     }
 
