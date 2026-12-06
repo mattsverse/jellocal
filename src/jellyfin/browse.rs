@@ -91,6 +91,13 @@ impl Library {
         }
     }
 
+    /// Whether it can be narrowed to genres and years (and ratings, where it has them). Only
+    /// libraries listed recursively: `/Items/Filters` looks inside subfolders, so in a library
+    /// listed a folder at a time it would offer values the listing can't match.
+    pub const fn has_lists(self) -> bool {
+        self.item_type().is_some()
+    }
+
     /// Whether it can be narrowed to parental ratings (PG-13, TV-MA...), which only films and
     /// shows have.
     pub const fn has_ratings(self) -> bool {
@@ -264,6 +271,10 @@ impl View {
         {
             self.filters.status = None;
         }
+        if !library.has_lists() {
+            self.filters.genres.clear();
+            self.filters.years.clear();
+        }
         if !library.has_ratings() {
             self.filters.ratings.clear();
         }
@@ -277,6 +288,12 @@ impl View {
             self.sort = sort;
             self.descending = sort.starts_descending();
         }
+    }
+
+    /// Whether what it lists, or their order, changes as things are played: a watched-state
+    /// filter, or the date played.
+    pub fn follows_playback(&self) -> bool {
+        self.filters.status.is_some() || self.sort == Sort::DatePlayed
     }
 
     /// The `/Items` query parameters that sort and filter `library` this way.
@@ -457,7 +474,12 @@ mod tests {
         assert!(music.filters.ratings.is_empty());
         assert_eq!(music.filters.genres.len(), 1, "music has genres");
         assert_eq!(view.clone().fitted(Library::Movies), view);
-        assert_eq!(view.fitted(Library::Shows).filters.status, None);
+        assert_eq!(view.clone().fitted(Library::Shows).filters.status, None);
+        let other = view.fitted(Library::Other);
+        assert!(
+            other.filters.genres.is_empty(),
+            "a library listed a folder at a time has no genre or year lists"
+        );
     }
 
     #[test]

@@ -1389,6 +1389,9 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
                 s.change_view(&target, |v| v.filters.favorites = !v.filters.favorites);
             }),
     );
+    if !library.has_lists() {
+        return finish_filter_menu(menu, parent, filters, k);
+    }
     let options = s.filter_options.get(&parent.id);
     let offered = match options {
         Some(Loadable::Ready(opts)) => opts.clone(),
@@ -1434,6 +1437,11 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
     if let Some(note) = note {
         menu = menu.item(MenuItem::new(note).key("folder/filter/note").disabled(true));
     }
+    finish_filter_menu(menu, parent, filters, k)
+}
+
+/// The filter menu's way to clear its filters, when any are on, and the menu built.
+fn finish_filter_menu(mut menu: KitMenu, parent: &BaseItem, filters: &Filters, k: &Kit) -> El {
     if !filters.is_empty() {
         let target = parent.clone();
         menu = menu.separator().item(

@@ -85,7 +85,9 @@ A library's Sort menu orders it by name, date added, release date, year, communi
 rating, runtime, date played, or at random, either way round; Filter narrows it to unplayed,
 played or in-progress items, favourites, and the genres, years and (for films and shows) parental
 ratings the server lists for it (`/Items/Filters`). Each library offers the ones that suit it:
-music has no watched state, shows nothing to resume. The server sorts and filters (`/Items`), so
+music has no watched state, shows nothing to resume, and a library listed a folder at a time
+(home videos, say) no genre or year lists. One sorted by date played or filtered by watched
+state is listed again after something plays. The server sorts and filters (`/Items`), so
 pages load as before, and a page still on its way from before a change is dropped. Each
 library's choice is remembered per server. Series, seasons, albums and playlists keep their own
 order. Random draws one order when it's picked and pages through it, so nothing repeats.

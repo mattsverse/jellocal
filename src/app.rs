@@ -1483,6 +1483,12 @@ impl App {
         if self.nav.len() > 1 {
             self.nav.pop();
         }
+        // A library listed again since it was left (see `refresh_played_listings`).
+        if let Page::Folder(item) = self.page().clone()
+            && self.folders.get(&item.id).is_none()
+        {
+            self.load_folder(&item);
+        }
         // A page first opened offline gets its details once the server is back.
         let item = match self.page() {
             Page::Detail(item) => item.clone(),
@@ -1494,6 +1500,26 @@ impl App {
         let current = self.details.contains_key(&item.id) && item.is_playable();
         if self.is_online() && !current && !self.details_loading.contains(&item.id) {
             self.load_detail(&item);
+        }
+    }
+
+    /// Lists again the libraries whose view changes as things are played (a watched-state
+    /// filter, or by date played), now that something has: the one on screen at once, the
+    /// others when they're next shown.
+    fn refresh_played_listings(&mut self) {
+        let stale: Vec<String> = self
+            .views
+            .iter()
+            .filter(|(_, view)| view.follows_playback())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &stale {
+            self.folders.forget(id);
+        }
+        if let Page::Folder(item) = self.page().clone()
+            && stale.contains(&item.id)
+        {
+            self.load_folder(&item);
         }
     }
 
@@ -1635,7 +1661,7 @@ impl App {
     /// the first time.
     pub fn toggle_filter_menu(&mut self, library: &BaseItem) {
         self.toggle_menu(Menu::Filter);
-        if self.menu == Some(Menu::Filter) {
+        if self.menu == Some(Menu::Filter) && Library::of(library).is_some_and(Library::has_lists) {
             self.load_filter_options(library);
         }
     }
@@ -2480,6 +2506,8 @@ impl App {
             .map(|(client, choice)| {
                 let id = np.item.id.clone();
                 let mark_played = finished && watched;
+                let handle = self.handle.clone();
+                let generation = self.generation();
                 Box::new(move || {
                     best_effort(
                         "reporting playback stop",
@@ -2494,6 +2522,11 @@ impl App {
                             client.set_user_data(&id, 0.0, true, store::now_secs()),
                         );
                     }
+                    handle.update(move |s, _| {
+                        if s.generation() == generation {
+                            s.refresh_played_listings();
+                        }
+                    });
                 }) as Box<dyn FnOnce() + Send>
             });
         drop(np.player);
