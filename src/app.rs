@@ -2822,6 +2822,10 @@ impl App {
                 return;
             }
             handle.update(move |s, _| {
+                // What was watched here is on the server now, so its listings can say so.
+                if !pushed.is_empty() && s.generation() == generation {
+                    s.refresh_played_listings();
+                }
                 // Only what hasn't changed here since the snapshot (it may be playing again).
                 for (id, was_at) in pushed {
                     let key = DownloadKey::new(&server_id, id);
