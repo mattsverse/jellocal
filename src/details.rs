@@ -166,7 +166,8 @@ pub fn file_info(item: &BaseItem, record: Option<&DownloadRecord>) -> Vec<(&'sta
             .map(|e| e.to_string_lossy().to_uppercase());
         let file: Vec<String> = ext.into_iter().chain([format_bytes(r.size)]).collect();
         rows.push(("File", file.join(" · ")));
-        if r.quality != Quality::Original {
+        // Music keeps its own file whatever the quality (a cap is for video).
+        if r.quality != Quality::Original && !item.is_audio() {
             rows.push(("Quality", format!("Converted to {}", r.quality.label())));
         }
         r.item.media_sources.first()
@@ -456,6 +457,16 @@ mod tests {
             "one track, no re-encoded video: {rows:?}"
         );
         assert_eq!(rows.len(), 3);
+        let song = BaseItem {
+            kind: "Audio".into(),
+            ..item
+        };
+        assert!(
+            file_info(&song, Some(&record))
+                .iter()
+                .all(|r| r.0 != "Quality"),
+            "a song isn't converted to a video quality"
+        );
     }
 
     #[test]
