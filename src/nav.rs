@@ -73,12 +73,6 @@ impl Nav {
         self.stack.push(Entry::new(page));
     }
 
-    /// [`Nav::back`] from a key, so the page comes back with its focus ring showing.
-    pub fn back_by_keys(&mut self) -> bool {
-        self.keys_drove();
-        self.back()
-    }
-
     /// Notes that a key is leaving what shows (the player, a page), so the page that comes back
     /// shows its focus ring, whatever had focus.
     pub fn keys_drove(&self) {

@@ -218,8 +218,12 @@ Repository secrets, the same as Postden's:
 - `src/jellyfin/`: blocking API client, response types, and the per-platform device profile that
   tells the server what we can decode.
 - `src/store.rs`: session, download index, on-disk layout.
-- `src/downloads.rs`: download worker (`.part` file, range resume, poster kept with the media).
-- `src/artwork.rs`: poster fetch and disk cache (Rune has no native HTTP image loader).
+- `src/downloads.rs`: download worker (`.part` file, range resume, poster and backdrop kept with
+  the media).
+- `src/artwork.rs`: artwork fetch and disk cache (posters, backdrops, cast photos; Rune has no
+  native HTTP image loader).
+- `src/details.rs`: what an item's page says (facts, credits, its file, progress); the view is
+  `ui::detail`.
 - `src/player/`: one playback API over Rune's `Player` and the Linux GStreamer backend.
 - `src/subtitles.rs`: subtitle tracks, the remembered language, and reading WebVTT/SRT cues.
 - `src/queue.rs`: what plays next (the series or album order, online or from the downloads) and

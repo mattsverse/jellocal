@@ -1,7 +1,9 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
 use crate::app::{App, Connection, Loadable, Menu, Page, PlayerSection, SignIn};
+use crate::artwork::Art;
 use crate::chapters::{self, SKIPPABLE, SegmentAction};
+use crate::details;
 use crate::downloads::format_bytes;
 use crate::icons;
 use crate::jellyfin::BaseItem;
@@ -447,21 +449,33 @@ fn poster_size(item: &BaseItem) -> (f32, f32) {
 }
 
 fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El {
+    let image = s
+        .poster_path(item)
+        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
+    // Keyed per item and size, as the same poster shows at several sizes.
+    let key = format!("art/{}/{}x{}", item.id, w.round(), h.round());
+    picture(image, s.poster_pending(item), &key, (w, h), &item.name, t)
+}
+
+/// A picture in a rounded frame: it fades in on a layer of its own when it first shows, breathes
+/// while it's on its way (`pending`, or decoding), and is `name`'s initial when there's none.
+fn picture(
+    image: Option<rune::Image>,
+    pending: bool,
+    key: &str,
+    (w, h): (f32, f32),
+    name: &str,
+    t: &Theme,
+) -> El {
     let frame = el()
         .size(w, h)
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(t.card)
         .center();
-    let image = s
-        .poster_path(item)
-        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
-    // The picture on a layer of its own that fades in when it first shows (keyed per item and
-    // size, as the same poster shows at several sizes).
-    let art_key = format!("art/{}/{}x{}", item.id, w.round(), h.round());
     match image {
         Some(img) if img.is_ready() && img.error().is_none() => frame.child(
-            el().key(art_key)
+            el().key(key.to_owned())
                 .absolute(0.0, 0.0)
                 .size(w, h)
                 .pixels_fit(img.pixels(), SurfaceFit::Fill)
@@ -471,7 +485,7 @@ fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El
         // Decoding: the same breath as the loading grid. An invisible layer holds the picture,
         // which is what keeps the image (and its decode) alive until it can fade in.
         Some(img) if !img.is_ready() => frame.sequence(Sequence::new(&PULSE).repeating()).child(
-            el().key(format!("{art_key}/loading"))
+            el().key(format!("{key}/loading"))
                 .absolute(0.0, 0.0)
                 .size(w, h)
                 .opacity(0.0)
@@ -479,11 +493,10 @@ fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El
                 .a11y_hidden(),
         ),
         // Downloading: the same breath, until the file lands and decoding starts.
-        None if s.poster_pending(item) => frame.sequence(Sequence::new(&PULSE).repeating()),
-        // No artwork, it failed, or it can't be fetched offline: the item's initial.
+        None if pending => frame.sequence(Sequence::new(&PULSE).repeating()),
+        // No artwork, it failed, or it can't be fetched offline: the initial.
         _ => {
-            let initial: String = item
-                .name
+            let initial: String = name
                 .chars()
                 .next()
                 .map_or_default(|c| c.to_uppercase().collect());
@@ -570,6 +583,14 @@ fn grid(children: impl IntoIterator<Item = El>) -> El {
     row().w_full().flex_wrap().gap(22.0).children(children)
 }
 
+/// Cards in one row that scrolls sideways (cast, "More like this").
+fn strip(children: impl IntoIterator<Item = El>) -> El {
+    el().w_full()
+        .scroll_x()
+        .scroll_edge_fade(24.0)
+        .child(row().gap(22.0).items_start().children(children))
+}
+
 /// A slow breath for loading placeholders (held still under Reduce Motion).
 static PULSE: [Beat; 3] = [
     Beat::new(0.0).opacity(0.55).easing(Easing::EASE_IN_OUT),
@@ -594,9 +615,23 @@ fn expected_card(parent: &BaseItem) -> (f32, f32) {
 
 /// Placeholder cards shaped like the ones on their way, breathing in a ripple across the grid.
 /// They show only once loading has taken a moment, so a quick load doesn't flash them.
-fn skeleton_grid(key: &str, (width, height): (f32, f32), count: usize, t: &Theme) -> El {
+fn skeleton_grid(key: &str, size: (f32, f32), count: usize, t: &Theme) -> El {
+    loading(grid(skeleton_cards(key, size, count, t)), key)
+}
+
+/// [`skeleton_grid`] in a single row, for a strip of cards still loading.
+fn skeleton_strip(key: &str, size: (f32, f32), count: usize, t: &Theme) -> El {
+    loading(strip(skeleton_cards(key, size, count, t)), key)
+}
+
+fn skeleton_cards(
+    key: &str,
+    (width, height): (f32, f32),
+    count: usize,
+    t: &Theme,
+) -> impl Iterator<Item = El> {
     let block = |w: f32, h: f32| el().size(w, h).radius(6.0).fill(t.card);
-    let cards = (0..count).map(|i| {
+    (0..count).map(move |i| {
         col()
             .key(format!("{key}/{i}"))
             .w(width)
@@ -606,8 +641,13 @@ fn skeleton_grid(key: &str, (width, height): (f32, f32), count: usize, t: &Theme
             .child(el().size(width, height).radius(8.0).fill(t.card))
             .child(block(width * 0.75, 12.0))
             .child(block(width * 0.4, 10.0))
-    });
-    grid(cards)
+    })
+}
+
+/// Placeholders, announced as loading, that fade in after a moment (a quick load never shows
+/// them).
+fn loading(placeholders: El, key: &str) -> El {
+    placeholders
         .key(key.to_owned())
         .role("status")
         .label("Loading")
@@ -622,17 +662,27 @@ fn section(title: &str, t: &Theme) -> El {
         .role("heading")
 }
 
-/// The page showing, in its scroll view, which puts it back where it was left as it appears.
+/// The page showing, in its scroll view.
 fn scroll_page(s: &App, content: El) -> El {
-    let view = col()
-        .key(nav::page_key(s.page()))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .on_mount(|s: &mut App, tx: &mut Tx| s.nav.arrive(tx))
-        .child(content.w_full().padding(28.0).gap(26.0));
-    nav::track_scroll(view, &s.nav)
+    page_view(
+        s,
+        col()
+            .key(nav::page_key(s.page()))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(content.w_full().padding(28.0).gap(26.0)),
+    )
+}
+
+/// The page showing's scroll `view`, which puts the page back where it was left as it appears
+/// and keeps track of its scroll after.
+fn page_view(s: &App, view: El) -> El {
+    nav::track_scroll(
+        view.on_mount(|s: &mut App, tx: &mut Tx| s.nav.arrive(tx)),
+        &s.nav,
+    )
 }
 
 /// "Quick Connect code 1 2 3 4 5 6": spaced so a screen reader reads digits, not a number.
@@ -1193,32 +1243,46 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
             ));
         }
     }
-    scroll_page(s, content)
+    let key = format!("page/folder/{}", parent.id);
+    if !crate::app::has_details_page(parent) {
+        return scroll_page(s, content);
+    }
+    // A series, season, album or artist: a page about it, its list under its own heading.
+    let item = s.best_item(parent);
+    let mut sections = vec![
+        item_header(s, &item, Vec::new(), t, scale),
+        col()
+            .gap(12.0)
+            .child(section(children_heading(&item), t))
+            .child(content.w_full().gap(26.0)),
+    ];
+    sections.extend(cast_section(s, &item, t, scale));
+    sections.extend(similar_section(s, &item, t, dark, scale));
+    item_page(s, &key, &item, sections, t, scale)
 }
 
+/// What a series', season's, album's or artist's list is of.
+fn children_heading(item: &BaseItem) -> &'static str {
+    match item.kind.as_str() {
+        "Series" => "Seasons",
+        "Season" => "Episodes",
+        "MusicAlbum" => "Tracks",
+        "MusicArtist" => "Albums",
+        _ => "Titles",
+    }
+}
+
+/// How tall the backdrop behind the top of an item's page is.
+const BACKDROP_HEIGHT: f32 = 440.0;
+/// A cast or crew member's photo.
+const PERSON_PHOTO: (f32, f32) = (110.0, 165.0);
+const TAGLINE: TextStyle = TextStyle::new(15.0, 500.0).italic();
+
+/// The page of something that plays: its header with Play and Download, its file, its cast, and
+/// what's like it.
 fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     let item = s.best_item(item);
-    let (pw, ph) = match poster_size(&item) {
-        (w, h) if w > h => (360.0, 202.5),
-        (w, h) if (w - h).abs() < f32::EPSILON => (260.0, 260.0),
-        _ => (240.0, 360.0),
-    };
-    let mut meta = Vec::new();
-    if let Some(y) = item.production_year {
-        meta.push(y.to_string());
-    }
-    if let Some(r) = item.runtime_seconds() {
-        meta.push(format_time(r));
-    }
-    let record = s.download_of(&item);
-    if let Some(rec) = record {
-        meta.push(format!("Downloaded · {}", format_bytes(rec.size)));
-    }
-
-    let resume = record
-        .map(|r| r.position)
-        .filter(|p| *p > 0.0)
-        .or_else(|| item.resume_seconds());
+    let resume = details::resume_position(&item, s.playable_download(&item));
     let play_label = resume.map_or_else(
         || "Play".to_owned(),
         |p| format!("Resume from {}", format_time(p)),
@@ -1231,7 +1295,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         || (s.is_online() && s.is_active_server(&item));
     // Streams open only from the server in use: another's copy of the item isn't starting.
     let opening = s.opening.as_deref() == Some(item.id.as_str()) && s.is_active_server(&item);
-    let mut actions = row().gap(10.0).items_center();
+    let mut actions = row().gap(10.0).items_center().flex_wrap();
     if opening {
         actions = actions.child(waiting("Starting…", t, dark));
     } else if available {
@@ -1257,31 +1321,11 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     }
     actions = actions.child(download_control(s, &item, t, dark));
 
-    let mut info = col().grow(1.0).min_w(0.0).gap(10.0).max_w(720.0).child(
-        text(item.display_title())
-            .font(HERO)
-            .color(t.text)
-            .wrap()
-            .role("heading"),
-    );
-    if let Some(sub) = item
-        .series_name
-        .clone()
-        .or_else(|| item.album_artist.clone())
-    {
-        info = info.child(text(sub).font(type_::TITLE).color(t.text_secondary));
-    }
-    if !meta.is_empty() {
-        info = info.child(
-            text(meta.join("  ·  "))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
-    }
+    let mut below = Vec::new();
     // Why it can't play, on its own line: wrapped to the column, beside nothing it could push
     // out of the window.
     if !opening && !available {
-        info = info.child(
+        below.push(
             text(s.unavailable_reason(&item))
                 .font(type_::BODY)
                 .color(t.text_secondary)
@@ -1289,10 +1333,157 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 .mt(6.0),
         );
     }
-    info = info.child(actions.mt(6.0));
-    if let Some(job) = s.jobs.get(&s.key_of(&item)) {
-        info = info.child(job_progress(job, dark));
+    below.push(actions.mt(6.0));
+    if let Some(job) = s.jobs.get(&key) {
+        below.push(job_progress(job, dark));
     }
+
+    let mut sections = vec![item_header(s, &item, below, t, scale)];
+    sections.extend(file_section(s, &item, t));
+    sections.extend(cast_section(s, &item, t, scale));
+    sections.extend(similar_section(s, &item, t, dark, scale));
+    item_page(
+        s,
+        &format!("page/detail/{}", item.id),
+        &item,
+        sections,
+        t,
+        scale,
+    )
+}
+
+/// An item's page: its backdrop behind the top, edge to edge, under `sections`.
+fn item_page(s: &App, key: &str, item: &BaseItem, sections: Vec<El>, t: &Theme, scale: f32) -> El {
+    let backdrop = backdrop(s, item, t, scale);
+    // With a backdrop, the header starts partway down it, over the scrim.
+    let top = if backdrop.is_some() {
+        BACKDROP_HEIGHT * 0.42
+    } else {
+        28.0
+    };
+    let body = col()
+        .w_full()
+        .px(28.0)
+        .pt(top)
+        .pb(28.0)
+        .gap(32.0)
+        .children(sections);
+    page_view(
+        s,
+        col()
+            .key(key.to_owned())
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().children(backdrop).child(body)),
+    )
+}
+
+/// `item`'s backdrop (or its series'), fading into the page below. `None` when it has none, or
+/// it isn't cached and can't be fetched: the page starts at the top then.
+fn backdrop(s: &App, item: &BaseItem, t: &Theme, scale: f32) -> Option<El> {
+    let (owner, tag) = item.backdrop()?;
+    let art = Art::backdrop(owner, tag);
+    let path = s.art_path(item, art);
+    if path.is_none() && !s.art_pending(item, art) {
+        return None;
+    }
+    let image = path.and_then(|p| s.images.as_ref().map(|c| c.file(p, 1600.0, scale)));
+    if image.as_ref().is_some_and(|i| i.error().is_some()) {
+        return None;
+    }
+    let key = format!("backdrop/{owner}/{tag}");
+    let layer = || {
+        el().absolute(0.0, 0.0)
+            .w_full()
+            .h(BACKDROP_HEIGHT)
+            .a11y_hidden()
+    };
+    let mut band = layer().key(key.clone());
+    // On its way, the space is kept, so the header doesn't jump down when it lands.
+    if let Some(img) = image {
+        band = band.child(if img.is_ready() {
+            layer()
+                .key(format!("{key}/image"))
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                .transition(Transition::opacity())
+        } else {
+            // Holds the image (and its decode) until it can fade in.
+            layer()
+                .key(format!("{key}/loading"))
+                .opacity(0.0)
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+        });
+    }
+    // A scrim from the page's colour, so the title and the text under it read over any picture.
+    let scrim = [
+        (0.0, t.bg.alpha(0.25)),
+        (0.35, t.bg.alpha(0.45)),
+        (0.7, t.bg.alpha(0.85)),
+        (1.0, t.bg),
+    ];
+    Some(band.child(layer().linear_gradient(std::f32::consts::PI, scrim)))
+}
+
+/// The top of an item's page: poster, title, tagline, facts, where the user is in it, `below`
+/// (actions), the overview and credits.
+fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) -> El {
+    // Where it's at and when it would end, as playing it starts: from the download it plays.
+    let plays_from = s.playable_download(item);
+    let (pw, ph) = match poster_size(item) {
+        (w, h) if w > h => (360.0, 202.5),
+        (w, h) if (w - h).abs() < f32::EPSILON => (260.0, 260.0),
+        _ => (240.0, 360.0),
+    };
+    let mut info = col().grow(1.0).min_w(0.0).gap(10.0).max_w(760.0).child(
+        text(item.display_title())
+            .font(HERO)
+            .color(t.text)
+            .wrap()
+            .role("heading"),
+    );
+    if let Some(tagline) = item.tagline() {
+        info = info.child(
+            text(tagline.to_owned())
+                .font(TAGLINE)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    if let Some(sub) = item
+        .series_name
+        .clone()
+        .or_else(|| item.album_artist.clone())
+    {
+        info = info.child(text(sub).font(type_::TITLE).color(t.text_secondary));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let mut facts = details::facts_line(item, plays_from, now);
+    if let Some(rec) = s.download_of(item) {
+        facts.push(format!("Downloaded · {}", format_bytes(rec.size)));
+    }
+    // Each fact on its own, so a narrow window wraps the line between them.
+    let mut line = row().w_full().gap(12.0).items_center().flex_wrap();
+    if let Some(rating) = item.official_rating.as_deref().filter(|r| !r.is_empty()) {
+        line = line.child(badge(rating, t));
+    }
+    let last = facts.len().saturating_sub(1);
+    line = line.children(facts.into_iter().enumerate().map(|(n, fact)| {
+        let fact = if n < last {
+            format!("{fact}  ·")
+        } else {
+            fact
+        };
+        text(fact).font(type_::LABEL).color(t.text_secondary)
+    }));
+    info = info.child(line);
+    if let Some(progress) = details::progress(item, plays_from) {
+        info = info.child(progress_line(&progress, t));
+    }
+    info = info.children(below);
     if let Some(o) = item.overview.as_deref().filter(|o| !o.is_empty()) {
         info = info.child(
             text(o.to_owned())
@@ -1302,12 +1493,203 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 .mt(8.0),
         );
     }
-    let content = row()
+    let credits = details::credits(item);
+    if !credits.is_empty() {
+        info = info.child(facts_table("credits", &credits, t).mt(4.0));
+    } else if s.details_pending(item) {
+        info = info.child(skeleton_lines("loading/credits", 3, t).mt(4.0));
+    }
+    row()
+        .w_full()
         .gap(28.0)
         .items_start()
-        .child(poster(s, &item, pw, ph, scale, t))
-        .child(info);
-    scroll_page(s, col().child(content))
+        .child(poster(s, item, pw, ph, scale, t))
+        .child(info)
+}
+
+/// The age rating, in a small outlined box.
+fn badge(label: &str, t: &Theme) -> El {
+    el().px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .border(1.0, t.text_secondary)
+        .label(format!("Rated {label}"))
+        .child(
+            text(label.to_owned())
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+}
+
+/// "1h 7m left" with a bar showing how far in, or "Watched".
+fn progress_line(progress: &details::Progress, t: &Theme) -> El {
+    let mut line = row().gap(10.0).items_center();
+    if let Some(fraction) = progress.fraction {
+        line = line.child(
+            el().w(160.0)
+                .h(4.0)
+                .radius(2.0)
+                .fill(t.control_track)
+                .a11y_hidden()
+                .child(el().w_frac(fraction).h_full().radius(2.0).fill(t.text)),
+        );
+    }
+    line.child(
+        text(progress.label.clone())
+            .font(type_::LABEL)
+            .color(t.text_secondary),
+    )
+}
+
+/// Rows of a heading and its value, the headings in a column of their own.
+fn facts_table(key: &str, rows: &[(&'static str, String)], t: &Theme) -> El {
+    col()
+        .key(key.to_owned())
+        .gap(6.0)
+        .children(rows.iter().map(|(heading, value)| {
+            row()
+                .w_full()
+                .gap(16.0)
+                .items_start()
+                .child(
+                    text((*heading).to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .w(110.0),
+                )
+                .child(
+                    text(value.clone())
+                        .font(type_::BODY)
+                        .color(t.text)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+        }))
+}
+
+/// Lines of placeholder text, breathing, while details load.
+fn skeleton_lines(key: &str, count: usize, t: &Theme) -> El {
+    let lines = (0..count).map(|i| {
+        el().key(format!("{key}/{i}"))
+            .size(if i % 2 == 0 { 320.0 } else { 240.0 }, 12.0)
+            .radius(6.0)
+            .fill(t.card)
+            .a11y_hidden()
+            .sequence(Sequence::new(&PULSE).repeating().delay(i as f64 * 0.09))
+    });
+    loading(col().gap(10.0).children(lines), key)
+}
+
+/// What its file holds (the download's, when there is one).
+fn file_section(s: &App, item: &BaseItem, t: &Theme) -> Option<El> {
+    let record = s.download_of(item);
+    let rows = details::file_info(item, record);
+    let body = if !rows.is_empty() {
+        facts_table("file", &rows, t)
+    } else if s.details_pending(item) {
+        skeleton_lines("loading/file", 3, t)
+    } else {
+        return None;
+    };
+    let title = if record.is_some() {
+        "Downloaded file"
+    } else {
+        "Media info"
+    };
+    Some(col().gap(12.0).child(section(title, t)).child(body))
+}
+
+/// Cast and crew, with their photos, in a row that scrolls sideways.
+fn cast_section(s: &App, item: &BaseItem, t: &Theme, scale: f32) -> Option<El> {
+    let body = if !item.people.is_empty() {
+        strip(
+            item.people
+                .iter()
+                .enumerate()
+                .map(|(n, p)| person_card(s, item, n, p, t, scale)),
+        )
+    } else if s.details_pending(item) {
+        skeleton_strip("loading/cast", PERSON_PHOTO, 8, t)
+    } else {
+        return None;
+    };
+    Some(col().gap(12.0).child(section("Cast & crew", t)).child(body))
+}
+
+/// Someone in the cast or crew: their photo, name and part. (Opening a person's own page is
+/// left for later.)
+fn person_card(
+    s: &App,
+    owner: &BaseItem,
+    index: usize,
+    person: &crate::jellyfin::Person,
+    t: &Theme,
+    scale: f32,
+) -> El {
+    let (w, h) = PERSON_PHOTO;
+    let art = person
+        .primary_image_tag
+        .as_deref()
+        .map(|tag| Art::primary(&person.id, tag));
+    let image = art
+        .and_then(|a| s.art_path(owner, a))
+        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
+    let pending = art.is_some_and(|a| s.art_pending(owner, a));
+    let credit = person.credit();
+    let label = credit
+        .as_ref()
+        .map_or_else(|| person.name.clone(), |c| format!("{}, {c}", person.name));
+    let key = format!("person/{index}/{}", person.id);
+    let mut card = col()
+        .key(key.clone())
+        .w(w)
+        .gap(4.0)
+        .label(label)
+        .child(picture(
+            image,
+            pending,
+            &format!("{key}/photo"),
+            (w, h),
+            &person.name,
+            t,
+        ))
+        .child(
+            text(person.name.clone())
+                .font(type_::TITLE)
+                .color(t.text)
+                .truncate()
+                .w(w)
+                .mt(2.0),
+        );
+    if let Some(credit) = credit {
+        card = card.child(
+            text(credit)
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .truncate()
+                .w(w),
+        );
+    }
+    card
+}
+
+/// "More like this": titles the server finds similar, while it's online.
+fn similar_section(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> Option<El> {
+    let body = match s.similar_to(item)? {
+        Loadable::Loading => skeleton_strip("loading/similar", (160.0, 240.0), 8, t),
+        Loadable::Ready(items) if !items.is_empty() => {
+            strip(items.iter().map(|i| card(s, i, scale, t, dark)))
+        }
+        // None, or it couldn't be asked: the page is complete without it.
+        Loadable::Ready(_) | Loadable::Failed(_) => return None,
+    };
+    Some(
+        col()
+            .gap(12.0)
+            .child(section("More like this", t))
+            .child(body),
+    )
 }
 
 fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
@@ -2717,7 +3099,9 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ if back && matches!(s.sign_in, SignIn::Code { .. }) => s.cancel_quick_connect(),
         _ if back && s.adding_server => s.cancel_add_server(),
         _ if back && s.nav.len() > 1 => {
-            s.nav.back_by_keys();
+            // Through the app, which also fetches details the page is missing.
+            s.nav.keys_drove();
+            s.back();
         }
         _ => return nav::unhandled_arrow(event, tx, landing(s)),
     }
