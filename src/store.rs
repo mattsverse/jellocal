@@ -20,7 +20,10 @@ const CREDENTIAL_SERVICE: &str = "jellocal";
 
 /// The schema, one migration per file, in order. Append only: a migration that has shipped
 /// never changes.
-const MIGRATION_LIST: &[M<'static>] = &[M::up(include_str!("../migrations/0001_init.sql"))];
+const MIGRATION_LIST: &[M<'static>] = &[
+    M::up(include_str!("../migrations/0001_init.sql")),
+    M::up(include_str!("../migrations/0002_library_views.sql")),
+];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATION_LIST);
 
 #[derive(Clone, Debug)]
@@ -213,6 +216,38 @@ impl Store {
         self.conn.execute(
             "UPDATE app_state SET settings = ?1 WHERE id = 1",
             [to_json(settings)?],
+        )?;
+        Ok(())
+    }
+
+    /// How `library` on `server_id` was last sorted and filtered; `None` when it never was, or
+    /// was saved in a shape this version can't read.
+    pub fn library_view(
+        &self,
+        server_id: &str,
+        library_id: &str,
+    ) -> rusqlite::Result<Option<crate::jellyfin::browse::View>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT view FROM library_views WHERE server_id = ?1 AND library_id = ?2",
+                [server_id, library_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    pub fn save_library_view(
+        &self,
+        server_id: &str,
+        library_id: &str,
+        view: &crate::jellyfin::browse::View,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO library_views (server_id, library_id, view)
+             VALUES (?1, ?2, ?3)",
+            params![server_id, library_id, to_json(view)?],
         )?;
         Ok(())
     }
@@ -949,6 +984,33 @@ mod tests {
     #[test]
     fn the_migrations_are_valid() {
         MIGRATIONS.validate().unwrap();
+    }
+
+    #[test]
+    fn a_library_view_is_kept_per_server() {
+        use crate::jellyfin::browse::{Sort, View};
+        let (_dir, paths, store) = temp();
+        store.save_session(&session("one", "u")).unwrap();
+        store.save_session(&session("two", "u")).unwrap();
+        assert_eq!(store.library_view("one", "lib").unwrap(), None);
+        let mut view = View::default();
+        view.choose_sort(Sort::DateAdded);
+        view.filters.genres.insert("Drama".into());
+        store.save_library_view("one", "lib", &view).unwrap();
+        drop(store);
+        let store = Store::open(&paths).unwrap();
+        assert_eq!(
+            store.library_view("one", "lib").unwrap(),
+            Some(view.clone())
+        );
+        assert_eq!(
+            store.library_view("two", "lib").unwrap(),
+            None,
+            "the same id on another server is another library"
+        );
+        view.descending = false;
+        store.save_library_view("one", "lib", &view).unwrap();
+        assert_eq!(store.library_view("one", "lib").unwrap(), Some(view));
     }
 
     #[test]

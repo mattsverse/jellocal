@@ -1,6 +1,7 @@
 //! A small blocking Jellyfin client. Every call runs off the UI thread.
 
 pub mod audio;
+pub mod browse;
 pub mod profile;
 pub mod quality;
 pub mod types;
@@ -59,6 +60,23 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// The audio bitrate an original-quality conversion is re-encoded at when its audio can't be
 /// copied (Opus or DTS into MP4, say).
 const ORIGINAL_AUDIO_BITRATE: u32 = 320_000;
+
+/// The most an answer is read to: ureq's default, and enough for every item of a big library
+/// when that's what's asked for.
+const DEFAULT_ANSWER_LIMIT: u64 = 10 * 1024 * 1024;
+const WHOLE_LIBRARY_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// What a card shows of an item, asked for with each listing.
+const CARD_FIELDS: [(&str, &str); 3] = [
+    ("fields", "Overview,PrimaryImageAspectRatio"),
+    ("enableImageTypes", LISTED_IMAGES),
+    ("imageTypeLimit", "1"),
+];
+
+/// Query pairs with owned values, as [`Client::get`] takes them.
+fn borrowed<'a>(pairs: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> {
+    pairs.iter().map(|(k, v)| (*k, v.as_str())).collect()
+}
 
 /// `key=value&...` with each value percent-encoded.
 /// The images a listing asks about: posters, and backdrops for the page an item opens to. Jellyfin
@@ -221,6 +239,16 @@ impl Client {
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> ApiResult<T> {
+        self.get_up_to(path, query, DEFAULT_ANSWER_LIMIT)
+    }
+
+    /// [`Self::get`], for an answer of up to `limit` bytes.
+    fn get_up_to<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        limit: u64,
+    ) -> ApiResult<T> {
         let mut req = self
             .agent
             .get(self.url(path))
@@ -229,7 +257,13 @@ impl Client {
         for (k, v) in query {
             req = req.query(*k, *v);
         }
-        decode(req.call()?.body_mut().read_json::<serde_json::Value>()?)
+        decode(
+            req.call()?
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_json::<serde_json::Value>()?,
+        )
     }
 
     fn post<T: DeserializeOwned>(
@@ -365,61 +399,98 @@ impl Client {
 
     /// The children of `parent`, shaped by what it is: a library root lists its movies, series or
     /// albums recursively (as Jellyfin's own clients do), a series its seasons, a season its
-    /// episodes, an album its tracks, and anything else its direct children.
+    /// episodes, an album its tracks, and anything else its direct children. Series, seasons,
+    /// albums and playlists keep their own order; a library is sorted and filtered by `view`,
+    /// and other folders by name.
     pub fn children(
         &self,
         parent: &BaseItem,
+        view: &browse::View,
         start: usize,
         limit: usize,
     ) -> ApiResult<ItemsResult> {
+        let mut q = self.listing(parent, view)?;
+        q.extend([
+            ("startIndex", start.to_string()),
+            ("limit", limit.to_string()),
+        ]);
+        q.extend(CARD_FIELDS.map(|(k, v)| (k, v.to_owned())));
+        self.get("/Items", &borrowed(&q))
+    }
+
+    /// The ids of everything `library` lists with `view`'s filters, in a random order the server
+    /// draws once, so a random listing pages through one order instead of drawing afresh (and
+    /// repeating itself) for each page.
+    pub fn shuffled_ids(&self, library: &BaseItem, view: &browse::View) -> ApiResult<Vec<String>> {
+        let mut q = self.listing(library, view)?;
+        q.extend([
+            ("enableImages", "false".to_owned()),
+            ("enableUserData", "false".to_owned()),
+        ]);
+        // Every item in the library, a few hundred bytes each: more than most answers.
+        let res: ItemsResult = self.get_up_to("/Items", &borrowed(&q), WHOLE_LIBRARY_LIMIT)?;
+        Ok(res.items.into_iter().map(|i| i.id).collect())
+    }
+
+    /// `ids`' items for cards, in the order given; one that's gone since is left out.
+    pub fn items_in_order(&self, ids: &[String]) -> ApiResult<Vec<BaseItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let user = self.user_id()?;
-        let start_s = start.to_string();
-        let limit_s = limit.to_string();
-        let mut q: Vec<(&str, &str)> = vec![
-            ("userId", user),
-            ("startIndex", &start_s),
-            ("limit", &limit_s),
-            ("fields", "Overview,PrimaryImageAspectRatio"),
-            ("enableImageTypes", LISTED_IMAGES),
-            ("imageTypeLimit", "1"),
-        ];
+        let joined = ids.join(",");
+        let mut q = vec![("userId", user), ("ids", joined.as_str())];
+        q.extend(CARD_FIELDS);
+        let res: ItemsResult = self.get("/Items", &q)?;
+        let mut items = res.items;
+        items.sort_by_key(|i| ids.iter().position(|id| *id == i.id));
+        Ok(items)
+    }
+
+    /// What lists `parent`'s children (see [`Self::children`]), without paging.
+    fn listing(
+        &self,
+        parent: &BaseItem,
+        view: &browse::View,
+    ) -> ApiResult<Vec<(&'static str, String)>> {
+        let mut q = vec![("userId", self.user_id()?.to_owned())];
         let ordered = matches!(
             parent.kind.as_str(),
             "Series" | "Season" | "MusicAlbum" | "Playlist"
         );
-        q.push((
-            "sortBy",
-            if ordered {
-                "ParentIndexNumber,IndexNumber,SortName"
-            } else {
-                "SortName"
-            },
-        ));
-        let parent_id = parent.id.clone();
-        match (parent.kind.as_str(), parent.collection_type.as_deref()) {
-            ("MusicArtist", _) => {
-                q.push(("artistIds", &parent_id));
-                q.push(("includeItemTypes", "MusicAlbum"));
-                q.push(("recursive", "true"));
-            }
-            (_, Some("movies")) => {
-                q.push(("parentId", &parent_id));
-                q.push(("includeItemTypes", "Movie"));
-                q.push(("recursive", "true"));
-            }
-            (_, Some("tvshows")) => {
-                q.push(("parentId", &parent_id));
-                q.push(("includeItemTypes", "Series"));
-                q.push(("recursive", "true"));
-            }
-            (_, Some("music")) => {
-                q.push(("parentId", &parent_id));
-                q.push(("includeItemTypes", "MusicAlbum"));
-                q.push(("recursive", "true"));
-            }
-            _ => q.push(("parentId", &parent_id)),
+        let library = browse::Library::of(parent);
+        if ordered {
+            q.push((
+                "sortBy",
+                "ParentIndexNumber,IndexNumber,SortName".to_owned(),
+            ));
+        } else if let Some(library) = library {
+            q.extend(view.params(library));
+        } else {
+            q.push(("sortBy", "SortName".to_owned()));
         }
-        self.get("/Items", &q)
+        if parent.kind == "MusicArtist" {
+            q.push(("artistIds", parent.id.clone()));
+            q.push(("includeItemTypes", "MusicAlbum".to_owned()));
+            q.push(("recursive", "true".to_owned()));
+        } else {
+            q.push(("parentId", parent.id.clone()));
+            if let Some(kind) = library.and_then(browse::Library::item_type) {
+                q.push(("includeItemTypes", kind.to_owned()));
+                q.push(("recursive", "true".to_owned()));
+            }
+        }
+        Ok(q)
+    }
+
+    /// The genres, years and parental ratings of what `library` lists, to filter it by.
+    pub fn filter_options(&self, library: &BaseItem) -> ApiResult<browse::FilterOptions> {
+        let user = self.user_id()?;
+        let mut q: Vec<(&str, &str)> = vec![("userId", user), ("parentId", &library.id)];
+        if let Some(kind) = browse::Library::of(library).and_then(browse::Library::item_type) {
+            q.push(("includeItemTypes", kind));
+        }
+        self.get("/Items/Filters", &q)
     }
 
     /// Titles across every library whose name matches `term`: films, shows, episodes, albums,

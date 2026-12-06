@@ -7,6 +7,7 @@
 //! The server needs at least one movie library. `scripts/test-server.sh` sets one up in Docker.
 
 use crate::downloads::{self, Event};
+use crate::jellyfin::browse::{Filters, Sort, Status, View};
 use crate::jellyfin::{ApiError, BaseItem, Client, Quality};
 use crate::store::{Paths, Session, Store};
 use std::sync::Mutex;
@@ -64,7 +65,7 @@ fn find_movies(client: &Client) -> Vec<BaseItem> {
         .iter()
         .find(|v| v.collection_type.as_deref() == Some("movies"))
         .expect("a movies library");
-    let res = client.children(movies, 0, 50).unwrap();
+    let res = client.children(movies, &View::default(), 0, 50).unwrap();
     assert_eq!(res.items.len(), res.total_record_count);
     res.items
 }
@@ -573,7 +574,10 @@ fn library(client: &Client, collection_type: &str) -> Vec<BaseItem> {
         .iter()
         .find(|v| v.collection_type.as_deref() == Some(collection_type))
         .unwrap_or_else(|| panic!("a {collection_type} library"));
-    client.children(view, 0, 50).unwrap().items
+    client
+        .children(view, &View::default(), 0, 50)
+        .unwrap()
+        .items
 }
 
 /// What plays next runs through a series across its seasons and through an album; leaving an
@@ -592,12 +596,18 @@ fn next_episode_and_track() {
         .into_iter()
         .find(|s| s.kind == "Series")
         .expect("the test show");
-    let season_one = client.children(&show, 0, 10).unwrap().items;
+    let season_one = client
+        .children(&show, &View::default(), 0, 10)
+        .unwrap()
+        .items;
     let season_one = season_one
         .iter()
         .find(|s| s.index_number == Some(1))
         .expect("season 1");
-    let episodes = client.children(season_one, 0, 10).unwrap().items;
+    let episodes = client
+        .children(season_one, &View::default(), 0, 10)
+        .unwrap()
+        .items;
     let last_of_season = episodes
         .iter()
         .find(|e| e.index_number == Some(2))
@@ -667,7 +677,10 @@ fn next_episode_and_track() {
         .into_iter()
         .find(|a| a.name == "Test Album")
         .expect("the test album");
-    let tracks = client.children(&album, 0, 10).unwrap().items;
+    let tracks = client
+        .children(&album, &View::default(), 0, 10)
+        .unwrap()
+        .items;
     let first = tracks
         .iter()
         .find(|t| t.index_number == Some(1))
@@ -682,6 +695,112 @@ fn next_episode_and_track() {
     assert_eq!(names, ["First", "Second", "Third"]);
     let (_, next) = crate::queue::adjacent(&sequence, &first.id, |_| true);
     assert_eq!(next.map(|t| t.name.as_str()), Some("Second"));
+
+    client.logout().unwrap();
+}
+
+/// A library sorts and filters on the server, and pages through the result. Skipped unless the
+/// test server is configured (see the top of this file).
+#[test]
+fn sorts_and_filters_a_library() {
+    let Some((server, admin)) = env() else {
+        eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
+        return;
+    };
+    let client = quick_connect(&server, &admin);
+    let views = client.views().unwrap();
+    let movies = views
+        .iter()
+        .find(|v| v.collection_type.as_deref() == Some("movies"))
+        .expect("a movies library");
+    let list = |view: &View, start, limit| client.children(movies, view, start, limit).unwrap();
+    let names = |items: &[BaseItem]| items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+
+    let by_name = list(&View::default(), 0, 50).items;
+    let mut descending = View {
+        descending: true,
+        ..View::default()
+    };
+    let mut reversed = names(&list(&descending, 0, 50).items);
+    reversed.reverse();
+    assert_eq!(reversed, names(&by_name), "Z to A is A to Z backwards");
+
+    descending.choose_sort(Sort::Year);
+    let newest = list(&descending, 0, 50).items;
+    let years: Vec<_> = newest.iter().map(|m| m.production_year).collect();
+    assert!(years.is_sorted_by(|a, b| a >= b), "newest first: {years:?}");
+
+    // Paging a filtered list goes on where the first page stopped.
+    let options = client.filter_options(movies).unwrap();
+    let year = *options.years.iter().max().expect("the movies have years");
+    let filtered = View {
+        filters: Filters {
+            years: [year].into(),
+            ..Filters::default()
+        },
+        ..View::default()
+    };
+    let all = list(&filtered, 0, 50);
+    assert!(all.total_record_count >= 1);
+    assert!(all.items.iter().all(|m| m.production_year == Some(year)));
+    let mut paged = list(&filtered, 0, 1).items;
+    paged.extend(list(&filtered, 1, 50).items);
+    assert_eq!(names(&paged), names(&all.items));
+
+    // A random order is drawn once, and its pages, asked for by id, cover every item once.
+    let random = View {
+        sort: Sort::Random,
+        ..View::default()
+    };
+    let order = client.shuffled_ids(movies, &random).unwrap();
+    let mut seen = Vec::new();
+    for chunk in order.chunks(2) {
+        let page = client.items_in_order(chunk).unwrap();
+        let ids: Vec<_> = page.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids, chunk, "a page keeps the order drawn");
+        seen.extend(ids);
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), by_name.len(), "every movie once: {seen:?}");
+
+    // Shows sort by when an episode was last played.
+    let shows = views
+        .iter()
+        .find(|v| v.collection_type.as_deref() == Some("tvshows"))
+        .expect("a shows library");
+    let mut played = View::default();
+    played.choose_sort(Sort::DatePlayed);
+    assert!(client.children(shows, &played, 0, 50).is_ok());
+
+    // Nothing is unplayed and played at once; an empty answer is a list, not an error.
+    let unplayed = View {
+        filters: Filters {
+            status: Some(Status::Unplayed),
+            ..Filters::default()
+        },
+        ..View::default()
+    };
+    let unplayed = list(&unplayed, 0, 50).total_record_count;
+    let played = View {
+        filters: Filters {
+            status: Some(Status::Played),
+            ..Filters::default()
+        },
+        ..View::default()
+    };
+    let played = list(&played, 0, 50).total_record_count;
+    assert_eq!(unplayed + played, by_name.len());
+    let nothing = View {
+        filters: Filters {
+            genres: ["No Such Genre".to_owned()].into(),
+            ..Filters::default()
+        },
+        ..View::default()
+    };
+    let nothing = list(&nothing, 0, 50);
+    assert_eq!((nothing.items.len(), nothing.total_record_count), (0, 0));
 
     client.logout().unwrap();
 }

@@ -8,6 +8,7 @@ mod artwork;
 mod chapters;
 mod details;
 mod downloads;
+mod folders;
 mod gamepad;
 mod icons;
 mod jellyfin;
