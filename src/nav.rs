@@ -134,6 +134,19 @@ impl Nav {
         self.note_focus_moved(tx);
     }
 
+    /// [`Nav::note_focus`] for focus a key moved: a move to another control replaces one
+    /// [`Nav::remember`] pinned, while focus handed back to that very control (its menu closing)
+    /// keeps it pinned.
+    pub fn note_focus_by_keys(&mut self, tx: &Tx) {
+        let back_to_pinned = self
+            .stack
+            .last()
+            .is_some_and(|e| e.pinned.get() && e.focus.as_deref() == tx.focused());
+        if !back_to_pinned {
+            self.note_focus(tx);
+        }
+    }
+
     /// [`Nav::note_focus`] as focus moves by itself (a control taking it), which leaves one
     /// [`Nav::remember`] pinned in place.
     pub fn note_focus_moved(&mut self, tx: &Tx) {

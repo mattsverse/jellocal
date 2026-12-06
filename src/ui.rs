@@ -1338,7 +1338,11 @@ fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) ->
 /// Notes where focus is as a library's toolbar takes it: while the library is listed, its page
 /// mounts afresh once the list is there and puts focus back where it was noted.
 fn note_when_focused(s: &mut App, focused: bool, tx: &mut Tx) {
-    if focused {
+    // A key that moved it here (Tab, an arrow) is the user's choice, which replaces a button
+    // remembered while the list changes; focus landing by itself (a menu closing) doesn't.
+    if focused && tx.by_keys() {
+        s.nav.note_focus_by_keys(tx);
+    } else if focused {
         s.nav.note_focus_moved(tx);
     }
 }
@@ -1400,7 +1404,10 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
         .build(k)
         .key("folder/sort")
         .on_focus_change(note_when_focused)
-        .on_press(|s: &mut App| s.toggle_menu(Menu::Sort));
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx);
+            s.toggle_menu(Menu::Sort);
+        });
     let mut menu = KitMenu::new("folder/sort-menu")
         .label("Sort by")
         .trigger(trigger)
@@ -1457,7 +1464,10 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
         .build(k)
         .key("folder/filter")
         .on_focus_change(note_when_focused)
-        .on_press(move |s: &mut App| s.toggle_filter_menu(&target));
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx);
+            s.toggle_filter_menu(&target);
+        });
     let section = |name: &str, value: String, which: FilterSection, entries: Vec<MenuEntry>| {
         MenuItem::new(name)
             .key(format!("folder/filter/{}", name.to_lowercase()))
