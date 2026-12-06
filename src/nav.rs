@@ -19,9 +19,6 @@ pub struct Nav {
     window: Rc<Cell<(f32, f32)>>,
     /// Whether a key went back (when nothing had focus to show the keyboard was driving).
     by_keys: Cell<bool>,
-    /// The page that was listed afresh (a library after playback) since it was left, whose
-    /// rows may have moved.
-    relisted: RefCell<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -38,6 +35,9 @@ struct Entry {
     /// Set while the page, shown again, waits for its scroll to be put back: until then its
     /// scroll view, laid out afresh at the top, says nothing about where it was left.
     restoring: Rc<Cell<bool>>,
+    /// Whether the page was listed afresh (a library after playback, or sorted another way)
+    /// since it was left, so its rows may have moved.
+    relisted: Cell<bool>,
 }
 
 impl Entry {
@@ -49,6 +49,7 @@ impl Entry {
             scroll: Rc::new(Cell::new(0.0)),
             window: Rc::new(Cell::new((0.0, 0.0))),
             restoring: Rc::new(Cell::new(false)),
+            relisted: Cell::new(false),
         }
     }
 }
@@ -59,7 +60,6 @@ impl Nav {
             stack: vec![Entry::new(page)],
             window: Rc::new(Cell::new((0.0, 0.0))),
             by_keys: Cell::new(false),
-            relisted: RefCell::new(None),
         }
     }
 
@@ -79,10 +79,11 @@ impl Nav {
 
     /// Notes that a key is leaving what shows (the player, a page), so the page that comes back
     /// shows its focus ring, whatever had focus.
-    /// Notes that the page showing is being listed afresh (see `relisted`).
+    /// Notes that the page showing is being listed afresh (see `Entry::relisted`).
     pub fn relisting(&self) {
-        let key = page_key(self.page());
-        self.relisted.replace(Some(key));
+        if let Some(entry) = self.stack.last() {
+            entry.relisted.set(true);
+        }
     }
 
     /// Notes `key` as the control to focus when the page is back: one standing in for a control
@@ -168,7 +169,7 @@ impl Nav {
         let ring = self.by_keys.take() || tx.focus_visible();
         // Resized, or listed afresh: its rows have moved, so the saved offset no longer shows
         // what it did.
-        let moved = self.relisted.take().as_deref() == Some(key.as_str());
+        let moved = entry.relisted.take();
         let resized = moved || entry.window.get() != self.window.get();
         let y = entry.scroll.get();
         // Only a control inside the page can bring its scroll along; one in the header can't.

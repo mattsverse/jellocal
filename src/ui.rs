@@ -1332,6 +1332,14 @@ fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) ->
     })
 }
 
+/// Notes where focus is as a library's toolbar takes it: while the library is listed, its page
+/// mounts afresh once the list is there and puts focus back where it was noted.
+fn note_when_focused(s: &mut App, focused: bool, tx: &mut Tx) {
+    if focused {
+        s.nav.note_focus(tx);
+    }
+}
+
 /// A library's sort and filter menus, a way to clear its filters, and how many items it lists.
 fn folder_toolbar(
     s: &App,
@@ -1388,6 +1396,7 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/sort")
+        .on_focus_change(note_when_focused)
         .on_press(|s: &mut App| s.toggle_menu(Menu::Sort));
     let mut menu = KitMenu::new("folder/sort-menu")
         .label("Sort by")
@@ -1404,6 +1413,8 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
                 .checked(view.sort == sort)
                 .on_select(move |s: &mut App| {
                     s.menu = None;
+                    // The list changes under the page: it comes back on Sort.
+                    s.nav.remember("folder/sort");
                     s.change_view(&p, |v| v.choose_sort(sort));
                 }),
         );
@@ -1418,6 +1429,7 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
                     .checked(view.descending == descending)
                     .on_select(move |s: &mut App| {
                         s.menu = None;
+                        s.nav.remember("folder/sort");
                         s.change_view(&p, |v| v.descending = descending);
                     }),
             );
@@ -1441,6 +1453,7 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/filter")
+        .on_focus_change(note_when_focused)
         .on_press(move |s: &mut App| s.toggle_filter_menu(&target));
     let section = |name: &str, value: String, which: FilterSection, entries: Vec<MenuEntry>| {
         MenuItem::new(name)
@@ -1475,6 +1488,7 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
                         .key(format!("folder/status/{status:?}"))
                         .checked(filters.status == status)
                         .on_select(move |s: &mut App| {
+                            s.nav.remember("folder/filter");
                             s.change_view(&target, |v| v.filters.status = status);
                         }),
                 )
@@ -1489,6 +1503,7 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
             .key("folder/filter/favorites")
             .checked(filters.favorites)
             .on_select(move |s: &mut App| {
+                s.nav.remember("folder/filter");
                 s.change_view(&target, |v| v.filters.favorites = !v.filters.favorites);
             }),
     );
@@ -1552,6 +1567,7 @@ fn finish_filter_menu(mut menu: KitMenu, parent: &BaseItem, filters: &Filters, k
                 .key("folder/filter/clear")
                 .on_select(move |s: &mut App| {
                     s.menu = None;
+                    s.nav.remember("folder/filter");
                     s.change_view(&target, |v| v.filters = Filters::default());
                 }),
         );
@@ -1581,6 +1597,7 @@ fn filter_rows<T: Ord + Clone + ToString + 'static>(
                     .checked(chosen.contains(&value))
                     .on_select(move |s: &mut App| {
                         let value = value.clone();
+                        s.nav.remember("folder/filter");
                         s.change_view(&target, move |v| {
                             let set = field(&mut v.filters);
                             if !set.remove(&value) {
