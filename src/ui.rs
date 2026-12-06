@@ -1327,22 +1327,24 @@ const TAGLINE: TextStyle = TextStyle::new(15.0, 500.0).italic();
 
 fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) -> El {
     let library = library.clone();
-    button(key, "Clear filters", t, false, dark).on_press(move |s: &mut App| {
+    button(key, "Clear filters", t, false, dark).on_press_tx(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
-        // Gone once the filters are: focus comes back on the Filter button.
+        // Gone once the filters are: focus goes to the Filter button now, and comes back on it
+        // when the library is listed again.
         s.nav.remember("folder/filter");
+        tx.focus("folder/filter", tx.focus_visible());
         s.change_view(&library, |v| v.filters = Filters::default());
     })
 }
 
 /// Notes where focus is as a library's toolbar takes it: while the library is listed, its page
 /// mounts afresh once the list is there and puts focus back where it was noted.
+///
+/// A button remembered while the list changes stays: a key that moves on from it (Tab, an
+/// arrow) has already let it go through the shell's key preview, and focus landing by itself
+/// (a menu closing, the page mounting afresh) doesn't replace it.
 fn note_when_focused(s: &mut App, focused: bool, tx: &mut Tx) {
-    // A key that moved it here (Tab, an arrow) is the user's choice, which replaces a button
-    // remembered while the list changes; focus landing by itself (a menu closing) doesn't.
-    if focused && tx.by_keys() {
-        s.nav.note_focus_by_keys(tx);
-    } else if focused {
+    if focused {
         s.nav.note_focus_moved(tx);
     }
 }
