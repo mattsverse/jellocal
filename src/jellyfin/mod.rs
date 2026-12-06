@@ -61,6 +61,11 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// copied (Opus or DTS into MP4, say).
 const ORIGINAL_AUDIO_BITRATE: u32 = 320_000;
 
+/// The most an answer is read to: ureq's default, and enough for every item of a big library
+/// when that's what's asked for.
+const DEFAULT_ANSWER_LIMIT: u64 = 10 * 1024 * 1024;
+const WHOLE_LIBRARY_LIMIT: u64 = 256 * 1024 * 1024;
+
 /// What a card shows of an item, asked for with each listing.
 const CARD_FIELDS: [(&str, &str); 3] = [
     ("fields", "Overview,PrimaryImageAspectRatio"),
@@ -234,6 +239,16 @@ impl Client {
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> ApiResult<T> {
+        self.get_up_to(path, query, DEFAULT_ANSWER_LIMIT)
+    }
+
+    /// [`Self::get`], for an answer of up to `limit` bytes.
+    fn get_up_to<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        limit: u64,
+    ) -> ApiResult<T> {
         let mut req = self
             .agent
             .get(self.url(path))
@@ -242,7 +257,13 @@ impl Client {
         for (k, v) in query {
             req = req.query(*k, *v);
         }
-        decode(req.call()?.body_mut().read_json::<serde_json::Value>()?)
+        decode(
+            req.call()?
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_json::<serde_json::Value>()?,
+        )
     }
 
     fn post<T: DeserializeOwned>(
@@ -406,7 +427,8 @@ impl Client {
             ("enableImages", "false".to_owned()),
             ("enableUserData", "false".to_owned()),
         ]);
-        let res: ItemsResult = self.get("/Items", &borrowed(&q))?;
+        // Every item in the library, a few hundred bytes each: more than most answers.
+        let res: ItemsResult = self.get_up_to("/Items", &borrowed(&q), WHOLE_LIBRARY_LIMIT)?;
         Ok(res.items.into_iter().map(|i| i.id).collect())
     }
 

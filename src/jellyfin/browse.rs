@@ -59,6 +59,7 @@ impl Library {
                 DatePlayed,
                 Random,
             ],
+            // An album's own date played isn't touched by playing its tracks.
             Self::Music => &[
                 Name,
                 DateAdded,
@@ -66,7 +67,6 @@ impl Library {
                 Year,
                 CommunityRating,
                 Runtime,
-                DatePlayed,
                 Random,
             ],
             Self::Other => &[
@@ -450,6 +450,7 @@ mod tests {
             },
         };
         let music = view.clone().fitted(Library::Music);
+        assert!(!Library::Music.sorts().contains(&Sort::DatePlayed));
         assert_eq!(music.sort, Sort::Name);
         assert!(!music.descending);
         assert_eq!(music.filters.status, None);
