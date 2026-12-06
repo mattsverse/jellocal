@@ -6,7 +6,9 @@
 use crate::artwork::{Art, Artwork};
 use crate::chapters::{self, Chapter, SegmentAction};
 use crate::downloads::{self, Job};
+use crate::folders::Folders;
 use crate::jellyfin::audio::{self, AudioTrack};
+use crate::jellyfin::browse::{FilterOptions, Library, View};
 use crate::jellyfin::{
     ApiError, BaseItem, Client, Markers, MediaSegment, MediaSourceInfo, Quality, SegmentKind,
     StreamChoice, Tracks, normalize_server_url, profile,
@@ -59,13 +61,6 @@ pub enum Loadable<T> {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Folder {
-    pub items: Vec<BaseItem>,
-    pub total: usize,
-    pub loading_more: bool,
-}
-
 /// Which list is open over its button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
@@ -79,6 +74,19 @@ pub enum Menu {
     Servers,
     /// The player's chapters.
     Chapters,
+    /// How a library is sorted.
+    Sort,
+    /// What a library is narrowed to.
+    Filter,
+}
+
+/// The list open beside a library's filter menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterSection {
+    Status,
+    Genres,
+    Years,
+    Ratings,
 }
 
 /// The list open beside the player's options menu.
@@ -280,7 +288,14 @@ pub struct App {
 
     pub nav: Vec<Page>,
     pub libraries: Loadable<Vec<BaseItem>>,
-    pub folders: HashMap<String, Loadable<Folder>>,
+    pub folders: Folders,
+    /// How each library of the server in use is sorted and filtered, by id, as read from or
+    /// saved to the database.
+    pub views: HashMap<String, View>,
+    /// The genres, years and ratings each library can be filtered by, by id.
+    pub filter_options: HashMap<String, Loadable<FilterOptions>>,
+    /// Which of a library's filters shows its list, while the filter menu is open.
+    pub filter_section: Option<FilterSection>,
     pub details: HashMap<String, BaseItem>,
     /// Items whose details are being fetched, so their pages show placeholders meanwhile.
     pub details_loading: HashSet<String>,
@@ -395,7 +410,10 @@ impl App {
             },
             nav: vec![Page::Home],
             libraries: Loadable::Loading,
-            folders: HashMap::new(),
+            folders: Folders::default(),
+            views: HashMap::new(),
+            filter_options: HashMap::new(),
+            filter_section: None,
             details: HashMap::new(),
             details_loading: HashSet::new(),
             similar: HashMap::new(),
@@ -643,6 +661,7 @@ impl App {
     pub fn toggle_menu(&mut self, menu: Menu) {
         // The options menu opens with every list closed.
         self.player_section = None;
+        self.filter_section = None;
         self.menu = if self.menu == Some(menu) {
             None
         } else {
@@ -943,6 +962,8 @@ impl App {
         self.connection = Connection::Checking;
         self.libraries = Loadable::Loading;
         self.folders.clear();
+        self.views.clear();
+        self.filter_options.clear();
         self.details.clear();
         self.details_loading.clear();
         self.similar.clear();
@@ -1334,6 +1355,8 @@ impl App {
         self.connection = Connection::Checking;
         self.libraries = Loadable::Loading;
         self.folders.clear();
+        self.views.clear();
+        self.filter_options.clear();
         self.details.clear();
         self.details_loading.clear();
         self.similar.clear();
@@ -1468,37 +1491,29 @@ impl App {
     }
 
     pub fn load_folder(&mut self, parent: &BaseItem) {
+        let view = self.view_of(parent);
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             return;
         };
-        self.folders.insert(parent.id.clone(), Loadable::Loading);
+        let page = self.folders.start(&parent.id);
         let handle = self.handle.clone();
         let parent = parent.clone();
         let generation = self.generation();
         spawn("folder", move || {
-            let res = client.children(&parent, 0, PAGE_SIZE);
-            handle.update(move |s, _| match res {
+            let res = client.children(&parent, &view, 0, PAGE_SIZE);
+            handle.update(move |s, _| {
                 // Another account was switched to meanwhile.
-                _ if s.generation() != generation => {}
-                Ok(r) => {
-                    s.folders.insert(
-                        parent.id.clone(),
-                        Loadable::Ready(Folder {
-                            items: r.items,
-                            total: r.total_record_count,
-                            loading_more: false,
-                        }),
-                    );
+                if s.generation() != generation {
+                    return;
                 }
-                Err(ApiError::Unreachable(why)) => {
-                    s.folders
-                        .insert(parent.id.clone(), Loadable::Failed("Offline".into()));
-                    s.connection = Connection::Offline(why);
-                }
-                Err(e) => {
-                    s.folders
-                        .insert(parent.id.clone(), Loadable::Failed(e.to_string()));
-                }
+                let res = res.map_err(|e| match e {
+                    ApiError::Unreachable(why) => {
+                        s.connection = Connection::Offline(why);
+                        "Offline".to_owned()
+                    }
+                    e => e.to_string(),
+                });
+                s.folders.finish(&page, res);
             });
         });
     }
@@ -1507,34 +1522,117 @@ impl App {
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             return;
         };
+        let view = self.view_of(parent);
         let generation = self.generation();
-        let Some(Loadable::Ready(folder)) = self.folders.get_mut(&parent.id) else {
+        let Some(page) = self.folders.start_more(&parent.id) else {
             return;
         };
-        if folder.loading_more || folder.items.len() >= folder.total {
-            return;
-        }
-        folder.loading_more = true;
-        let start = folder.items.len();
         let handle = self.handle.clone();
         let parent = parent.clone();
         spawn("folder-more", move || {
-            let res = client.children(&parent, start, PAGE_SIZE);
+            let res = client.children(&parent, &view, page.start, PAGE_SIZE);
             handle.update(move |s, _| {
                 if s.generation() != generation {
                     return;
                 }
-                let Some(Loadable::Ready(folder)) = s.folders.get_mut(&parent.id) else {
-                    return;
+                let (res, error) = match res {
+                    Ok(r) => (Some(r), None),
+                    Err(e) => (None, Some(e)),
                 };
-                folder.loading_more = false;
-                match res {
-                    Ok(r) => {
-                        folder.items.extend(r.items);
-                        folder.total = r.total_record_count;
-                    }
-                    Err(e) => s.toast = Some(e.to_string()),
+                // A page for a listing sorted or filtered differently since is dropped.
+                if s.folders.finish_more(&page, res)
+                    && let Some(e) = error
+                {
+                    s.toast = Some(e.to_string());
                 }
+            });
+        });
+    }
+
+    /// How `folder` is sorted and filtered: the way it was left, for a library, read from the
+    /// database the first time it's asked for. Other folders keep their own order.
+    pub fn view_of(&mut self, folder: &BaseItem) -> View {
+        let Some(library) = Library::of(folder) else {
+            return View::default();
+        };
+        if let Some(view) = self.views.get(&folder.id) {
+            return view.clone();
+        }
+        let server = self.active_server_id().to_owned();
+        let view = if server.is_empty() {
+            None
+        } else {
+            self.store
+                .library_view(&server, &folder.id)
+                .unwrap_or_else(|e| {
+                    eprintln!("jellocal: couldn't read how a library was sorted: {e}");
+                    None
+                })
+        }
+        .unwrap_or_default()
+        .fitted(library);
+        self.views.insert(folder.id.clone(), view.clone());
+        view
+    }
+
+    /// Sorts or filters `library` the way `change` says, remembers it, and lists it again from
+    /// the top.
+    pub fn change_view(&mut self, library: &BaseItem, change: impl FnOnce(&mut View)) {
+        let Some(kind) = Library::of(library) else {
+            return;
+        };
+        let before = self.view_of(library);
+        let mut view = before.clone();
+        change(&mut view);
+        let view = view.fitted(kind);
+        if view == before {
+            return;
+        }
+        let server = self.active_server_id().to_owned();
+        if !server.is_empty() {
+            best_effort(
+                "saving how a library is sorted",
+                self.store.save_library_view(&server, &library.id, &view),
+            );
+        }
+        self.views.insert(library.id.clone(), view);
+        // Pages of the old listing still on their way are dropped when they land.
+        self.folders.forget(&library.id);
+        self.load_folder(library);
+    }
+
+    /// Opens or closes `library`'s filter menu, asking the server what it can be filtered by
+    /// the first time.
+    pub fn toggle_filter_menu(&mut self, library: &BaseItem) {
+        self.toggle_menu(Menu::Filter);
+        if self.menu == Some(Menu::Filter) {
+            self.load_filter_options(library);
+        }
+    }
+
+    fn load_filter_options(&mut self, library: &BaseItem) {
+        if matches!(
+            self.filter_options.get(&library.id),
+            Some(Loadable::Ready(_) | Loadable::Loading)
+        ) {
+            return;
+        }
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        self.filter_options
+            .insert(library.id.clone(), Loadable::Loading);
+        let handle = self.handle.clone();
+        let library = library.clone();
+        let generation = self.generation();
+        spawn("filter-options", move || {
+            let res = client.filter_options(&library);
+            handle.update(move |s, _| {
+                if s.generation() != generation {
+                    return;
+                }
+                let options = res.map_or_else(|e| Loadable::Failed(e.to_string()), Loadable::Ready);
+                s.filter_options.insert(library.id, options);
             });
         });
     }

@@ -1,6 +1,7 @@
 //! A small blocking Jellyfin client. Every call runs off the UI thread.
 
 pub mod audio;
+pub mod browse;
 pub mod profile;
 pub mod quality;
 pub mod types;
@@ -365,10 +366,13 @@ impl Client {
 
     /// The children of `parent`, shaped by what it is: a library root lists its movies, series or
     /// albums recursively (as Jellyfin's own clients do), a series its seasons, a season its
-    /// episodes, an album its tracks, and anything else its direct children.
+    /// episodes, an album its tracks, and anything else its direct children. Series, seasons,
+    /// albums and playlists keep their own order; everything else is sorted and filtered by
+    /// `view`.
     pub fn children(
         &self,
         parent: &BaseItem,
+        view: &browse::View,
         start: usize,
         limit: usize,
     ) -> ApiResult<ItemsResult> {
@@ -387,39 +391,36 @@ impl Client {
             parent.kind.as_str(),
             "Series" | "Season" | "MusicAlbum" | "Playlist"
         );
-        q.push((
-            "sortBy",
-            if ordered {
-                "ParentIndexNumber,IndexNumber,SortName"
-            } else {
-                "SortName"
-            },
-        ));
+        let view_params = if ordered {
+            q.push(("sortBy", "ParentIndexNumber,IndexNumber,SortName"));
+            Vec::new()
+        } else {
+            view.params()
+        };
+        q.extend(view_params.iter().map(|(k, v)| (*k, v.as_str())));
         let parent_id = parent.id.clone();
-        match (parent.kind.as_str(), parent.collection_type.as_deref()) {
-            ("MusicArtist", _) => {
-                q.push(("artistIds", &parent_id));
-                q.push(("includeItemTypes", "MusicAlbum"));
+        if parent.kind == "MusicArtist" {
+            q.push(("artistIds", &parent_id));
+            q.push(("includeItemTypes", "MusicAlbum"));
+            q.push(("recursive", "true"));
+        } else {
+            q.push(("parentId", &parent_id));
+            if let Some(kind) = browse::Library::of(parent).and_then(browse::Library::item_type) {
+                q.push(("includeItemTypes", kind));
                 q.push(("recursive", "true"));
             }
-            (_, Some("movies")) => {
-                q.push(("parentId", &parent_id));
-                q.push(("includeItemTypes", "Movie"));
-                q.push(("recursive", "true"));
-            }
-            (_, Some("tvshows")) => {
-                q.push(("parentId", &parent_id));
-                q.push(("includeItemTypes", "Series"));
-                q.push(("recursive", "true"));
-            }
-            (_, Some("music")) => {
-                q.push(("parentId", &parent_id));
-                q.push(("includeItemTypes", "MusicAlbum"));
-                q.push(("recursive", "true"));
-            }
-            _ => q.push(("parentId", &parent_id)),
         }
         self.get("/Items", &q)
+    }
+
+    /// The genres, years and parental ratings of what `library` lists, to filter it by.
+    pub fn filter_options(&self, library: &BaseItem) -> ApiResult<browse::FilterOptions> {
+        let user = self.user_id()?;
+        let mut q: Vec<(&str, &str)> = vec![("userId", user), ("parentId", &library.id)];
+        if let Some(kind) = browse::Library::of(library).and_then(browse::Library::item_type) {
+            q.push(("includeItemTypes", kind));
+        }
+        self.get("/Items/Filters", &q)
     }
 
     /// Titles across every library whose name matches `term`: films, shows, episodes, albums,
