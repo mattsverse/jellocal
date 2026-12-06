@@ -70,6 +70,14 @@ def sums(version="1.2.3"):
     return "".join(f"{str(i) * 64}  {name}\n" for i, name in enumerate(names))
 
 
+class TapVersionTests(unittest.TestCase):
+    def test_only_release_tags_reach_the_tap(self):
+        self.assertEqual(release.stable_tag_version("v0.4.0"), "0.4.0")
+        for tag in ("0.4.0", "v0.4.1-nightly.202612060300", "nightly"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                release.stable_tag_version(tag)
+
+
 class FormulaTests(unittest.TestCase):
     def test_installs_the_linux_archive_for_the_cpu(self):
         formula = release.render_formula("1.2.3", release.parse_sums(sums()))

@@ -84,6 +84,15 @@ def write_plist(output, version, build_number="1"):
         plistlib.dump(metadata, target)
 
 
+def stable_tag_version(tag):
+    """The version a release tag names, refusing nightlies: only releases go to the tap."""
+    if not tag.startswith("v"):
+        raise ValueError(f"Expected a release tag such as v1.2.3, got {tag!r}")
+    version = tag.removeprefix("v")
+    version_parts(version)
+    return version
+
+
 def tap_assets(version):
     """The release assets the Homebrew cask (macOS) and formula (Linux) install, as release.yml
     names them."""
@@ -238,10 +247,9 @@ def main():
         check_config()
         return
     if args.command in ("formula", "cask"):
-        # The tap job runs on the tag, so its Cargo.toml has the tag's version; checking against
-        # it also turns nightly tags away.
-        version = project_version()
-        validate_tag(args.tag, version)
+        # The version comes from the tag rather than Cargo.toml, so this script can write the tap
+        # files for a release tagged before it had these commands.
+        version = stable_tag_version(args.tag)
         write = write_formula if args.command == "formula" else write_cask
         write(args.output, version, args.sums.read_text())
         return
