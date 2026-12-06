@@ -1,0 +1,576 @@
+//! Getting around without a mouse: the stack of pages, each remembering where it was left (how
+//! far it was scrolled and which control had focus), so going back finds it as it was; and the
+//! pieces that let the arrow keys (or a controller's d-pad) move focus across the page.
+//!
+//! Rune does the moving: `El::directional_focus` sends unhandled arrows to the nearest control
+//! in that direction, and the scroll view jumps (never glides) to show it; `Cx::press_on_return`
+//! has Return press the focused control.
+
+use crate::app::Page;
+use rune::{El, Key, KeyEvent, ScrollPos, ScrollSource, Tx, el};
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// The pages opened, Home (or wherever browsing started) first.
+#[derive(Debug)]
+pub struct Nav {
+    stack: Vec<Entry>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    page: Page,
+    /// The key of the control last focused on the page, from the keyboard or a controller.
+    focus: Option<String>,
+    /// How far down the page is scrolled, kept by its scroll view as it moves.
+    scroll: Rc<Cell<f32>>,
+}
+
+impl Entry {
+    fn new(page: Page) -> Self {
+        Self {
+            page,
+            focus: None,
+            scroll: Rc::new(Cell::new(0.0)),
+        }
+    }
+}
+
+impl Nav {
+    pub fn new(page: Page) -> Self {
+        Self {
+            stack: vec![Entry::new(page)],
+        }
+    }
+
+    /// The page showing.
+    pub fn page(&self) -> &Page {
+        self.stack.last().map_or(&Page::Home, |e| &e.page)
+    }
+
+    /// How many pages deep this is: 1 on the first page, which has nothing to go back to.
+    pub const fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn push(&mut self, page: Page) {
+        self.stack.push(Entry::new(page));
+    }
+
+    /// Back to the page before, as it was left. False on the first page.
+    pub fn back(&mut self) -> bool {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Back to the first page, as it was left.
+    pub fn home(&mut self) {
+        self.stack.truncate(1);
+    }
+
+    /// Notes the control focused on the page showing (`Tx::focused`), to focus it again when the
+    /// page is back. An unkeyed one (`#n`, its place among its siblings) can't be found again.
+    pub fn note_focus(&mut self, key: Option<&str>) {
+        if let (Some(entry), Some(key)) = (self.stack.last_mut(), key)
+            && !key.starts_with('#')
+        {
+            entry.focus = Some(key.to_owned());
+        }
+    }
+
+    /// The scroll position of the page showing, for its scroll view to keep up to date.
+    pub fn scroll(&self) -> Rc<Cell<f32>> {
+        self.stack
+            .last()
+            .map_or_else(|| Rc::new(Cell::new(0.0)), |e| Rc::clone(&e.scroll))
+    }
+
+    /// As the page showing appears (opened, gone back to, or shown again when the player
+    /// closes), puts it back where it was left: its scroll, and focus on the control that had
+    /// it, with its ring when the keyboard is driving. A page opened from the keyboard focuses
+    /// its first control instead, so the next arrow goes on from there.
+    pub fn arrive(&self, tx: &mut Tx) {
+        let Some(entry) = self.stack.last() else {
+            return;
+        };
+        let key = page_key(&entry.page);
+        let ring = tx.focus_visible();
+        let y = entry.scroll.get();
+        if y > 0.0 {
+            tx.scroll_to_instant(key.clone(), 0.0, y);
+        }
+        match &entry.focus {
+            Some(focus) => tx.focus(focus.clone(), ring),
+            None if ring => tx.focus(key, true),
+            None => {}
+        }
+    }
+}
+
+/// The key of a page's scroll view.
+pub fn page_key(page: &Page) -> String {
+    match page {
+        Page::Home => "page/home".to_owned(),
+        Page::Folder(item) => format!("page/folder/{}", item.id),
+        Page::Detail(item) => format!("page/detail/{}", item.id),
+        Page::Downloads => "page/downloads".to_owned(),
+        Page::Settings => "page/settings".to_owned(),
+        Page::Search => "page/search".to_owned(),
+    }
+}
+
+/// Keeps `scroll` up to date with where a page's scroll view is scrolled to. Only movement
+/// counts: a view laid out afresh (a page shown again) starts at the top before it's put back.
+pub fn track_scroll(view: El, scroll: Rc<Cell<f32>>) -> El {
+    view.on_scroll_offset(move |at: ScrollPos| {
+        if at.source != ScrollSource::None {
+            scroll.set(at.offset[1]);
+        }
+    })
+}
+
+/// The suffix of a [`leave_on_arrows`] wrapper's key.
+const HOP: &str = "/hop";
+
+thread_local! {
+    /// Set while a [`leave_on_arrows`] wrapper takes focus to move on from it, so it doesn't
+    /// hand focus straight back.
+    static HOPPING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lets Up and Down leave `control` (keyed `key`, named `label`) for the control above or below,
+/// as from any other: a select would open on them, a segmented control's options take them, and
+/// a text field keeps them for its caret, which would strand a controller there. The arrow
+/// moves focus to this wrapper, which Rune's arrow navigation then moves on from, as it covers
+/// the control. Focus that arrives at the wrapper any other way goes on to the control.
+pub fn leave_on_arrows<S: 'static>(control: El, key: &str, label: &str) -> El {
+    let hop = format!("{key}{HOP}");
+    let inner = key.to_owned();
+    el().key(hop.clone())
+        .role("group")
+        .label(label.to_owned())
+        .focusable(true)
+        .keyboard_focus_only()
+        .tab_index(-1)
+        .no_focus_ring()
+        .on_focus_change_any(move |focused, tx: &mut Tx| {
+            if focused && !HOPPING.with(Cell::take) {
+                tx.focus(inner.clone(), tx.focus_visible());
+            }
+        })
+        .on_key_preview(move |_: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if !is_plain(ev, &[Key::Up, Key::Down]) || tx.focused() == Some(hop.as_str()) {
+                return false;
+            }
+            HOPPING.with(|h| h.set(true));
+            tx.focus(hop.clone(), true);
+            tx.send_key(ev.clone());
+            true
+        })
+        .child(control)
+}
+
+/// For an arrow nothing took: when it found no control past a [`leave_on_arrows`] wrapper,
+/// focus goes back into the control it covers; when nothing had focus, it lands on `landing`'s
+/// first control, so the arrows start from the page. True when it moved focus.
+pub fn unhandled_arrow(ev: &KeyEvent, tx: &mut Tx, landing: Option<String>) -> bool {
+    if !is_plain(ev, &[Key::Up, Key::Down, Key::Left, Key::Right]) {
+        return false;
+    }
+    let target = tx.focused().map_or(landing, |focused| {
+        focused.strip_suffix(HOP).map(str::to_owned)
+    });
+    let Some(target) = target else {
+        return false;
+    };
+    tx.focus(target, true);
+    true
+}
+
+fn is_plain(ev: &KeyEvent, keys: &[Key]) -> bool {
+    let m = ev.mods;
+    keys.contains(&ev.key) && !(m.shift || m.cmd || m.alt || m.ctrl || m.logo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jellyfin::BaseItem;
+    use rune::{Cx, Env, Mods, Runtime, ScrollSpec, col, row};
+    use rune_kit::{Kit, SegmentedControl, Select, TextField};
+
+    fn folder(id: &str) -> Page {
+        Page::Folder(BaseItem {
+            id: id.to_owned(),
+            ..BaseItem::default()
+        })
+    }
+
+    #[test]
+    fn the_stack_goes_back_and_home() {
+        let mut nav = Nav::new(Page::Home);
+        assert!(!nav.back(), "nothing before the first page");
+        nav.push(folder("a"));
+        nav.push(Page::Downloads);
+        assert_eq!(nav.len(), 3, "three deep");
+        assert!(nav.back(), "back to the folder");
+        assert_eq!(nav.page(), &folder("a"), "the folder shows");
+        nav.push(Page::Settings);
+        nav.home();
+        assert_eq!(nav.len(), 1, "only Home left");
+        assert_eq!(nav.page(), &Page::Home, "Home shows");
+    }
+
+    #[test]
+    fn each_page_keeps_its_own_focus_and_scroll() {
+        let mut nav = Nav::new(Page::Home);
+        nav.note_focus(Some("card/a"));
+        nav.scroll().set(300.0);
+        nav.push(folder("a"));
+        assert!(
+            nav.scroll().get() < f32::EPSILON,
+            "a new page starts at the top"
+        );
+        nav.note_focus(Some("card/b"));
+        nav.note_focus(Some("#3"));
+        assert_eq!(
+            nav.stack[1].focus.as_deref(),
+            Some("card/b"),
+            "an unkeyed control isn't noted"
+        );
+        nav.back();
+        assert!(
+            (nav.scroll().get() - 300.0).abs() < f32::EPSILON,
+            "Home's scroll is kept"
+        );
+        assert_eq!(
+            nav.stack[0].focus.as_deref(),
+            Some("card/a"),
+            "Home's focus is kept"
+        );
+    }
+
+    #[test]
+    fn page_keys_name_the_page() {
+        assert_eq!(page_key(&Page::Home), "page/home", "home");
+        assert_eq!(page_key(&folder("x")), "page/folder/x", "a folder by id");
+    }
+
+    // --- Headless runs of Rune, with these pieces in pages like the app's. -------------------
+
+    #[derive(Default)]
+    struct S {
+        nav: Option<Nav>,
+        opened: usize,
+        open: bool,
+        pick: usize,
+        field: rune::TextEdit,
+        /// The controls page without the buttons above and below.
+        bare: bool,
+    }
+
+    impl S {
+        fn nav(&mut self) -> &mut Nav {
+            self.nav.get_or_insert_with(|| Nav::new(Page::Home))
+        }
+    }
+
+    /// A header button over a page of 40 cards, four to a row; a card opens a second page.
+    fn cards(s: &S, cx: &mut Cx<S>) -> El {
+        cx.press_on_return();
+        let nav = s.nav.as_ref();
+        let page = nav.map_or(&Page::Home, Nav::page);
+        let content = if page == &Page::Home {
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(10.0)
+                .children((0..40).map(|i| {
+                    el().key(format!("card/{i}"))
+                        .size(100.0, 100.0)
+                        .focusable(true)
+                        .role("button")
+                        .label(format!("Card {i}"))
+                        .on_press(|s: &mut S| {
+                            s.opened += 1;
+                            s.nav().push(Page::Downloads);
+                        })
+                }))
+        } else {
+            col().child(button("other"))
+        };
+        let scroll = nav.map_or_else(|| Rc::new(Cell::new(0.0)), Nav::scroll);
+        let view = col()
+            .key(page_key(page))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .on_mount(|s: &mut S, tx: &mut Tx| s.nav().arrive(tx))
+            .child(content);
+        col()
+            .w_full()
+            .h_full()
+            .directional_focus()
+            .on_key_preview(|s: &mut S, _: &KeyEvent, tx: &mut Tx| {
+                s.nav().note_focus(tx.focused());
+                false
+            })
+            .child(row().child(button("header")))
+            .child(track_scroll(view, scroll))
+    }
+
+    fn button(key: &str) -> El {
+        el().key(key.to_owned())
+            .size(80.0, 30.0)
+            .focusable(true)
+            .role("button")
+            .label(key.to_owned())
+            .on_press(|_: &mut S| {})
+    }
+
+    fn on_key(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.key == Key::Escape && s.nav().back() {
+            return true;
+        }
+        let landing = Some(page_key(s.nav().page()));
+        unhandled_arrow(ev, tx, landing)
+    }
+
+    fn run(state: S, view: fn(&S, &mut Cx<S>) -> El) -> Runtime<S> {
+        let mut rt = Runtime::new(state, view, (450.0, 300.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn press(rt: &mut Runtime<S>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn focus<T>(rt: &Runtime<T>) -> Option<&str> {
+        rt.presented_focus_key()
+    }
+
+    #[test]
+    fn arrows_move_through_the_grid_and_up_to_the_header() {
+        let mut rt = run(S::default(), cards);
+        press(&mut rt, Key::Down);
+        assert_eq!(
+            focus(&rt),
+            Some("card/0"),
+            "the first arrow lands on the page"
+        );
+        press(&mut rt, Key::Right);
+        assert_eq!(focus(&rt), Some("card/1"), "right, along the row");
+        press(&mut rt, Key::Down);
+        assert_eq!(focus(&rt), Some("card/5"), "down, to the card below");
+        press(&mut rt, Key::Up);
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("header"), "up, out of the page");
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.opened, 1, "Return presses the focused card");
+    }
+
+    #[test]
+    fn going_back_finds_the_page_as_it_was_left() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        assert_eq!(focus(&rt), Some("card/24"), "seven rows down");
+        let scrolled = rt.state.nav().scroll().get();
+        assert!(scrolled > 0.0, "the page scrolled to keep it in view");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.nav().page(), &Page::Downloads, "the card opened");
+        assert_eq!(focus(&rt), Some("other"), "the new page's first control");
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.nav().page(), &Page::Home, "back home");
+        assert_eq!(focus(&rt), Some("card/24"), "the same card has focus");
+        assert!(
+            (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
+            "scrolled as far as before"
+        );
+    }
+
+    /// Moving focus moves nothing on screen but the ring: the page jumps to the focused card
+    /// rather than gliding, so there's no motion for Reduce Motion to take away.
+    #[test]
+    fn the_page_jumps_to_the_focused_card() {
+        for reduced in [false, true] {
+            let mut rt = run(S::default(), cards);
+            rt.set_system_reduced_motion(reduced);
+            press(&mut rt, Key::Down);
+            for _ in 0..6 {
+                rt.key(KeyEvent {
+                    key: Key::Down,
+                    mods: Mods::default(),
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            let first = rt.state.nav().scroll().get();
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(first > 0.0, "it scrolled (reduced motion {reduced})");
+            assert!(
+                (rt.state.nav().scroll().get() - first).abs() < 0.5,
+                "in one frame, without gliding (reduced motion {reduced})"
+            );
+        }
+    }
+
+    /// A text field, a select and a segmented control, each in [`leave_on_arrows`], between two
+    /// buttons (none when `bare`).
+    fn controls(s: &S, cx: &mut Cx<S>) -> El {
+        cx.press_on_return();
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let field = TextField::new("Search", &s.field)
+            .on_edit(|s: &mut S| &mut s.field)
+            .build(&k)
+            .key("field");
+        let select = Select::new("sel", &["One", "Two", "Three"])
+            .label("Quality")
+            .current(Some("One"))
+            .width(170.0)
+            .open(s.open)
+            .on_toggle(|s: &mut S| s.open = !s.open)
+            .on_close(|s: &mut S| s.open = false)
+            .build(&k, &mut layer);
+        let segments = SegmentedControl::new(&["A", "B", "C"], Some(s.pick))
+            .label("Choice")
+            .on_pick(|s: &mut S, i: usize, _: &mut Tx| s.pick = i)
+            .build(&k)
+            .key("seg");
+        let base = col()
+            .w_full()
+            .h_full()
+            .gap(20.0)
+            .directional_focus()
+            .children((!s.bare).then(|| button("top")))
+            .child(leave_on_arrows::<S>(field, "field", "Search"))
+            .child(leave_on_arrows::<S>(select, "sel-trigger", "Quality"))
+            .child(leave_on_arrows::<S>(segments, "seg", "Choice"))
+            .children((!s.bare).then(|| button("bottom")));
+        rune_kit::root(base, layer)
+    }
+
+    #[test]
+    fn up_and_down_leave_fields_selects_and_segments() {
+        let mut rt = run(S::default(), controls);
+        rt.update(|_, tx| tx.focus("top", true));
+        rt.frame(0.0);
+        press(&mut rt, Key::Down);
+        assert_eq!(focus(&rt), Some("input"), "into the text field");
+        press(&mut rt, Key::Text("ab".into()));
+        press(&mut rt, Key::Backspace);
+        press(&mut rt, Key::Left);
+        assert_eq!(rt.state.field.text, "a", "typing stays with the field");
+        assert_eq!(focus(&rt), Some("input"), "and so does focus");
+        press(&mut rt, Key::Down);
+        assert_eq!(focus(&rt), Some("sel-trigger"), "down, out of the field");
+        press(&mut rt, Key::Down);
+        assert!(!rt.state.open, "the select didn't open");
+        assert_eq!(focus(&rt), Some("segment0"), "down, into the segments");
+        press(&mut rt, Key::Down);
+        assert_eq!(rt.state.pick, 0, "no option was picked on the way");
+        assert_eq!(focus(&rt), Some("bottom"), "and out");
+        for _ in 0..3 {
+            press(&mut rt, Key::Up);
+        }
+        assert_eq!(focus(&rt), Some("input"), "and back up");
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.open, "Return opens the select");
+    }
+
+    /// Three segmented controls, one under another as on Settings, under a button.
+    fn stacked(_: &S, cx: &mut Cx<S>) -> El {
+        cx.press_on_return();
+        let k = Kit::neutral(true);
+        let pickers = ["A", "B", "C"].map(|name| {
+            let key = format!("skip/{name}");
+            let picker = SegmentedControl::new(&["x", "y", "z"], Some(1))
+                .label(name)
+                .on_pick(|s: &mut S, i: usize, _: &mut Tx| s.pick = i)
+                .build(&k)
+                .key(key.clone());
+            row()
+                .gap(12.0)
+                .child(el().size(150.0, 20.0))
+                .child(leave_on_arrows::<S>(picker, &key, name))
+        });
+        col()
+            .w_full()
+            .h_full()
+            .gap(12.0)
+            .directional_focus()
+            .child(button("top"))
+            .children(pickers)
+    }
+
+    /// The segmented control holding focus, as the path of its focused option.
+    fn focused_path<T>(rt: &Runtime<T>) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .map_or_else(String::new, |e| e.path)
+    }
+
+    #[test]
+    fn segmented_controls_one_under_another_go_in_order() {
+        let mut rt = run(S::default(), stacked);
+        rt.update(|_, tx| tx.focus("top", true));
+        rt.frame(0.0);
+        for name in ["A", "B", "C"] {
+            press(&mut rt, Key::Down);
+            assert!(
+                focused_path(&rt).contains(&format!("skip%2F{name}/")),
+                "down to {name}: {}",
+                focused_path(&rt)
+            );
+        }
+        for name in ["B", "A"] {
+            press(&mut rt, Key::Up);
+            assert!(
+                focused_path(&rt).contains(&format!("skip%2F{name}/")),
+                "up to {name}: {}",
+                focused_path(&rt)
+            );
+        }
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("top"), "and out the top");
+        assert_eq!(rt.state.pick, 0, "no option was picked on the way");
+    }
+
+    #[test]
+    fn an_arrow_past_the_edge_leaves_focus_on_the_control() {
+        let state = S {
+            bare: true,
+            ..S::default()
+        };
+        let mut rt = run(state, controls);
+        rt.update(|_, tx| tx.focus("field", true));
+        rt.frame(0.0);
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("input"), "nothing above the field");
+        rt.update(|_, tx| tx.focus("seg", true));
+        rt.frame(0.0);
+        press(&mut rt, Key::Down);
+        assert_eq!(focus(&rt), Some("segment0"), "nothing below the segments");
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("sel-trigger"), "and up still works");
+    }
+}

@@ -7,6 +7,7 @@ use crate::icons;
 use crate::jellyfin::BaseItem;
 use crate::jellyfin::Quality;
 use crate::jellyfin::audio::AudioTrack;
+use crate::nav::{self, Nav, leave_on_arrows};
 use crate::player::{SPEED_SUPPORTED, Speed, Status, format_time};
 use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
@@ -75,6 +76,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let scale = cx.env().scale;
     let insets = cx.chrome_insets();
     s.full_screen.set(cx.is_full_screen());
+    // Return presses the focused control, as Space does (AppKit leaves it to a default button):
+    // a controller's A is Return.
+    cx.press_on_return();
     let body = match &s.playing {
         Some(np) => player_view(s, np, &t, dark, scale, insets, cx),
         None if s.adding_server || (s.session.is_none() && !s.browse_offline) => {
@@ -129,6 +133,7 @@ fn sign_out_dialog(s: &App, server_id: &str, dark: bool) {
         .w_full()
         .gap(8.0)
         .justify_end()
+        .directional_focus()
         .child(
             Button::new("Cancel")
                 .on_press(|s: &mut App| s.confirm_sign_out = None)
@@ -217,7 +222,7 @@ fn quality_select(s: &App, key: &str, menu: Menu, k: &Kit, placement: Placement)
         (s.settings.stream_quality, "Streaming quality")
     };
     let labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
-    with_layer(|layer| {
+    let select = with_layer(|layer| {
         Select::new(key, &labels)
             .label(title)
             .current(Some(current.label()))
@@ -237,7 +242,14 @@ fn quality_select(s: &App, key: &str, menu: Menu, k: &Kit, placement: Placement)
                 }
             })
             .build(k, layer)
-    })
+    });
+    select_on_page(select, key, title)
+}
+
+/// A rune-kit select on a page, where Up and Down move past it rather than open it. Its trigger
+/// is keyed `{key}-trigger`.
+fn select_on_page(select: El, key: &str, label: &str) -> El {
+    leave_on_arrows::<App>(select, &format!("{key}-trigger"), label)
 }
 
 /// A picker for an audio track, like [`quality_select`]. `choose` gets the picked track's
@@ -256,7 +268,7 @@ fn audio_select(
         .find(|t| Some(t.index) == current)
         .map(|t| t.label.as_str());
     let by_label: Vec<(String, i32)> = tracks.iter().map(|t| (t.label.clone(), t.index)).collect();
-    with_layer(|layer| {
+    let select = with_layer(|layer| {
         Select::new(key, &labels)
             .label("Audio track")
             .current(current)
@@ -273,7 +285,8 @@ fn audio_select(
                 }
             })
             .build(k, layer)
-    })
+    });
+    select_on_page(select, key, "Audio track")
 }
 
 /// The player's options button: one menu with a row per option (audio track, subtitles, speed,
@@ -510,11 +523,16 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
+        .focus_ring_radius(12.0)
         .w(width)
         .gap(6.0)
-        .on_press({
+        .on_press_tx({
             let item = item.clone();
-            move |s: &mut App| s.open(&item)
+            move |s: &mut App, tx: &mut Tx| {
+                // A click focuses the card too: it's the one to come back to.
+                s.nav.note_focus(tx.focused());
+                s.open(&item);
+            }
         })
         .child(art)
         .child(
@@ -593,14 +611,17 @@ fn section(title: &str, t: &Theme) -> El {
         .role("heading")
 }
 
-fn scroll_page(key: &str, content: El) -> El {
-    col()
-        .key(key.to_owned())
+/// The page showing, in its scroll view, which puts it back where it was left as it appears.
+fn scroll_page(s: &App, content: El) -> El {
+    let view = col()
+        .key(nav::page_key(s.page()))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .child(content.w_full().padding(28.0).gap(26.0))
+        .on_mount(|s: &mut App, tx: &mut Tx| s.nav.arrive(tx))
+        .child(content.w_full().padding(28.0).gap(26.0));
+    nav::track_scroll(view, s.nav.scroll())
 }
 
 /// "Quick Connect code 1 2 3 4 5 6": spaced so a screen reader reads digits, not a number.
@@ -643,7 +664,13 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                     if let Some(e) = error {
                         field = field.error(e.clone());
                     }
-                    field.build(kit(dark)).key("server-url")
+                    // Up and Down go on to the buttons, as a controller has no Tab.
+                    leave_on_arrows::<App>(
+                        field.build(kit(dark)).key("server-url"),
+                        "server-url",
+                        "Server address",
+                    )
+                    .w_full()
                 });
             let mut actions = row().w_full().gap(10.0).items_center();
             if s.adding_server {
@@ -662,7 +689,7 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                     )
                     .on_press(|s: &mut App| {
                         s.browse_offline = true;
-                        s.nav = vec![Page::Downloads];
+                        s.nav = Nav::new(Page::Downloads);
                     }),
                 );
             }
@@ -738,7 +765,12 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     let band = titlebar(insets, t.bg)
         .key("signin/titlebar")
         .build(kit(dark));
-    col().w_full().h_full().child(band).child(page)
+    col()
+        .w_full()
+        .h_full()
+        .directional_focus()
+        .child(band)
+        .child(page)
 }
 
 // --- Shell: header + pages -----------------------------------------------------------------------
@@ -752,9 +784,16 @@ fn shell(s: &App, t: &Theme, dark: bool, scale: f32, insets: ChromeInsets) -> El
         Page::Settings => settings_page(s, t, dark),
         Page::Search => search_page(s, t, dark, scale),
     };
+    // Arrows (and a controller's d-pad) move focus to the nearest control their way, across the
+    // header and the page. Each key notes where focus is, to bring it back with the page.
     col()
         .w_full()
         .h_full()
+        .directional_focus()
+        .on_key_preview(|s: &mut App, _: &KeyEvent, tx: &mut Tx| {
+            s.nav.note_focus(tx.focused());
+            false
+        })
         .child(header(s, t, dark, insets))
         .child(el().w_full().h(1.0).fill(t.separator))
         .child(page)
@@ -818,7 +857,7 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
             right = right.child(button("signin", "Sign in", t, true, dark).on_press(
                 |s: &mut App| {
                     s.browse_offline = false;
-                    s.nav = vec![Page::Home];
+                    s.nav = Nav::new(Page::Home);
                 },
             ));
         }
@@ -1058,7 +1097,7 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .map(|r| card(s, &r.item, scale, t, dark)),
             ));
     }
-    scroll_page("page/home", content)
+    scroll_page(s, content)
 }
 
 fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
@@ -1122,7 +1161,7 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
             ));
         }
     }
-    scroll_page(&format!("page/folder/{}", parent.id), content)
+    scroll_page(s, content)
 }
 
 fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
@@ -1229,7 +1268,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         .items_start()
         .child(poster(s, &item, pw, ph, scale, t))
         .child(info);
-    scroll_page(&format!("page/detail/{}", item.id), col().child(content))
+    scroll_page(s, col().child(content))
 }
 
 fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
@@ -1250,7 +1289,12 @@ fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
         .max_w(560.0)
         .gap(8.0)
         .items_center()
-        .child(el().grow(1.0).min_w(0.0).child(field))
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                // Down goes on to the results.
+                .child(leave_on_arrows::<App>(field, "search-field", "Search").w_full()),
+        )
         .child(button("search-go", "Search", t, true, dark).on_press(|s: &mut App| s.run_search()));
     let mut content = col().child(bar);
     if let Some(search) = &s.search {
@@ -1282,7 +1326,7 @@ fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             }
         }
     }
-    scroll_page("page/search", content)
+    scroll_page(s, content)
 }
 
 fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
@@ -1537,7 +1581,7 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
         }
         content = content.child(list);
     }
-    scroll_page("page/downloads", content)
+    scroll_page(s, content)
 }
 
 /// Every server signed in to: the one in use, a way to switch to each other, sign out of
@@ -1632,7 +1676,11 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
     );
     if Updater::enabled() {
         updates_col = updates_col
-            .child(track_picker)
+            .child(leave_on_arrows::<App>(
+                track_picker,
+                "update-channel",
+                "Update channel",
+            ))
             .child(
                 text(if current == Track::Nightly {
                     NIGHTLY_BLURB
@@ -1702,7 +1750,7 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
                 .key("autoplay"),
         );
     scroll_page(
-        "page/settings",
+        s,
         content
             .child(playback)
             .child(skipping_section(s, t, dark))
@@ -1740,6 +1788,8 @@ fn skipping_section(s: &App, t: &Theme, dark: bool) -> El {
         })
         .build(k)
         .key(format!("skip/{name}"));
+        // Up and Down go on to the next kind, rather than through its options.
+        let picker = leave_on_arrows::<App>(picker, &format!("skip/{name}"), name);
         group = group.child(
             row()
                 .gap(12.0)
@@ -1920,7 +1970,12 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
         return;
     };
     let k = kit(dark);
-    let mut actions = row().w_full().gap(8.0).justify_end().items_center();
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .items_center()
+        .directional_focus();
     // What the dialog says past its description; the actions go last.
     let mut body = col().w_full().gap(16.0).shrink().min_h(0.0);
     let (title, description) = match &u.phase {
@@ -2563,7 +2618,9 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::PageUp => s.step_chapter(false),
             Key::Right if shift => s.step_chapter(true),
             Key::Left if shift => s.step_chapter(false),
+            // Return reaches here when no control has focus: a controller's A plays and pauses.
             Key::Text(c) if c == " " || c == "k" => p.toggle(),
+            Key::Enter => p.toggle(),
             Key::Left => p.seek(p.time() - 10.0),
             Key::Right => p.seek(p.time() + 30.0),
             Key::Up => {
@@ -2593,10 +2650,23 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_search(tx);
         return true;
     }
+    // Backspace goes back too, when no text field has it.
+    let back = matches!(event.key, Key::Escape)
+        || (matches!(event.key, Key::Backspace)
+            && !(event.mods.cmd || event.mods.ctrl || event.mods.alt));
     match &event.key {
-        Key::Escape if s.adding_server => s.cancel_add_server(),
-        Key::Escape if s.nav.len() > 1 => s.back(),
-        _ => return false,
+        _ if back && s.adding_server => s.cancel_add_server(),
+        _ if back && s.nav.len() > 1 => s.back(),
+        _ => return nav::unhandled_arrow(event, tx, Some(landing(s))),
     }
     true
+}
+
+/// Where the arrows start when nothing has focus: the sign-in card, or the page showing.
+fn landing(s: &App) -> String {
+    if s.adding_server || (s.session.is_none() && !s.browse_offline) {
+        "signin".to_owned()
+    } else {
+        nav::page_key(s.page())
+    }
 }
