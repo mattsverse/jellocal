@@ -4,6 +4,25 @@ A desktop Jellyfin client built with [Rune](https://github.com/anomalyco/rune). 
 Connect, browse your libraries, stream, and download for offline use. A downloaded item always
 plays from the local file, whether or not the server is reachable.
 
+## Installing
+
+With [Homebrew](https://brew.sh) on macOS (Apple silicon and Intel), install the signed,
+notarized app into Applications with the cask:
+
+```sh
+brew install --cask mattsverse/tap/jellocal
+```
+
+With Homebrew on Linux (x86_64 and aarch64), use the formula. It installs only the binary, so
+GStreamer's plugins come from the system's packages (see [Platform notes](#platform-notes)):
+
+```sh
+brew install mattsverse/tap/jellocal
+```
+
+Otherwise, download the `.dmg`, the `.deb`/`.rpm` or an archive from the
+[latest release](https://github.com/mattsverse/jellocal/releases/latest).
+
 ## Running
 
 ```sh
@@ -158,7 +177,12 @@ packages (`assets/linux/nfpm.yaml`) depend on GStreamer and its plugins.
 **Stable.** Commit with conventional messages (the lefthook `commit-msg` hook checks them).
 release-please keeps a release PR on `main`; merging it creates a draft release and its tag,
 and `.github/workflows/release.yml` builds every platform from that tag, attaches the assets with
-a `SHA256SUMS`, and publishes the release. A published release's assets never change.
+a `SHA256SUMS`, and publishes the release. A published release's assets never change. Once it's
+published, `.github/workflows/homebrew.yml` points `Casks/jellocal.rb` (the universal `.dmg`) and
+`Formula/jellocal.rb` (the Linux archives) in
+[mattsverse/homebrew-tap](https://github.com/mattsverse/homebrew-tap) at it, writing them with
+`scripts/release.py cask` and `scripts/release.py formula` from the published `SHA256SUMS`. To
+redo only the tap update, run the Publish Homebrew formula and cask workflow with the tag.
 
 **Nightly.** `.github/workflows/nightly.yml` tags `main` as `v<next patch>-nightly.<commit time>`
 when it has changed since the last nightly and release, builds it the same way as a
@@ -170,8 +194,9 @@ the next release; going back to Stable from a nightly waits for that release rat
 back. The download is checked against the release's `SHA256SUMS`; on macOS the new app must
 also pass `codesign --verify`, Gatekeeper (notarized) and come from the same Developer ID team
 as the running one, then it replaces the `.app` and restarts. Linux and Windows archives replace
-the binary. A `.deb`/`.rpm` install is left to the package manager, and builds from source never
-update.
+the binary. The Homebrew cask's app updates itself the same way (the cask says `auto_updates`); a
+Homebrew formula install (Linux) is left to `brew upgrade`, a `.deb`/`.rpm` install to the package
+manager, and builds from source never update.
 
 ### One-time repository setup
 
@@ -183,6 +208,8 @@ Repository secrets, the same as Postden's:
 - `APPLE_CERTIFICATE_P12` (a *Developer ID Application* certificate and key, base64),
   `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_SPECIFIC_PASSWORD`.
   Releases need them: macOS updates only install a notarized app from the same team.
+- `HOMEBREW_TAP_TOKEN`: a fine-grained PAT with contents read/write on
+  `mattsverse/homebrew-tap`, to update the cask and formula.
 
 ## How it's put together
 

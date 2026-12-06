@@ -64,5 +64,69 @@ class ConfigTests(unittest.TestCase):
         release.check_config()
 
 
+def sums(version="1.2.3"):
+    """A SHA256SUMS listing for a release's assets, digests 0…, 1…, 2…, plus a .deb."""
+    names = list(release.tap_assets(version).values()) + [f"jellocal_{version}_amd64.deb"]
+    return "".join(f"{str(i) * 64}  {name}\n" for i, name in enumerate(names))
+
+
+class FormulaTests(unittest.TestCase):
+    def test_installs_the_linux_archive_for_the_cpu(self):
+        formula = release.render_formula("1.2.3", release.parse_sums(sums()))
+        base = "https://github.com/mattsverse/jellocal/releases/download/v1.2.3/"
+        self.assertNotIn("universal", formula)
+        self.assertIn("depends_on :linux", formula)
+        self.assertIn(f'url "{base}jellocal-1.2.3-aarch64-unknown-linux-gnu.tar.gz"\n    sha256 "{"1" * 64}"', formula)
+        self.assertIn(f'url "{base}jellocal-1.2.3-x86_64-unknown-linux-gnu.tar.gz"\n    sha256 "{"2" * 64}"', formula)
+        self.assertIn('  version "1.2.3"\n', formula)
+        self.assertIn('bin.install "jellocal"', formula)
+
+    def test_needs_every_archive_in_the_sums(self):
+        with self.assertRaises(ValueError):
+            release.render_formula("1.2.3", {})
+
+    def test_rejects_nightlies_and_malformed_sums(self):
+        with self.assertRaises(ValueError):
+            release.render_formula("1.2.4-nightly.5", release.parse_sums(sums()))
+        with self.assertRaises(ValueError):
+            release.parse_sums("not a checksum  jellocal.tar.gz\n")
+
+    def test_never_downgrades_the_tap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "Formula/jellocal.rb"
+            release.write_formula(output, "1.10.0", sums("1.10.0"))
+            with self.assertRaises(ValueError):
+                release.write_formula(output, "1.9.0", sums("1.9.0"))
+            release.write_formula(output, "1.10.0", sums("1.10.0"))
+            release.write_formula(output, "1.10.1", sums("1.10.1"))
+            self.assertIn('  version "1.10.1"\n', output.read_text())
+
+
+class CaskTests(unittest.TestCase):
+    def test_installs_the_universal_dmg(self):
+        cask = release.render_cask("1.2.3", release.parse_sums(sums()))
+        self.assertIn('  version "1.2.3"\n', cask)
+        self.assertIn(f'  sha256 "{"0" * 64}"\n', cask)
+        self.assertIn("/releases/download/v#{version}/Jellocal-#{version}-universal.dmg", cask)
+        self.assertIn('app "Jellocal.app"', cask)
+
+    def test_needs_the_dmg_in_the_sums(self):
+        with self.assertRaises(ValueError):
+            release.render_cask("1.2.3", {})
+
+    def test_never_downgrades_the_tap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "Casks/jellocal.rb"
+            release.write_cask(output, "1.10.0", sums("1.10.0"))
+            with self.assertRaises(ValueError):
+                release.write_cask(output, "1.9.0", sums("1.9.0"))
+
+    def test_quits_and_zaps_by_the_bundle_identifier(self):
+        identifier = plistlib.loads((release.ROOT / "assets/macos/Info.plist").read_bytes())["CFBundleIdentifier"]
+        cask = release.render_cask("1.2.3", release.parse_sums(sums()))
+        self.assertIn(f'uninstall quit: "{identifier}"', cask)
+        self.assertIn(f"~/Library/Preferences/{identifier}.plist", cask)
+
+
 if __name__ == "__main__":
     unittest.main()
