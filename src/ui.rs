@@ -678,28 +678,18 @@ fn scroll_page(s: &App, content: El) -> El {
     )
 }
 
-/// The page showing's scroll `view`, which puts the page back where it was left as it appears
-/// and keeps track of its scroll after. A library still being listed (opened, or listed again
-/// after playback) is a view of its own until the list is there: its placeholders say nothing
-/// about where the page was left, and the control to focus again isn't there yet.
+/// The page showing's scroll `view`, put back where it was left as it appears (see
+/// [`nav::page_view`]): once its list is there, for a library still being listed.
 fn page_view(s: &App, view: El) -> El {
-    if listing(s) {
-        // Inside a wrapper of its own, so it mounts afresh when the list is there, under the
-        // page's key all along (where arrows land, and what's inside the page).
-        s.nav.relisting();
-        return col()
-            .key(format!("{}/listing", nav::page_key(s.page())))
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(view);
-    }
-    nav::track_scroll(
-        view.on_mount(|s: &mut App, tx: &mut Tx| {
+    nav::page_view(
+        view,
+        &s.nav,
+        listing(s),
+        |s: &mut App| &mut s.nav,
+        |s: &mut App, tx: &mut Tx| {
             let menu_open = s.menu.is_some();
             s.nav.arrive(tx, !menu_open);
-        }),
-        &s.nav,
+        },
     )
 }
 
@@ -1329,24 +1319,10 @@ fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) ->
     let library = library.clone();
     button(key, "Clear filters", t, false, dark).on_press_tx(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
-        // Gone once the filters are: focus goes to the Filter button now, and comes back on it
-        // when the library is listed again.
-        s.nav.remember("folder/filter");
+        // Gone once the filters are: focus goes on to the Filter button.
         tx.focus("folder/filter", tx.focus_visible());
         s.change_view(&library, |v| v.filters = Filters::default());
     })
-}
-
-/// Notes where focus is as a library's toolbar takes it: while the library is listed, its page
-/// mounts afresh once the list is there and puts focus back where it was noted.
-///
-/// A button remembered while the list changes stays: a key that moves on from it (Tab, an
-/// arrow) has already let it go through the shell's key preview, and focus landing by itself
-/// (a menu closing, the page mounting afresh) doesn't replace it.
-fn note_when_focused(s: &mut App, focused: bool, tx: &mut Tx) {
-    if focused {
-        s.nav.note_focus_moved(tx);
-    }
 }
 
 /// A library's sort and filter menus, a way to clear its filters, and how many items it lists.
@@ -1405,7 +1381,6 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/sort")
-        .on_focus_change(note_when_focused)
         .on_press_tx(|s: &mut App, tx: &mut Tx| {
             s.nav.note_focus(tx);
             s.toggle_menu(Menu::Sort);
@@ -1425,8 +1400,6 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
                 .checked(view.sort == sort)
                 .on_select(move |s: &mut App| {
                     s.menu = None;
-                    // The list changes under the page: it comes back on Sort.
-                    s.nav.remember("folder/sort");
                     s.change_view(&p, |v| v.choose_sort(sort));
                 }),
         );
@@ -1441,7 +1414,6 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
                     .checked(view.descending == descending)
                     .on_select(move |s: &mut App| {
                         s.menu = None;
-                        s.nav.remember("folder/sort");
                         s.change_view(&p, |v| v.descending = descending);
                     }),
             );
@@ -1465,7 +1437,6 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/filter")
-        .on_focus_change(note_when_focused)
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             s.nav.note_focus(tx);
             s.toggle_filter_menu(&target);
@@ -1503,7 +1474,6 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
                         .key(format!("folder/status/{status:?}"))
                         .checked(filters.status == status)
                         .on_select(move |s: &mut App| {
-                            s.nav.remember("folder/filter");
                             s.change_view(&target, |v| v.filters.status = status);
                         }),
                 )
@@ -1518,7 +1488,6 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
             .key("folder/filter/favorites")
             .checked(filters.favorites)
             .on_select(move |s: &mut App| {
-                s.nav.remember("folder/filter");
                 s.change_view(&target, |v| v.filters.favorites = !v.filters.favorites);
             }),
     );
@@ -1582,7 +1551,6 @@ fn finish_filter_menu(mut menu: KitMenu, parent: &BaseItem, filters: &Filters, k
                 .key("folder/filter/clear")
                 .on_select(move |s: &mut App| {
                     s.menu = None;
-                    s.nav.remember("folder/filter");
                     s.change_view(&target, |v| v.filters = Filters::default());
                 }),
         );
@@ -1612,7 +1580,6 @@ fn filter_rows<T: Ord + Clone + ToString + 'static>(
                     .checked(chosen.contains(&value))
                     .on_select(move |s: &mut App| {
                         let value = value.clone();
-                        s.nav.remember("folder/filter");
                         s.change_view(&target, move |v| {
                             let set = field(&mut v.filters);
                             if !set.remove(&value) {

@@ -38,10 +38,10 @@ struct Entry {
     /// Whether the page was listed afresh (a library after playback, or sorted another way)
     /// since it was left, so its rows may have moved.
     relisted: Cell<bool>,
-    /// Set by [`Nav::remember`]: `focus` was chosen for the page's return (a toolbar button
-    /// standing in while the list changes), and focus moving meanwhile (the menu closing, the
-    /// page mounting afresh) doesn't replace it until the page is back.
-    pinned: Cell<bool>,
+    /// Set while the page shows before its content is there (a library being listed): it's put
+    /// back where it was left once the content arrives, and its placeholders' layout isn't
+    /// where it was left.
+    waiting: Rc<Cell<bool>>,
 }
 
 impl Entry {
@@ -54,7 +54,7 @@ impl Entry {
             window: Rc::new(Cell::new((0.0, 0.0))),
             restoring: Rc::new(Cell::new(false)),
             relisted: Cell::new(false),
-            pinned: Cell::new(false),
+            waiting: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -84,25 +84,6 @@ impl Nav {
 
     /// Notes that a key is leaving what shows (the player, a page), so the page that comes back
     /// shows its focus ring, whatever had focus.
-    /// Notes that the page showing is being listed afresh (see `Entry::relisted`).
-    pub fn relisting(&self) {
-        if let Some(entry) = self.stack.last() {
-            entry.relisted.set(true);
-        }
-    }
-
-    /// Notes `key` as the control to focus when the page is back: one standing in for a control
-    /// that's about to go (Clear filters, gone once the filters are).
-    pub fn remember(&mut self, key: &str) {
-        if let Some(entry) = self.stack.last() {
-            entry.pinned.set(false);
-        }
-        self.note(Some(key), true);
-        if let Some(entry) = self.stack.last() {
-            entry.pinned.set(true);
-        }
-    }
-
     pub fn keys_drove(&self) {
         self.by_keys.set(true);
     }
@@ -126,17 +107,7 @@ impl Nav {
     /// page is back. Inside a [`leave_on_arrows`] control it's that control, whose key is its
     /// own (a segmented control's options are keyed alike in every one). An unkeyed one (`#n`,
     /// its place among its siblings) can't be found again.
-    /// A key or a press notes it: it replaces one [`Nav::remember`] pinned.
     pub fn note_focus(&mut self, tx: &Tx) {
-        if let Some(entry) = self.stack.last() {
-            entry.pinned.set(false);
-        }
-        self.note_focus_moved(tx);
-    }
-
-    /// [`Nav::note_focus`] as focus moves by itself (a control taking it), which leaves one
-    /// [`Nav::remember`] pinned in place.
-    pub fn note_focus_moved(&mut self, tx: &Tx) {
         let in_page = self
             .stack
             .last()
@@ -155,7 +126,6 @@ impl Nav {
         }
         if let (Some(entry), Some(key)) = (self.stack.last_mut(), key)
             && !key.starts_with('#')
-            && !entry.pinned.get()
         {
             entry.focus = Some(key);
             entry.focus_in_page = in_page;
@@ -195,7 +165,7 @@ impl Nav {
         // Resized, or listed afresh: its rows have moved, so the saved offset no longer shows
         // what it did.
         let moved = entry.relisted.take();
-        entry.pinned.set(false);
+        entry.waiting.set(false);
         let resized = moved || entry.window.get() != self.window.get();
         let y = entry.scroll.get();
         // Only a control inside the page can bring its scroll along; one in the header can't.
@@ -243,17 +213,56 @@ pub fn page_key(page: &Page) -> String {
     }
 }
 
+/// The page showing's scroll `view`, which puts the page back where it was left as it appears
+/// (`arrive`, which calls [`Nav::arrive`]; `nav_of` finds the state's [`Nav`]) and keeps track of
+/// its scroll after. A page shown while its content is `loading` (a library being listed) waits
+/// for it: the restore happens once it's there, as an empty element that mounts with it. A page
+/// already showing that lists afresh (sorted or filtered another way) stays as it is, focus and
+/// all, so nothing moves what the user is doing; its rows are marked as moved for a later return.
+pub fn page_view<S: 'static>(
+    view: El,
+    nav: &Nav,
+    loading: bool,
+    nav_of: fn(&mut S) -> &mut Nav,
+    arrive: fn(&mut S, &mut Tx),
+) -> El {
+    let Some(entry) = nav.stack.last() else {
+        return view;
+    };
+    if loading {
+        entry.relisted.set(true);
+    }
+    let ready = (!loading && entry.waiting.get()).then(|| {
+        el().key("nav/arrive")
+            .a11y_hidden()
+            .on_mount(move |s: &mut S, tx: &mut Tx| arrive(s, tx))
+    });
+    let view = view
+        .on_mount(move |s: &mut S, tx: &mut Tx| {
+            if loading {
+                if let Some(entry) = nav_of(s).stack.last() {
+                    entry.waiting.set(true);
+                }
+            } else {
+                arrive(s, tx);
+            }
+        })
+        .children(ready);
+    track_scroll(view, nav)
+}
+
 /// Keeps the page showing's scroll up to date as its scroll `view` moves or resizes, with the
 /// window's size at the time, except while the page waits for its scroll to be put back.
 pub fn track_scroll(view: El, nav: &Nav) -> El {
     let Some(entry) = nav.stack.last() else {
         return view;
     };
-    let (scroll, left_at, window, restoring) = (
+    let (scroll, left_at, window, restoring, waiting) = (
         Rc::clone(&entry.scroll),
         Rc::clone(&entry.window),
         Rc::clone(&nav.window),
         Rc::clone(&entry.restoring),
+        Rc::clone(&entry.waiting),
     );
     let page = page_key(&entry.page);
     view.on_focus_within_change_any(move |within, tx: &mut Tx| {
@@ -272,6 +281,10 @@ pub fn track_scroll(view: El, nav: &Nav) -> El {
         // A fresh layout at the top before the restore lands; any movement ends the wait, as
         // does a page grown too short to scroll that far (the jump, clamped, goes nowhere).
         if restoring.get() && at.source == ScrollSource::None && at.max[1] + 0.5 >= scroll.get() {
+            return;
+        }
+        // Placeholders laid out while the content loads: not where the page was left.
+        if waiting.get() && at.source == ScrollSource::None {
             return;
         }
         restoring.set(false);
@@ -461,25 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn a_remembered_control_holds_until_a_key_or_the_page_coming_back() {
-        let mut nav = Nav::new(folder("a"));
-        nav.remember("folder/filter");
-        nav.note(Some("folder/sort"), true);
-        assert_eq!(
-            nav.stack[0].focus.as_deref(),
-            Some("folder/filter"),
-            "focus moving by itself (the page mounting afresh) leaves it"
-        );
-        nav.note_focus(&Tx::default());
-        nav.note(Some("card/x"), true);
-        assert_eq!(
-            nav.stack[0].focus.as_deref(),
-            Some("card/x"),
-            "a key unpins it"
-        );
-    }
-
-    #[test]
     fn page_keys_name_the_page() {
         assert_eq!(page_key(&Page::Home), "page/home", "home");
         assert_eq!(page_key(&folder("x")), "page/folder/x", "a folder by id");
@@ -488,6 +482,10 @@ mod tests {
     // --- Headless runs of Rune, with these pieces in pages like the app's. -------------------
 
     #[derive(Default)]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "a test page's switches, one per layout it stands in for"
+    )]
     struct S {
         nav: Option<Nav>,
         opened: usize,
@@ -499,6 +497,10 @@ mod tests {
         /// The cards page as a detail page: a tall header, then a row of cards that scrolls
         /// sideways.
         strip: bool,
+        /// The cards page's list still on its way (placeholders, as a library being listed).
+        loading: bool,
+        /// A toolbar button above the cards page's list (as a library's Sort).
+        toolbar: bool,
     }
 
     impl S {
@@ -523,8 +525,8 @@ mod tests {
                     s.nav().push(Page::Downloads);
                 })
         };
-        let content = if s.bare {
-            col()
+        let content = if s.bare || (s.loading && page == &Page::Home) {
+            col().child(el().size(100.0, 100.0))
         } else if s.strip && page == &Page::Home {
             col().w_full().child(el().size(100.0, 400.0)).child(
                 el().w_full()
@@ -550,17 +552,23 @@ mod tests {
         } else {
             col().child(button("other"))
         };
-        if let Some(nav) = nav {
-            nav.see_window(cx.window_size());
-        }
+        let content = col()
+            .w_full()
+            .children((s.toolbar && page == &Page::Home).then(|| button("tool")))
+            .child(content);
+        let nav = nav.expect("run() starts with a Nav");
+        nav.see_window(cx.window_size());
         let view = col()
             .key(page_key(page))
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .on_mount(|s: &mut S, tx: &mut Tx| s.nav().arrive(tx, true))
             .child(content);
+        let loading = s.loading && page == &Page::Home;
+        let view = page_view(view, nav, loading, S::nav, |s: &mut S, tx: &mut Tx| {
+            s.nav().arrive(tx, true);
+        });
         col()
             .w_full()
             .h_full()
@@ -570,10 +578,7 @@ mod tests {
                 false
             })
             .child(row().child(button("header")))
-            .child(match nav {
-                Some(nav) => track_scroll(view, nav),
-                None => view,
-            })
+            .child(view)
     }
 
     fn button(key: &str) -> El {
@@ -596,7 +601,8 @@ mod tests {
         unhandled_arrow(ev, tx, landing)
     }
 
-    fn run(state: S, view: fn(&S, &mut Cx<S>) -> El) -> Runtime<S> {
+    fn run(mut state: S, view: fn(&S, &mut Cx<S>) -> El) -> Runtime<S> {
+        state.nav();
         let mut rt = Runtime::new(state, view, (450.0, 300.0), Env::new(true, 1.0));
         rt.on_key = Some(on_key);
         rt.frame(0.0);
@@ -809,6 +815,58 @@ mod tests {
             "without scrolling the page: {}",
             rt.state.nav().scroll().get()
         );
+    }
+
+    #[test]
+    fn a_page_listing_afresh_as_it_shows_keeps_focus_where_it_is() {
+        let state = S {
+            toolbar: true,
+            ..S::default()
+        };
+        let mut rt = run(state, cards);
+        press(&mut rt, Key::Down);
+        assert_eq!(focus(&rt), Some("tool"), "on the toolbar, as on Sort");
+        // Sorted another way: the list goes, and comes back.
+        rt.update(|s, _| s.loading = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        press(&mut rt, Key::Up);
+        assert_eq!(
+            focus(&rt),
+            Some("header"),
+            "a move meanwhile, up to the header"
+        );
+        rt.update(|s, _| s.loading = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(focus(&rt), Some("header"), "stays where the user took it");
+    }
+
+    #[test]
+    fn a_page_shown_while_it_lists_is_put_back_once_it_has() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        assert_eq!(focus(&rt), Some("card/24"), "seven rows down");
+        press(&mut rt, Key::Enter);
+        // Listed afresh on the way back (as after playback): placeholders first.
+        rt.update(|s, _| s.loading = true);
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.nav().page(), &Page::Home, "back home");
+        assert!(
+            rt.state.nav().scroll().get() > 0.0,
+            "the placeholders didn't overwrite where it was left"
+        );
+        rt.update(|s, _| s.loading = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(focus(&rt), Some("card/24"), "the card has focus again");
+        let (_, y) = rt.find("card/24").expect("the card is shown");
+        assert!((0.0..300.0).contains(&y), "in view: {y}");
     }
 
     #[test]
