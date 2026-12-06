@@ -61,6 +61,18 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// copied (Opus or DTS into MP4, say).
 const ORIGINAL_AUDIO_BITRATE: u32 = 320_000;
 
+/// What a card shows of an item, asked for with each listing.
+const CARD_FIELDS: [(&str, &str); 3] = [
+    ("fields", "Overview,PrimaryImageAspectRatio"),
+    ("enableImageTypes", LISTED_IMAGES),
+    ("imageTypeLimit", "1"),
+];
+
+/// Query pairs with owned values, as [`Client::get`] takes them.
+fn borrowed<'a>(pairs: &'a [(&'a str, String)]) -> Vec<(&'a str, &'a str)> {
+    pairs.iter().map(|(k, v)| (*k, v.as_str())).collect()
+}
+
 /// `key=value&...` with each value percent-encoded.
 /// The images a listing asks about: posters, and backdrops for the page an item opens to. Jellyfin
 /// fills in an episode's inherited (series) backdrop only when logos are asked for too.
@@ -367,8 +379,8 @@ impl Client {
     /// The children of `parent`, shaped by what it is: a library root lists its movies, series or
     /// albums recursively (as Jellyfin's own clients do), a series its seasons, a season its
     /// episodes, an album its tracks, and anything else its direct children. Series, seasons,
-    /// albums and playlists keep their own order; everything else is sorted and filtered by
-    /// `view`.
+    /// albums and playlists keep their own order; a library is sorted and filtered by `view`,
+    /// and other folders by name.
     pub fn children(
         &self,
         parent: &BaseItem,
@@ -376,41 +388,77 @@ impl Client {
         start: usize,
         limit: usize,
     ) -> ApiResult<ItemsResult> {
+        let mut q = self.listing(parent, view)?;
+        q.extend([
+            ("startIndex", start.to_string()),
+            ("limit", limit.to_string()),
+        ]);
+        q.extend(CARD_FIELDS.map(|(k, v)| (k, v.to_owned())));
+        self.get("/Items", &borrowed(&q))
+    }
+
+    /// The ids of everything `library` lists with `view`'s filters, in a random order the server
+    /// draws once, so a random listing pages through one order instead of drawing afresh (and
+    /// repeating itself) for each page.
+    pub fn shuffled_ids(&self, library: &BaseItem, view: &browse::View) -> ApiResult<Vec<String>> {
+        let mut q = self.listing(library, view)?;
+        q.extend([
+            ("enableImages", "false".to_owned()),
+            ("enableUserData", "false".to_owned()),
+        ]);
+        let res: ItemsResult = self.get("/Items", &borrowed(&q))?;
+        Ok(res.items.into_iter().map(|i| i.id).collect())
+    }
+
+    /// `ids`' items for cards, in the order given; one that's gone since is left out.
+    pub fn items_in_order(&self, ids: &[String]) -> ApiResult<Vec<BaseItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let user = self.user_id()?;
-        let start_s = start.to_string();
-        let limit_s = limit.to_string();
-        let mut q: Vec<(&str, &str)> = vec![
-            ("userId", user),
-            ("startIndex", &start_s),
-            ("limit", &limit_s),
-            ("fields", "Overview,PrimaryImageAspectRatio"),
-            ("enableImageTypes", LISTED_IMAGES),
-            ("imageTypeLimit", "1"),
-        ];
+        let joined = ids.join(",");
+        let mut q = vec![("userId", user), ("ids", joined.as_str())];
+        q.extend(CARD_FIELDS);
+        let res: ItemsResult = self.get("/Items", &q)?;
+        let mut items = res.items;
+        items.sort_by_key(|i| ids.iter().position(|id| *id == i.id));
+        Ok(items)
+    }
+
+    /// What lists `parent`'s children (see [`Self::children`]), without paging.
+    fn listing(
+        &self,
+        parent: &BaseItem,
+        view: &browse::View,
+    ) -> ApiResult<Vec<(&'static str, String)>> {
+        let mut q = vec![("userId", self.user_id()?.to_owned())];
         let ordered = matches!(
             parent.kind.as_str(),
             "Series" | "Season" | "MusicAlbum" | "Playlist"
         );
-        let view_params = if ordered {
-            q.push(("sortBy", "ParentIndexNumber,IndexNumber,SortName"));
-            Vec::new()
+        let library = browse::Library::of(parent);
+        if ordered {
+            q.push((
+                "sortBy",
+                "ParentIndexNumber,IndexNumber,SortName".to_owned(),
+            ));
+        } else if let Some(library) = library {
+            q.extend(view.params(library));
         } else {
-            view.params()
-        };
-        q.extend(view_params.iter().map(|(k, v)| (*k, v.as_str())));
-        let parent_id = parent.id.clone();
+            q.push(("sortBy", "SortName".to_owned()));
+        }
         if parent.kind == "MusicArtist" {
-            q.push(("artistIds", &parent_id));
-            q.push(("includeItemTypes", "MusicAlbum"));
-            q.push(("recursive", "true"));
+            q.push(("artistIds", parent.id.clone()));
+            q.push(("includeItemTypes", "MusicAlbum".to_owned()));
+            q.push(("recursive", "true".to_owned()));
         } else {
-            q.push(("parentId", &parent_id));
-            if let Some(kind) = browse::Library::of(parent).and_then(browse::Library::item_type) {
-                q.push(("includeItemTypes", kind));
-                q.push(("recursive", "true"));
+            q.push(("parentId", parent.id.clone()));
+            if let Some(kind) = library.and_then(browse::Library::item_type) {
+                q.push(("includeItemTypes", kind.to_owned()));
+                q.push(("recursive", "true".to_owned()));
             }
         }
-        self.get("/Items", &q)
+        Ok(q)
     }
 
     /// The genres, years and parental ratings of what `library` lists, to filter it by.

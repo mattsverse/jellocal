@@ -139,10 +139,12 @@ impl Sort {
         }
     }
 
-    /// Jellyfin's `sortBy`, with the name after it so equal values keep a steady order between
-    /// pages.
-    const fn sort_by(self) -> &'static str {
+    /// Jellyfin's `sortBy` in `library`, with the name after it so equal values keep a steady
+    /// order between pages. A series is played through its episodes, which its own date played
+    /// doesn't follow.
+    const fn sort_by(self, library: Library) -> &'static str {
         match self {
+            Self::DatePlayed if matches!(library, Library::Shows) => "SeriesDatePlayed,SortName",
             Self::Name => "SortName",
             Self::DateAdded => "DateCreated,SortName",
             Self::ReleaseDate => "PremiereDate,ProductionYear,SortName",
@@ -277,9 +279,9 @@ impl View {
         }
     }
 
-    /// The `/Items` query parameters that sort and filter this way.
-    pub fn params(&self) -> Vec<(&'static str, String)> {
-        let mut q = vec![("sortBy", self.sort.sort_by().to_owned())];
+    /// The `/Items` query parameters that sort and filter `library` this way.
+    pub fn params(&self, library: Library) -> Vec<(&'static str, String)> {
+        let mut q = vec![("sortBy", self.sort.sort_by(library).to_owned())];
         if self.sort != Sort::Random {
             let order = if self.descending {
                 "Descending"
@@ -365,7 +367,7 @@ mod tests {
 
     #[test]
     fn the_default_is_by_name() {
-        let q = View::default().params();
+        let q = View::default().params(Library::Movies);
         assert_eq!(
             q,
             vec![
@@ -388,7 +390,7 @@ mod tests {
                 ratings: ["PG-13".to_owned(), "R".to_owned()].into(),
             },
         };
-        let q = view.params();
+        let q = view.params(Library::Movies);
         assert_eq!(param(&q, "sortBy"), Some("DateCreated,SortName"));
         assert_eq!(param(&q, "sortOrder"), Some("Descending"));
         assert_eq!(param(&q, "filters"), Some("IsUnplayed,IsFavorite"));
@@ -403,9 +405,24 @@ mod tests {
         let mut view = View::default();
         view.choose_sort(Sort::Random);
         assert!(!view.descending);
-        assert_eq!(param(&view.params(), "sortBy"), Some("Random"));
-        assert_eq!(param(&view.params(), "sortOrder"), None);
+        assert_eq!(
+            param(&view.params(Library::Movies), "sortBy"),
+            Some("Random")
+        );
+        assert_eq!(param(&view.params(Library::Movies), "sortOrder"), None);
         assert_eq!(Sort::Random.directions(), None);
+    }
+
+    #[test]
+    fn shows_sort_by_their_episodes_last_played() {
+        let mut view = View::default();
+        view.choose_sort(Sort::DatePlayed);
+        let by = |library| param(&view.params(library), "sortBy").map(str::to_owned);
+        assert_eq!(
+            by(Library::Shows).as_deref(),
+            Some("SeriesDatePlayed,SortName")
+        );
+        assert_eq!(by(Library::Movies).as_deref(), Some("DatePlayed,SortName"));
     }
 
     #[test]

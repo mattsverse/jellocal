@@ -747,6 +747,33 @@ fn sorts_and_filters_a_library() {
     paged.extend(list(&filtered, 1, 50).items);
     assert_eq!(names(&paged), names(&all.items));
 
+    // A random order is drawn once, and its pages, asked for by id, cover every item once.
+    let random = View {
+        sort: Sort::Random,
+        ..View::default()
+    };
+    let order = client.shuffled_ids(movies, &random).unwrap();
+    let mut seen = Vec::new();
+    for chunk in order.chunks(2) {
+        let page = client.items_in_order(chunk).unwrap();
+        let ids: Vec<_> = page.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids, chunk, "a page keeps the order drawn");
+        seen.extend(ids);
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), by_name.len(), "every movie once: {seen:?}");
+
+    // Shows sort by when an episode was last played.
+    let shows = views
+        .iter()
+        .find(|v| v.collection_type.as_deref() == Some("tvshows"))
+        .expect("a shows library");
+    let mut played = View::default();
+    played.choose_sort(Sort::DatePlayed);
+    assert!(client.children(shows, &played, 0, 50).is_ok());
+
     // Nothing is unplayed and played at once; an empty answer is a list, not an error.
     let unplayed = View {
         filters: Filters {

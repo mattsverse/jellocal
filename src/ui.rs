@@ -1137,7 +1137,7 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 );
             }
             content = content.child(grid(f.items.iter().map(|i| card(s, i, scale, t, dark))));
-            if f.items.len() < f.total {
+            if f.has_more() {
                 let p = parent.clone();
                 let label = if f.loading_more {
                     "Loading more…".to_owned()

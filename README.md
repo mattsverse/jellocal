@@ -88,7 +88,7 @@ ratings the server lists for it (`/Items/Filters`). Each library offers the ones
 music has no watched state, shows nothing to resume. The server sorts and filters (`/Items`), so
 pages load as before, and a page still on its way from before a change is dropped. Each
 library's choice is remembered per server. Series, seasons, albums and playlists keep their own
-order. A random order is drawn afresh for each page, so later pages skip what's already listed.
+order. Random draws one order when it's picked and pages through it, so nothing repeats.
 
 ### Original downloads on macOS
 

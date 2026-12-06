@@ -6,12 +6,12 @@
 use crate::artwork::{Art, Artwork};
 use crate::chapters::{self, Chapter, SegmentAction};
 use crate::downloads::{self, Job};
-use crate::folders::Folders;
+use crate::folders::{Folder, Folders};
 use crate::jellyfin::audio::{self, AudioTrack};
-use crate::jellyfin::browse::{FilterOptions, Library, View};
+use crate::jellyfin::browse::{FilterOptions, Library, Sort, View};
 use crate::jellyfin::{
-    ApiError, BaseItem, Client, Markers, MediaSegment, MediaSourceInfo, Quality, SegmentKind,
-    StreamChoice, Tracks, normalize_server_url, profile,
+    ApiError, BaseItem, Client, ItemsResult, Markers, MediaSegment, MediaSourceInfo, Quality,
+    SegmentKind, StreamChoice, Tracks, normalize_server_url, profile,
 };
 use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
 use crate::queue;
@@ -34,6 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 200;
+/// A random listing's pages are asked for by id, which go in the URL: fewer keep it short.
+const RANDOM_PAGE_SIZE: usize = 100;
 const SEARCH_LIMIT: usize = 100;
 /// How many titles "More like this" shows.
 const SIMILAR_LIMIT: usize = 12;
@@ -1500,10 +1502,22 @@ impl App {
         let parent = parent.clone();
         let generation = self.generation();
         spawn("folder", move || {
-            let res = client.children(&parent, &view, 0, PAGE_SIZE);
+            let res = if view.sort == Sort::Random {
+                // One order for every page, drawn now; the cards come a page at a time.
+                client.shuffled_ids(&parent, &view).and_then(|order| {
+                    let asked = order.len().min(RANDOM_PAGE_SIZE);
+                    let items = client.items_in_order(&order[..asked])?;
+                    Ok(Folder::shuffled(order, items, asked))
+                })
+            } else {
+                client
+                    .children(&parent, &view, 0, PAGE_SIZE)
+                    .map(|r| Folder::new(r.items, r.total_record_count))
+            };
             handle.update(move |s, _| {
-                // Another account was switched to meanwhile.
-                if s.generation() != generation {
+                // Another account was switched to meanwhile, or the folder was sorted or
+                // filtered again: the answer is for a listing no longer shown.
+                if s.generation() != generation || !s.folders.is_current(&page) {
                     return;
                 }
                 let res = res.map_err(|e| match e {
@@ -1524,13 +1538,24 @@ impl App {
         };
         let view = self.view_of(parent);
         let generation = self.generation();
-        let Some(page) = self.folders.start_more(&parent.id) else {
+        let size = if view.sort == Sort::Random {
+            RANDOM_PAGE_SIZE
+        } else {
+            PAGE_SIZE
+        };
+        let Some(page) = self.folders.start_more(&parent.id, size) else {
             return;
         };
         let handle = self.handle.clone();
         let parent = parent.clone();
         spawn("folder-more", move || {
-            let res = client.children(&parent, &view, page.start, PAGE_SIZE);
+            let res = match page.ids() {
+                Some(ids) => client.items_in_order(ids).map(|items| ItemsResult {
+                    items,
+                    total_record_count: 0,
+                }),
+                None => client.children(&parent, &view, page.start, PAGE_SIZE),
+            };
             handle.update(move |s, _| {
                 if s.generation() != generation {
                     return;
