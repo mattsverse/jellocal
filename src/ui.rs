@@ -684,7 +684,15 @@ fn scroll_page(s: &App, content: El) -> El {
 /// about where the page was left, and the control to focus again isn't there yet.
 fn page_view(s: &App, view: El) -> El {
     if listing(s) {
-        return view.key(format!("{}/listing", nav::page_key(s.page())));
+        // Inside a wrapper of its own, so it mounts afresh when the list is there, under the
+        // page's key all along (where arrows land, and what's inside the page).
+        s.nav.relisting();
+        return col()
+            .key(format!("{}/listing", nav::page_key(s.page())))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(view);
     }
     nav::track_scroll(
         view.on_mount(|s: &mut App, tx: &mut Tx| s.nav.arrive(tx)),
@@ -1318,6 +1326,8 @@ fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) ->
     let library = library.clone();
     button(key, "Clear filters", t, false, dark).on_press(move |s: &mut App| {
         s.menu = None;
+        // Gone once the filters are: focus comes back on the Filter button.
+        s.nav.remember("folder/filter");
         s.change_view(&library, |v| v.filters = Filters::default());
     })
 }
