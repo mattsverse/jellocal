@@ -1339,7 +1339,7 @@ fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) ->
 /// mounts afresh once the list is there and puts focus back where it was noted.
 fn note_when_focused(s: &mut App, focused: bool, tx: &mut Tx) {
     if focused {
-        s.nav.note_focus(tx);
+        s.nav.note_focus_moved(tx);
     }
 }
 

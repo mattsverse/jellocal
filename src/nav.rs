@@ -38,6 +38,10 @@ struct Entry {
     /// Whether the page was listed afresh (a library after playback, or sorted another way)
     /// since it was left, so its rows may have moved.
     relisted: Cell<bool>,
+    /// Set by [`Nav::remember`]: `focus` was chosen for the page's return (a toolbar button
+    /// standing in while the list changes), and focus moving meanwhile (the menu closing, the
+    /// page mounting afresh) doesn't replace it until the page is back.
+    pinned: Cell<bool>,
 }
 
 impl Entry {
@@ -50,6 +54,7 @@ impl Entry {
             window: Rc::new(Cell::new((0.0, 0.0))),
             restoring: Rc::new(Cell::new(false)),
             relisted: Cell::new(false),
+            pinned: Cell::new(false),
         }
     }
 }
@@ -89,7 +94,13 @@ impl Nav {
     /// Notes `key` as the control to focus when the page is back: one standing in for a control
     /// that's about to go (Clear filters, gone once the filters are).
     pub fn remember(&mut self, key: &str) {
+        if let Some(entry) = self.stack.last() {
+            entry.pinned.set(false);
+        }
         self.note(Some(key), true);
+        if let Some(entry) = self.stack.last() {
+            entry.pinned.set(true);
+        }
     }
 
     pub fn keys_drove(&self) {
@@ -115,7 +126,17 @@ impl Nav {
     /// page is back. Inside a [`leave_on_arrows`] control it's that control, whose key is its
     /// own (a segmented control's options are keyed alike in every one). An unkeyed one (`#n`,
     /// its place among its siblings) can't be found again.
+    /// A key or a press notes it: it replaces one [`Nav::remember`] pinned.
     pub fn note_focus(&mut self, tx: &Tx) {
+        if let Some(entry) = self.stack.last() {
+            entry.pinned.set(false);
+        }
+        self.note_focus_moved(tx);
+    }
+
+    /// [`Nav::note_focus`] as focus moves by itself (a control taking it), which leaves one
+    /// [`Nav::remember`] pinned in place.
+    pub fn note_focus_moved(&mut self, tx: &Tx) {
         let in_page = self
             .stack
             .last()
@@ -134,6 +155,7 @@ impl Nav {
         }
         if let (Some(entry), Some(key)) = (self.stack.last_mut(), key)
             && !key.starts_with('#')
+            && !entry.pinned.get()
         {
             entry.focus = Some(key);
             entry.focus_in_page = in_page;
@@ -173,6 +195,7 @@ impl Nav {
         // Resized, or listed afresh: its rows have moved, so the saved offset no longer shows
         // what it did.
         let moved = entry.relisted.take();
+        entry.pinned.set(false);
         let resized = moved || entry.window.get() != self.window.get();
         let y = entry.scroll.get();
         // Only a control inside the page can bring its scroll along; one in the header can't.
@@ -434,6 +457,25 @@ mod tests {
             nav.stack[0].focus.as_deref(),
             Some("card/a"),
             "Home's focus is kept"
+        );
+    }
+
+    #[test]
+    fn a_remembered_control_holds_until_a_key_or_the_page_coming_back() {
+        let mut nav = Nav::new(folder("a"));
+        nav.remember("folder/filter");
+        nav.note(Some("folder/sort"), true);
+        assert_eq!(
+            nav.stack[0].focus.as_deref(),
+            Some("folder/filter"),
+            "focus moving by itself (the page mounting afresh) leaves it"
+        );
+        nav.note_focus(&Tx::default());
+        nav.note(Some("card/x"), true);
+        assert_eq!(
+            nav.stack[0].focus.as_deref(),
+            Some("card/x"),
+            "a key unpins it"
         );
     }
 
