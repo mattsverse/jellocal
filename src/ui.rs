@@ -292,21 +292,29 @@ fn audio_select(
     select_on_page(select, key, "Audio track")
 }
 
+/// Whether the player's options button shows: not while a stream with another track or quality
+/// is on its way, nor when there's nothing to choose (one audio track, no subtitles, no speed,
+/// and a local file, so no quality).
+fn has_player_options(s: &App, np: &crate::app::NowPlaying) -> bool {
+    let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
+    let subtitles = !np.subtitles.tracks.is_empty() && !np.player.is_audio();
+    !reopening && (np.audio.switchable(np.local) || subtitles || SPEED_SUPPORTED || !np.local)
+}
+
 /// The player's options button: one menu with a row per option (audio track, subtitles, speed,
 /// streaming quality) that shows its current value and opens its list beside it, so neither the
 /// control bar nor the menu grows much as options are added. It hides while a stream with
 /// another track or quality is on its way, and when there's nothing to choose.
 fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> El {
-    let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
+    if !has_player_options(s, np) {
+        return el();
+    }
     let audio = np.audio.switchable(np.local);
     let subtitles = if np.subtitles.tracks.is_empty() || np.player.is_audio() {
         Vec::new()
     } else {
         crate::subtitles::menu(&np.subtitles.tracks)
     };
-    if reopening || (!audio && subtitles.is_empty() && !SPEED_SUPPORTED && np.local) {
-        return el();
-    }
     let open = s.menu == Some(Menu::Player);
     // One row: its value on the right, its list (`entries`) opening to the left, as the menu
     // sits at the window's right edge.
@@ -2667,7 +2675,7 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Enter => {}
             // The Menu key (a controller's X) opens and closes the options: audio, subtitles,
             // speed and quality.
-            Key::ContextMenu => s.toggle_menu(Menu::Player),
+            Key::ContextMenu if has_player_options(s, np) => s.toggle_menu(Menu::Player),
             Key::Left => p.seek(p.time() - 10.0),
             Key::Right => p.seek(p.time() + 30.0),
             Key::Up => {
