@@ -42,6 +42,9 @@ struct Entry {
     /// back where it was left once the content arrives, and its placeholders' layout isn't
     /// where it was left.
     waiting: Rc<Cell<bool>>,
+    /// Set when a key or a press moves focus while the page waits: the user went somewhere,
+    /// so the page's restore puts back only its scroll.
+    moved_meanwhile: Cell<bool>,
 }
 
 impl Entry {
@@ -55,6 +58,7 @@ impl Entry {
             restoring: Rc::new(Cell::new(false)),
             relisted: Cell::new(false),
             waiting: Rc::new(Cell::new(false)),
+            moved_meanwhile: Cell::new(false),
         }
     }
 }
@@ -108,6 +112,9 @@ impl Nav {
     /// own (a segmented control's options are keyed alike in every one). An unkeyed one (`#n`,
     /// its place among its siblings) can't be found again.
     pub fn note_focus(&mut self, tx: &Tx) {
+        if let Some(entry) = self.stack.last().filter(|e| e.waiting.get()) {
+            entry.moved_meanwhile.set(true);
+        }
         let in_page = self
             .stack
             .last()
@@ -166,6 +173,8 @@ impl Nav {
         // what it did.
         let moved = entry.relisted.take();
         entry.waiting.set(false);
+        // Somewhere the user went while the page loaded wins over where it was left.
+        let focus = focus && !entry.moved_meanwhile.take();
         let resized = moved || entry.window.get() != self.window.get();
         let y = entry.scroll.get();
         // Only a control inside the page can bring its scroll along; one in the header can't.
@@ -218,7 +227,8 @@ pub fn page_key(page: &Page) -> String {
 /// its scroll after. A page shown while its content is `loading` (a library being listed) waits
 /// for it: the restore happens once it's there, as an empty element that mounts with it. A page
 /// already showing that lists afresh (sorted or filtered another way) stays as it is, focus and
-/// all, so nothing moves what the user is doing; its rows are marked as moved for a later return.
+/// all, so nothing moves what the user is doing. A key or a press while a page waits leaves its
+/// focus where the user took it.
 pub fn page_view<S: 'static>(
     view: El,
     nav: &Nav,
@@ -229,9 +239,6 @@ pub fn page_view<S: 'static>(
     let Some(entry) = nav.stack.last() else {
         return view;
     };
-    if loading {
-        entry.relisted.set(true);
-    }
     let ready = (!loading && entry.waiting.get()).then(|| {
         el().key("nav/arrive")
             .a11y_hidden()
@@ -239,9 +246,17 @@ pub fn page_view<S: 'static>(
     });
     let view = view
         .on_mount(move |s: &mut S, tx: &mut Tx| {
+            // A wait left unfinished (the page left before its list came) is over.
+            if let Some(entry) = nav_of(s).stack.last() {
+                entry.moved_meanwhile.set(false);
+            }
             if loading {
+                // Its rows are about to be new: where it was left gets revealed, not scrolled
+                // back to. (A page already showing that lists afresh is scrolled by the user
+                // from there, so its offset stays good.)
                 if let Some(entry) = nav_of(s).stack.last() {
                     entry.waiting.set(true);
+                    entry.relisted.set(true);
                 }
             } else {
                 arrive(s, tx);
@@ -867,6 +882,25 @@ mod tests {
         assert_eq!(focus(&rt), Some("card/24"), "the card has focus again");
         let (_, y) = rt.find("card/24").expect("the card is shown");
         assert!((0.0..300.0).contains(&y), "in view: {y}");
+    }
+
+    #[test]
+    fn a_move_while_a_page_waits_for_its_list_stays() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        rt.update(|s, _| s.loading = true);
+        press(&mut rt, Key::Escape);
+        // Back on a page still listing: up to the header meanwhile.
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("header"), "the header");
+        rt.update(|s, _| s.loading = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(focus(&rt), Some("header"), "stays where the user took it");
     }
 
     #[test]
