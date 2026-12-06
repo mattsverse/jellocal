@@ -147,6 +147,8 @@ impl Nav {
             return;
         };
         let key = page_key(&entry.page);
+        // A landing another page asked for, which found nothing to focus, is over.
+        LANDING.set(None);
         let ring = self.by_keys.take() || tx.focus_visible();
         let resized = entry.window.get() != self.window.get();
         let y = entry.scroll.get();
@@ -172,7 +174,7 @@ impl Nav {
                 }
             }
             None if ring => {
-                LANDING.set(true);
+                LANDING.set(Some(key.clone()));
                 tx.focus(key, true);
             }
             None => {}
@@ -204,9 +206,13 @@ pub fn track_scroll(view: El, nav: &Nav) -> El {
         Rc::clone(&nav.window),
         Rc::clone(&entry.restoring),
     );
-    view.on_focus_within_change_any(|within, tx: &mut Tx| {
+    let page = page_key(&entry.page);
+    view.on_focus_within_change_any(move |within, tx: &mut Tx| {
+        // The first focus into this page ends a landing on it; only one from the keys (not a
+        // click on content that loaded later) scrolls to the control.
         if within
-            && LANDING.take()
+            && LANDING.take().as_ref() == Some(&page)
+            && tx.focus_visible()
             && let Some(key) = tx.focused()
         {
             let key = key.to_owned();
@@ -236,9 +242,9 @@ thread_local! {
     static WITHIN: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The page [`unhandled_arrow`] last tried to land on, finding it had nothing to focus.
     static LANDED: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// Set while focus is asked to land on a page's first control, which [`track_scroll`]'s
-    /// view then scrolls into view (focusing doesn't, and it may be below a tall header).
-    static LANDING: Cell<bool> = const { Cell::new(false) };
+    /// The page whose first control focus is asked to land on, which [`track_scroll`]'s view
+    /// then scrolls into view (focusing doesn't, and it may be below a tall header).
+    static LANDING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Lets Up and Down leave `control` (keyed `key`, named `label`) for the control above or below,
@@ -330,7 +336,7 @@ pub fn unhandled_arrow(ev: &KeyEvent, tx: &mut Tx, landing: Landing) -> bool {
             }
             _ => {
                 LANDED.set(Some(landing.page.clone()));
-                LANDING.set(true);
+                LANDING.set(Some(landing.page.clone()));
                 Some(landing.page)
             }
         }
@@ -705,6 +711,35 @@ mod tests {
         assert!(
             (0.0..450.0).contains(&x) && (0.0..300.0).contains(&y),
             "and is in view: {x}, {y}"
+        );
+    }
+
+    #[test]
+    fn a_landing_on_an_empty_page_doesnt_scroll_later_pointer_focus() {
+        let state = S {
+            bare: true,
+            ..S::default()
+        };
+        let mut rt = run(state, cards);
+        press(&mut rt, Key::Down);
+        assert_eq!(focus(&rt), None, "nothing to land on yet");
+        // The cards arrive; one cut off at the foot of the page takes focus without the keys,
+        // as from the pointer.
+        rt.update(|s, _| s.bare = false);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, y) = rt.find("card/8").expect("the third row");
+        assert!(y > 270.0, "partly below the page: {y}");
+        rt.update(|_, tx| tx.focus("card/8", false));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(focus(&rt), Some("card/8"), "it has focus");
+        assert!(
+            rt.state.nav().scroll().get() < 0.5,
+            "without scrolling the page: {}",
+            rt.state.nav().scroll().get()
         );
     }
 

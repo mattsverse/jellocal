@@ -1608,10 +1608,16 @@ fn file_section(s: &App, item: &BaseItem, t: &Theme) -> Option<El> {
     } else {
         "Media info"
     };
+    // Focusable from the keys (nothing to press), so the arrows reach it at the foot of the page
+    // and scroll it into view: a controller has no other way to.
     Some(
         col()
             .key("item/file")
             .gap(12.0)
+            .label(title)
+            .focusable(true)
+            .keyboard_focus_only()
+            .focus_ring_radius(8.0)
             .child(section(title, t))
             .child(body),
     )
