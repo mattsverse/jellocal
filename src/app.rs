@@ -1635,18 +1635,21 @@ impl App {
         }
     }
 
+    /// Asks the server what `library` can be filtered by. Lists already here stay up while
+    /// they're asked for again, so genres and years added since show without a flicker.
     fn load_filter_options(&mut self, library: &BaseItem) {
-        if matches!(
-            self.filter_options.get(&library.id),
-            Some(Loadable::Ready(_) | Loadable::Loading)
-        ) {
-            return;
-        }
+        let shown = match self.filter_options.get(&library.id) {
+            Some(Loadable::Loading) => return,
+            Some(Loadable::Ready(_)) => true,
+            _ => false,
+        };
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             return;
         };
-        self.filter_options
-            .insert(library.id.clone(), Loadable::Loading);
+        if !shown {
+            self.filter_options
+                .insert(library.id.clone(), Loadable::Loading);
+        }
         let handle = self.handle.clone();
         let library = library.clone();
         let generation = self.generation();
@@ -1656,8 +1659,18 @@ impl App {
                 if s.generation() != generation {
                     return;
                 }
-                let options = res.map_or_else(|e| Loadable::Failed(e.to_string()), Loadable::Ready);
-                s.filter_options.insert(library.id, options);
+                match res {
+                    Ok(options) => {
+                        s.filter_options
+                            .insert(library.id, Loadable::Ready(options));
+                    }
+                    // A refresh that fails keeps the lists already shown.
+                    Err(_) if shown => {}
+                    Err(e) => {
+                        s.filter_options
+                            .insert(library.id, Loadable::Failed(e.to_string()));
+                    }
+                }
             });
         });
     }
