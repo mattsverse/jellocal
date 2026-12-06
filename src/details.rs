@@ -40,11 +40,13 @@ pub struct Progress {
 
 /// The position to resume `item` from, as playing it starts: its download's (kept up to date
 /// offline) when it has one, else the server's. `record` is the download it plays from, if any.
+/// A download watched to the end starts over, whatever the server last heard.
 pub fn resume_position(item: &BaseItem, record: Option<&DownloadRecord>) -> Option<f64> {
-    record
-        .map(|r| r.position)
-        .filter(|p| *p > 0.0)
-        .or_else(|| item.resume_seconds())
+    match record {
+        Some(r) if r.position > 0.0 => Some(r.position),
+        Some(r) if r.played => None,
+        _ => item.resume_seconds(),
+    }
 }
 
 /// Whether it's been watched (or listened) to the end: per its download, else the server.
@@ -496,6 +498,14 @@ mod tests {
         );
         record.position = 90.0;
         assert_eq!(resume_position(&item, Some(&record)), Some(90.0));
+        record.position = 0.0;
+        record.played = true;
+        assert_eq!(
+            resume_position(&item, Some(&record)),
+            None,
+            "one finished here starts over, though the server hasn't heard yet"
+        );
+        assert_eq!(progress(&item, Some(&record)).unwrap().label, "Watched");
     }
 
     #[test]

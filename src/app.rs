@@ -1453,6 +1453,16 @@ impl App {
         if self.nav.len() > 1 {
             self.nav.pop();
         }
+        // A page first opened offline gets its details once the server is back.
+        let item = match self.page() {
+            Page::Detail(item) => item.clone(),
+            Page::Folder(item) if has_details_page(item) => item.clone(),
+            _ => return,
+        };
+        let known = self.details.contains_key(&item.id) || self.details_loading.contains(&item.id);
+        if self.is_online() && !known {
+            self.load_detail(&item);
+        }
     }
 
     pub fn load_folder(&mut self, parent: &BaseItem) {
@@ -2657,7 +2667,13 @@ impl App {
                             (position * crate::jellyfin::TICKS_PER_SECOND) as i64;
                         ud.played = played;
                         s.save_download(&key);
-                        s.details.remove(&id);
+                        // The page's details (cast and all) stay; only where it's at changes.
+                        if let Some(d) = s.details.get_mut(&id) {
+                            let ud = d.user_data.get_or_insert_with(Default::default);
+                            ud.playback_position_ticks =
+                                (position * crate::jellyfin::TICKS_PER_SECOND) as i64;
+                            ud.played = played;
+                        }
                     }
                 }
             });
