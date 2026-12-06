@@ -544,7 +544,7 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
         label = format!("{label} from {server}");
     }
     let mut card = col()
-        .key(format!("card/{}", s.key_of(item).file_stem()))
+        .key(card_key(s, item))
         .role("button")
         .label(label)
         .focusable(true)
@@ -586,6 +586,16 @@ fn grid(children: impl IntoIterator<Item = El>) -> El {
 }
 
 /// Cards in one row that scrolls sideways (cast, "More like this").
+/// A card's key: one per item, on every page that shows it.
+fn card_key(s: &App, item: &BaseItem) -> String {
+    format!("card/{}", s.key_of(item).file_stem())
+}
+
+/// A cast or crew member's key, by their place in the list (one person can hold two parts).
+fn person_key(index: usize, person: &crate::jellyfin::Person) -> String {
+    format!("person/{index}/{}", person.id)
+}
+
 fn strip(children: impl IntoIterator<Item = El>) -> El {
     el().w_full()
         .scroll_x()
@@ -1954,11 +1964,16 @@ fn file_section(s: &App, item: &BaseItem, t: &Theme) -> Option<El> {
 /// Cast and crew, with their photos, in a row that scrolls sideways.
 fn cast_section(s: &App, item: &BaseItem, t: &Theme, scale: f32) -> Option<El> {
     let body = if !item.people.is_empty() {
-        strip(
-            item.people
-                .iter()
-                .enumerate()
-                .map(|(n, p)| person_card(s, item, n, p, t, scale)),
+        let key = |n: usize, p: &crate::jellyfin::Person| person_key(n, p);
+        nav::stop_at_ends(
+            strip(
+                item.people
+                    .iter()
+                    .enumerate()
+                    .map(|(n, p)| person_card(s, item, n, p, t, scale)),
+            ),
+            item.people.first().map(|p| key(0, p)),
+            item.people.last().map(|p| key(item.people.len() - 1, p)),
         )
     } else if s.details_pending(item) {
         skeleton_strip("loading/cast", PERSON_PHOTO, 8, t)
@@ -1997,7 +2012,7 @@ fn person_card(
     let label = credit
         .as_ref()
         .map_or_else(|| person.name.clone(), |c| format!("{}, {c}", person.name));
-    let key = format!("person/{index}/{}", person.id);
+    let key = person_key(index, person);
     // Nothing to press, but the arrows reach it, so a row of them scrolls into view.
     let mut card = col()
         .key(key.clone())
@@ -2039,9 +2054,11 @@ fn person_card(
 fn similar_section(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> Option<El> {
     let body = match s.similar_to(item)? {
         Loadable::Loading => skeleton_strip("loading/similar", (160.0, 240.0), 8, t),
-        Loadable::Ready(items) if !items.is_empty() => {
-            strip(items.iter().map(|i| card(s, i, scale, t, dark)))
-        }
+        Loadable::Ready(items) if !items.is_empty() => nav::stop_at_ends(
+            strip(items.iter().map(|i| card(s, i, scale, t, dark))),
+            items.first().map(|i| card_key(s, i)),
+            items.last().map(|i| card_key(s, i)),
+        ),
         // None, or it couldn't be asked: the page is complete without it.
         Loadable::Ready(_) | Loadable::Failed(_) => return None,
     };
@@ -3383,10 +3400,15 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // With nothing focused the shell's key preview doesn't run: note a key that moves or presses
     // here, so a page waiting for its list knows the user has started moving.
-    let moves = matches!(
-        event.key,
-        Key::Up | Key::Down | Key::Left | Key::Right | Key::Tab | Key::Enter
-    ) || matches!(&event.key, Key::Text(t) if t == " ");
+    let m = event.mods;
+    let plain = !(m.shift || m.cmd || m.ctrl || m.alt || m.logo);
+    let moves = match &event.key {
+        // Shift+Tab goes back through the controls.
+        Key::Tab => !(m.cmd || m.ctrl || m.alt || m.logo),
+        Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter => plain,
+        Key::Text(t) => plain && t == " ",
+        _ => false,
+    };
     if tx.focused().is_none() && moves {
         s.nav.note_focus(tx);
     }

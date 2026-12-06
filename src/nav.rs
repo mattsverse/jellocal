@@ -44,7 +44,7 @@ struct Entry {
     waiting: Rc<Cell<bool>>,
     /// Set when a key or a press moves focus while the page waits: the user went somewhere,
     /// so the page's restore puts back only its scroll.
-    moved_meanwhile: Cell<bool>,
+    moved_meanwhile: Rc<Cell<bool>>,
 }
 
 impl Entry {
@@ -58,7 +58,7 @@ impl Entry {
             restoring: Rc::new(Cell::new(false)),
             relisted: Cell::new(false),
             waiting: Rc::new(Cell::new(false)),
-            moved_meanwhile: Cell::new(false),
+            moved_meanwhile: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -293,6 +293,7 @@ pub fn track_scroll(view: El, nav: &Nav) -> El {
         Rc::clone(&entry.restoring),
         Rc::clone(&entry.waiting),
     );
+    let moved = Rc::clone(&entry.moved_meanwhile);
     let page = page_key(&entry.page);
     view.on_focus_within_change_any(move |within, tx: &mut Tx| {
         // The first focus into this page ends a landing on it; only one from the keys (not a
@@ -312,14 +313,33 @@ pub fn track_scroll(view: El, nav: &Nav) -> El {
         if restoring.get() && at.source == ScrollSource::None && at.max[1] + 0.5 >= scroll.get() {
             return;
         }
-        // Placeholders laid out while the content loads: not where the page was left.
-        if waiting.get() && at.source == ScrollSource::None {
-            return;
+        // Placeholders laid out while the content loads: not where the page was left. The user
+        // scrolling them (a wheel, End, Page Down) is going somewhere, as a key would be.
+        if waiting.get() {
+            match at.source {
+                ScrollSource::None | ScrollSource::Programmatic => return,
+                _ => moved.set(true),
+            }
         }
         restoring.set(false);
         scroll.set(at.offset[1]);
         left_at.set(window.get());
     })
+}
+
+/// A row of controls that scrolls sideways (cast, "More like this"): Left and Right move along it
+/// as its own arrow scope, and stop at its ends (`first` and `last`, the keys of its first and
+/// last controls) rather than jumping to whatever lies that way outside it. Up and Down leave.
+pub fn stop_at_ends(row: El, first: Option<String>, last: Option<String>) -> El {
+    row.directional_focus()
+        .on_key_any(move |ev: &KeyEvent, tx: &mut Tx| {
+            let end = match ev.key {
+                Key::Left => first.as_deref(),
+                Key::Right => last.as_deref(),
+                _ => return false,
+            };
+            is_plain(ev, &[Key::Left, Key::Right]) && end.is_some() && tx.focused() == end
+        })
 }
 
 /// The suffix of a [`leave_on_arrows`] wrapper's key.
@@ -530,6 +550,8 @@ mod tests {
         loading: bool,
         /// A toolbar button above the cards page's list (as a library's Sort).
         toolbar: bool,
+        /// A control up and to the right of the sideways row.
+        aside: bool,
     }
 
     impl S {
@@ -555,13 +577,26 @@ mod tests {
                 })
         };
         let content = if s.bare || (s.loading && page == &Page::Home) {
-            col().child(el().size(100.0, 100.0))
+            col().child(el().size(100.0, if s.bare { 100.0 } else { 2000.0 }))
         } else if s.strip && page == &Page::Home {
-            col().w_full().child(el().size(100.0, 400.0)).child(
-                el().w_full()
-                    .scroll_x()
-                    .child(row().gap(10.0).children((0..10).map(card))),
-            )
+            col()
+                .w_full()
+                .child(el().size(100.0, 300.0))
+                .child(el().size(100.0, 100.0))
+                // The row, with a control beside it (when `aside`) where Right off its end
+                // would go.
+                .child(
+                    row()
+                        .w_full()
+                        .child(stop_at_ends(
+                            el().w(if s.aside { 330.0 } else { 450.0 })
+                                .scroll_x()
+                                .child(row().gap(10.0).children((0..10).map(card))),
+                            Some("card/0".to_owned()),
+                            Some("card/9".to_owned()),
+                        ))
+                        .children(s.aside.then(|| button("aside"))),
+                )
         } else if page == &Page::Home {
             row()
                 .w_full()
@@ -988,6 +1023,55 @@ mod tests {
         }
         press(&mut rt, Key::Up);
         assert_eq!(focus(&rt), Some("header"), "and the header past the top");
+    }
+
+    #[test]
+    fn a_sideways_row_keeps_left_and_right_at_its_ends() {
+        let state = S {
+            strip: true,
+            aside: true,
+            ..S::default()
+        };
+        let mut rt = run(state, cards);
+        rt.update(|_, tx| tx.focus("card/0", true));
+        rt.frame(0.0);
+        assert_eq!(focus(&rt), Some("card/0"), "the row's first card");
+        press(&mut rt, Key::Left);
+        assert_eq!(focus(&rt), Some("card/0"), "Left at its start stays");
+        for _ in 0..12 {
+            press(&mut rt, Key::Right);
+        }
+        assert_eq!(focus(&rt), Some("card/9"), "Right stops at its end");
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("header"), "Up leaves it");
+    }
+
+    #[test]
+    fn scrolling_a_page_while_it_waits_keeps_where_the_user_scrolled() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        rt.update(|s, _| s.loading = true);
+        press(&mut rt, Key::Escape);
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.0);
+        rt.wheel(100.0, 150.0, -200.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let scrolled = rt.state.nav().scroll().get();
+        rt.update(|s, _| s.loading = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_ne!(focus(&rt), Some("card/24"), "no restore pulled focus back");
+        assert!(
+            (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
+            "the page stays where the user scrolled it: {} vs {scrolled}",
+            rt.state.nav().scroll().get()
+        );
     }
 
     #[test]
