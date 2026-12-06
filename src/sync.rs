@@ -86,6 +86,7 @@ mod tests {
             playback_position_ticks: (position * TICKS_PER_SECOND) as i64,
             played,
             last_played_date: at.map(str::to_owned),
+            ..UserItemData::default()
         }
     }
 

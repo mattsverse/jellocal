@@ -3,7 +3,7 @@
 //!
 //! Network work runs off the UI thread and lands back through `AppHandle::update`.
 
-use crate::artwork::Artwork;
+use crate::artwork::{Art, Artwork};
 use crate::chapters::{self, Chapter, SegmentAction};
 use crate::downloads::{self, Job};
 use crate::jellyfin::audio::{self, AudioTrack};
@@ -25,7 +25,7 @@ use crate::util::best_effort;
 use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 200;
 const SEARCH_LIMIT: usize = 100;
+/// How many titles "More like this" shows.
+const SIMILAR_LIMIT: usize = 12;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
@@ -57,7 +59,7 @@ pub enum Loadable<T> {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Folder {
     pub items: Vec<BaseItem>,
     pub total: usize,
@@ -88,7 +90,7 @@ pub enum PlayerSection {
     Quality,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Page {
     Home,
     Folder(BaseItem),
@@ -280,6 +282,12 @@ pub struct App {
     pub libraries: Loadable<Vec<BaseItem>>,
     pub folders: HashMap<String, Loadable<Folder>>,
     pub details: HashMap<String, BaseItem>,
+    /// Items whose details are being fetched, so their pages show placeholders meanwhile.
+    pub details_loading: HashSet<String>,
+    /// "More like this" for an item's page, by item id.
+    pub similar: HashMap<String, Loadable<Vec<BaseItem>>>,
+    /// The minute (since the Unix epoch) of the "Ends at" time last drawn.
+    clock_minute: i64,
 
     pub downloads: DownloadIndex,
     /// Downloads running (or failed and waiting for a retry). One keeps going when another
@@ -389,6 +397,9 @@ impl App {
             libraries: Loadable::Loading,
             folders: HashMap::new(),
             details: HashMap::new(),
+            details_loading: HashSet::new(),
+            similar: HashMap::new(),
+            clock_minute: 0,
             downloads,
             jobs: BTreeMap::new(),
             stopping: BTreeMap::new(),
@@ -933,6 +944,8 @@ impl App {
         self.libraries = Loadable::Loading;
         self.folders.clear();
         self.details.clear();
+        self.details_loading.clear();
+        self.similar.clear();
         self.download_audio.clear();
         self.search = None;
         self.nav = vec![Page::Home];
@@ -1043,9 +1056,17 @@ impl App {
                         }
                     }
                     s.folders.clear();
-                    // Reload whatever folder is on screen.
-                    if let Page::Folder(item) = s.page().clone() {
-                        s.load_folder(&item);
+                    // Reload whatever folder is on screen, and the details of the page shown
+                    // (opened while offline, they never loaded).
+                    match s.page().clone() {
+                        Page::Folder(item) => {
+                            s.load_folder(&item);
+                            if has_details_page(&item) {
+                                s.load_detail(&item);
+                            }
+                        }
+                        Page::Detail(item) => s.load_detail(&item),
+                        _ => {}
                     }
                 }
                 Err(e) => s.on_api_error(e),
@@ -1314,6 +1335,8 @@ impl App {
         self.libraries = Loadable::Loading;
         self.folders.clear();
         self.details.clear();
+        self.details_loading.clear();
+        self.similar.clear();
         self.search = None;
         self.nav = vec![Page::Home];
         if self.adding_server {
@@ -1341,6 +1364,10 @@ impl App {
             self.nav.push(Page::Folder(item.clone()));
             if !matches!(self.folders.get(&item.id), Some(Loadable::Ready(_))) {
                 self.load_folder(item);
+            }
+            // A series, season, album or artist heads its list with a page of its own.
+            if has_details_page(item) {
+                self.load_detail(item);
             }
         }
     }
@@ -1426,6 +1453,18 @@ impl App {
         if self.nav.len() > 1 {
             self.nav.pop();
         }
+        // A page first opened offline gets its details once the server is back.
+        let item = match self.page() {
+            Page::Detail(item) => item.clone(),
+            Page::Folder(item) if has_details_page(item) => item.clone(),
+            _ => return,
+        };
+        // A series' or season's are fetched again: what's left of it may have changed since
+        // (an episode watched). What it shows meanwhile stays.
+        let current = self.details.contains_key(&item.id) && item.is_playable();
+        if self.is_online() && !current && !self.details_loading.contains(&item.id) {
+            self.load_detail(&item);
+        }
     }
 
     pub fn load_folder(&mut self, parent: &BaseItem) {
@@ -1500,23 +1539,75 @@ impl App {
         });
     }
 
-    /// Refreshes an item's details (overview, resume position) when online.
-    fn load_detail(&self, item: &BaseItem) {
+    /// Refreshes an item's details (overview, cast, its files, resume position) and what's like
+    /// it, when its server is the one in use and reachable.
+    fn load_detail(&mut self, item: &BaseItem) {
         let Some(client) = self.client_for(item) else {
             return;
         };
         let handle = self.handle.clone();
         let id = item.id.clone();
         let generation = self.generation();
-        spawn("detail", move || {
-            if let Ok(full) = client.item(&id) {
+        self.details_loading.insert(id.clone());
+        {
+            let client = client.clone();
+            let handle = handle.clone();
+            let id = id.clone();
+            spawn("detail", move || {
+                let res = client.item(&id);
                 handle.update(move |s, _| {
-                    if s.generation() == generation {
-                        s.details.insert(full.id.clone(), full);
+                    if s.generation() != generation {
+                        return;
+                    }
+                    s.details_loading.remove(&id);
+                    match res {
+                        Ok(full) => {
+                            s.details.insert(id, full);
+                        }
+                        // The page keeps what the listing (or a download) said of it.
+                        Err(e) => eprintln!("jellocal: couldn't load the details of {id}: {e}"),
                     }
                 });
-            }
+            });
+        }
+        if !shows_similar(item) || matches!(self.similar.get(&id), Some(Loadable::Ready(_))) {
+            return;
+        }
+        self.similar.insert(id.clone(), Loadable::Loading);
+        spawn("similar", move || {
+            let res = client.similar(&id, SIMILAR_LIMIT);
+            handle.update(move |s, _| {
+                if s.generation() == generation {
+                    let loaded =
+                        res.map_or_else(|e| Loadable::Failed(e.to_string()), Loadable::Ready);
+                    s.similar.insert(id, loaded);
+                }
+            });
         });
+    }
+
+    /// Whether `item`'s details are on their way for the first time (its page shows placeholders
+    /// meanwhile; a refresh keeps showing the ones it has).
+    pub fn details_pending(&self, item: &BaseItem) -> bool {
+        self.is_active_server(item)
+            && self.details_loading.contains(&item.id)
+            && !self.details.contains_key(&item.id)
+    }
+
+    /// "More like this" for `item`'s page: asked of the server in use, so only for its items.
+    pub fn similar_to(&self, item: &BaseItem) -> Option<&Loadable<Vec<BaseItem>>> {
+        self.similar
+            .get(&item.id)
+            .filter(|_| self.is_active_server(item))
+    }
+
+    /// `item`'s download, when its file is there to play (its drive plugged in): what playing it
+    /// starts from. Otherwise it streams.
+    pub fn playable_download(&self, item: &BaseItem) -> Option<&DownloadRecord> {
+        let key = self.key_of(item);
+        self.downloads
+            .local_path(&self.paths, &key)
+            .and_then(|_| self.downloads.get(&key))
     }
 
     /// The freshest copy of `item` known: server details, then the download's saved metadata.
@@ -1532,9 +1623,8 @@ impl App {
     /// Whether `item`'s poster is still on its way: it has one, it isn't cached, and it can
     /// still arrive (the server is reachable and fetching it hasn't failed).
     pub fn poster_pending(&self, item: &BaseItem) -> bool {
-        item.primary_image_tag().is_some_and(|tag| {
-            self.client_for(item).is_some() && !self.artwork.failed(&self.paths, &item.id, tag)
-        })
+        item.primary_image_tag()
+            .is_some_and(|tag| self.art_pending(item, Art::primary(&item.id, tag)))
     }
 
     /// The poster for an item, fetched in the background if not cached yet.
@@ -1546,13 +1636,42 @@ impl App {
             }
         }
         let tag = item.primary_image_tag()?;
+        self.art_path(item, Art::primary(&item.id, tag))
+    }
+
+    /// The cached file of `art`, an image shown on `owner`'s page (its backdrop, a cast member's
+    /// photo), fetched from `owner`'s server in the background if not cached yet.
+    pub fn art_path(&self, owner: &BaseItem, art: Art<'_>) -> Option<PathBuf> {
         let handle = self.handle.clone();
-        let client = self.client_for(item);
-        let client = client.as_ref();
+        let client = self.client_for(owner);
         self.artwork
-            .poster(&self.paths, client, &item.id, tag, move || {
+            .get(&self.paths, client.as_ref(), art, move || {
                 handle.update(|s, _| s.art_rev += 1);
             })
+    }
+
+    /// Whether `art` (on `owner`'s page) can still arrive: its server is reachable and fetching it
+    /// hasn't failed.
+    pub fn art_pending(&self, owner: &BaseItem, art: Art<'_>) -> bool {
+        self.client_for(owner).is_some() && !self.artwork.failed(&self.paths, art)
+    }
+
+    /// Redraws a page that shows when it would end ("Ends at") as that time turns a minute.
+    fn tick_clock(&mut self, tx: &mut Tx) -> bool {
+        let Page::Detail(item) = self.page() else {
+            return false;
+        };
+        let item = self.best_item(item);
+        let now = i64::try_from(store::now_secs()).unwrap_or(i64::MAX) * 1000;
+        let Some(end) = crate::details::end_time(&item, self.playable_download(&item), now) else {
+            return false;
+        };
+        let ms_left_in_minute = 60_000 - end.rem_euclid(60_000);
+        tx.wake_after(Duration::from_millis(ms_left_in_minute.unsigned_abs()));
+        let minute = end.div_euclid(60_000);
+        let turned = self.clock_minute != minute;
+        self.clock_minute = minute;
+        turned
     }
 
     // --- Playback ------------------------------------------------------------------------------
@@ -1572,8 +1691,7 @@ impl App {
         if let Some(path) = self.downloads.local_path(&self.paths, &key) {
             let record = self.downloads.get(&key);
             let start = at
-                .or_else(|| record.map(|r| r.position).filter(|p| *p > 0.0))
-                .or_else(|| item.resume_seconds())
+                .or_else(|| crate::details::resume_position(&item, record))
                 .unwrap_or(0.0);
             // The tracks the file holds, as the download recorded them.
             let kept = record
@@ -2257,7 +2375,7 @@ impl App {
         self.settle_asked_speed();
         let skip = self.settings.skip;
         let Some(np) = self.playing.as_mut() else {
-            return false;
+            return self.tick_clock(tx);
         };
         let status = np.player.status();
         let time = np.player.time();
@@ -2558,7 +2676,13 @@ impl App {
                             (position * crate::jellyfin::TICKS_PER_SECOND) as i64;
                         ud.played = played;
                         s.save_download(&key);
-                        s.details.remove(&id);
+                        // The page's details (cast and all) stay; only where it's at changes.
+                        if let Some(d) = s.details.get_mut(&id) {
+                            let ud = d.user_data.get_or_insert_with(Default::default);
+                            ud.playback_position_ticks =
+                                (position * crate::jellyfin::TICKS_PER_SECOND) as i64;
+                            ud.played = played;
+                        }
                     }
                 }
             });
@@ -2981,6 +3105,24 @@ fn settle(asked: Speed, status: &Status, playing_at: Speed) -> Settled {
 /// time (so every twenty seconds of the media at 2×), or after a seek of that much.
 fn progress_due(time: f64, last_report: f64, speed: Speed) -> bool {
     (time - last_report).abs() >= PROGRESS_REPORT_SECS * f64::from(speed.factor())
+}
+
+/// Whether `item`, a folder, opens to a page about it above its list (a series' seasons, an
+/// album's tracks), rather than to the list alone (a library, a plain folder).
+pub fn has_details_page(item: &BaseItem) -> bool {
+    matches!(
+        item.kind.as_str(),
+        "Series" | "Season" | "MusicAlbum" | "MusicArtist" | "BoxSet"
+    )
+}
+
+/// Whether `item`'s page offers "More like this". Like Jellyfin's own pages, an episode's,
+/// season's or track's doesn't: its series' or album's does.
+pub fn shows_similar(item: &BaseItem) -> bool {
+    matches!(
+        item.kind.as_str(),
+        "Movie" | "Series" | "MusicAlbum" | "MusicArtist" | "MusicVideo" | "Video" | "BoxSet"
+    )
 }
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {

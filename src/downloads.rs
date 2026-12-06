@@ -113,7 +113,7 @@ fn download(
     let kept: Vec<MediaSourceInfo> = info
         .media_sources
         .first()
-        .map(|source| kept_audio(source, converted, audio))
+        .map(|source| kept_streams(source, converted, quality, audio))
         .into_iter()
         .collect();
     let final_path = Paths::media_file_in(dir, &key, &ext);
@@ -213,18 +213,33 @@ fn download(
     finish(req, &part, &final_path, &ext, done, (kept, audio), source).map(Some)
 }
 
-/// The audio tracks a download of `source` holds: all of them when it's the original file, else
-/// the one it was converted with (the chosen one, or the server's default), now the file's only
-/// and default track.
-fn kept_audio(source: &MediaSourceInfo, converted: bool, audio: Option<i32>) -> MediaSourceInfo {
-    let mut kept = source.audio_only();
+/// The streams a download of `source` holds, as its page and player see them. Audio: every track
+/// when it's the original file, else the one it was converted with (the chosen one, or the
+/// server's default), now the file's only and default track. Video: the source's, unless a
+/// quality cap re-encoded it. A conversion may re-encode any stream, so what its codec and
+/// channels are now isn't known: they're left out, and the language and title kept.
+fn kept_streams(
+    source: &MediaSourceInfo,
+    converted: bool,
+    quality: Quality,
+    audio: Option<i32>,
+) -> MediaSourceInfo {
+    let mut kept = source.without_subtitles();
+    if quality != Quality::Original {
+        kept.media_streams.retain(|s| s.kind != "Video");
+    }
     if converted {
         let one = audio
             .or(source.default_audio_stream_index)
             .or_else(|| source.file_default_audio());
-        kept.media_streams.retain(|s| Some(s.index) == one);
+        kept.media_streams
+            .retain(|s| s.kind != "Audio" || Some(s.index) == one);
         for s in &mut kept.media_streams {
-            s.is_default = true;
+            s.codec = None;
+            s.channels = None;
+            s.channel_layout = None;
+            s.video_range_type = None;
+            s.is_default |= s.kind == "Audio";
         }
         kept.default_audio_stream_index = one;
     }
@@ -267,40 +282,43 @@ fn finish(
         );
     }
 
+    // Its details as the server has them now, to keep with it: the download may have started
+    // before its page had them (the cast, genres, backdrop), and they bring its chapters. Without
+    // them (a blip), what it started with is kept, and the player fills in chapters later.
+    let details = client
+        .item(&item.id)
+        .map_err(|e| eprintln!("jellocal: fetching the details of a download failed: {e}"))
+        .ok();
+    let item = BaseItem {
+        media_sources: kept,
+        server_id: server_id.to_owned(),
+        ..details.unwrap_or_else(|| item.clone())
+    };
+
     // Keep the poster with the download so the offline shelf has artwork.
     let image = item.primary_image_tag().and_then(|tag| {
-        let target = paths.image_file(&item.id, tag);
-        if target.is_file()
-            || artwork::fetch(
-                client,
-                &client.image_url(&item.id, tag, artwork::POSTER_HEIGHT),
-                &target,
-            )
-            .is_ok()
-        {
-            target.file_name().map(|n| n.to_string_lossy().into_owned())
-        } else {
-            None
-        }
+        let target = artwork::keep(client, paths, artwork::Art::primary(&item.id, tag)).ok()?;
+        target.file_name().map(|n| n.to_string_lossy().into_owned())
     });
+    // And its backdrop, for its page. It stays in the artwork cache, found by the tag its record
+    // keeps; without one (a blip), the page shows without it.
+    if let Some((owner, tag)) = item.backdrop() {
+        best_effort(
+            "keeping a download's backdrop",
+            artwork::keep(client, paths, artwork::Art::backdrop(owner, tag)),
+        );
+    }
 
     let key = DownloadKey::new(server_id, &item.id);
     let subtitles = source.map_or_default(|source| save_subtitles(client, dir, &key, source));
-
-    // Chapters and skippable segments, so they work offline too. Without them (an older server,
-    // a blip) the download still plays; the player fills them in the next time it's online.
-    let markers = client.markers(&item.id);
-    let mut item = BaseItem {
-        media_sources: kept,
-        server_id: server_id.to_owned(),
-        ..item.clone()
-    };
-    if let Some(chapters) = markers.chapters {
-        item.chapters = chapters;
-    }
+    // Skippable segments, so they work offline too (an older server has none).
+    let segments = client
+        .media_segments(&item.id)
+        .map_err(|e| eprintln!("jellocal: fetching media segments failed: {e}"))
+        .unwrap_or_default();
 
     Ok(DownloadRecord {
-        segments: markers.segments.unwrap_or_default(),
+        segments,
         server_id: server_id.to_owned(),
         file: final_path
             .file_name()
@@ -382,11 +400,13 @@ mod tests {
     }
 
     #[test]
-    fn a_download_records_the_audio_it_holds() {
+    fn a_download_records_the_streams_it_holds() {
         use crate::jellyfin::MediaStream;
         let track = |index, default| MediaStream {
             index,
             kind: "Audio".into(),
+            codec: Some("eac3".into()),
+            channels: Some(6),
             is_default: default,
             ..Default::default()
         };
@@ -404,19 +424,34 @@ mod tests {
         };
         let indexes =
             |s: &MediaSourceInfo| s.media_streams.iter().map(|m| m.index).collect::<Vec<_>>();
+        let original = Quality::Original;
         assert_eq!(
-            indexes(&kept_audio(&source, false, None)),
-            [1, 2],
+            indexes(&kept_streams(&source, false, original, None)),
+            [0, 1, 2],
             "the original file keeps every track"
         );
-        let converted = kept_audio(&source, true, Some(2));
+        let converted = kept_streams(&source, true, original, Some(2));
         assert_eq!(
             indexes(&converted),
-            [2],
-            "a conversion keeps the chosen one"
+            [0, 2],
+            "a conversion keeps the chosen audio, and the video at its size"
         );
         assert_eq!(converted.file_default_audio(), Some(2));
-        assert_eq!(indexes(&kept_audio(&source, true, None)), [1]);
+        assert!(
+            converted.media_streams.iter().all(|s| s.codec.is_none()),
+            "what a conversion encoded isn't known"
+        );
+        assert_eq!(
+            indexes(&kept_streams(&source, true, original, None)),
+            [0, 1]
+        );
+        let capped = Quality::ALL[1];
+        assert_ne!(capped, Quality::Original);
+        assert_eq!(
+            indexes(&kept_streams(&source, true, capped, None)),
+            [1],
+            "a capped download's video was re-encoded, so the source's says nothing of it"
+        );
     }
 
     #[test]
