@@ -286,8 +286,8 @@ pub struct App {
     pub details_loading: HashSet<String>,
     /// "More like this" for an item's page, by item id.
     pub similar: HashMap<String, Loadable<Vec<BaseItem>>>,
-    /// The minute a page showing the time was last drawn in.
-    clock_minute: u64,
+    /// The minute (since the Unix epoch) of the "Ends at" time last drawn.
+    clock_minute: i64,
 
     pub downloads: DownloadIndex,
     /// Downloads running (or failed and waiting for a retry). One keeps going when another
@@ -1459,8 +1459,10 @@ impl App {
             Page::Folder(item) if has_details_page(item) => item.clone(),
             _ => return,
         };
-        let known = self.details.contains_key(&item.id) || self.details_loading.contains(&item.id);
-        if self.is_online() && !known {
+        // A series' or season's are fetched again: what's left of it may have changed since
+        // (an episode watched). What it shows meanwhile stays.
+        let current = self.details.contains_key(&item.id) && item.is_playable();
+        if self.is_online() && !current && !self.details_loading.contains(&item.id) {
             self.load_detail(&item);
         }
     }
@@ -1651,15 +1653,19 @@ impl App {
         self.client_for(owner).is_some() && !self.artwork.failed(&self.paths, art)
     }
 
-    /// Redraws a page that shows the time ("Ends at") as the minute turns.
+    /// Redraws a page that shows when it would end ("Ends at") as that time turns a minute.
     fn tick_clock(&mut self, tx: &mut Tx) -> bool {
-        let shows_clock = matches!(self.page(), Page::Detail(item) if !item.is_audio());
-        if !shows_clock {
+        let Page::Detail(item) = self.page() else {
             return false;
-        }
-        let now = store::now_secs();
-        tx.wake_after(Duration::from_secs(60 - now % 60));
-        let minute = now / 60;
+        };
+        let item = self.best_item(item);
+        let now = i64::try_from(store::now_secs()).unwrap_or(i64::MAX) * 1000;
+        let Some(end) = crate::details::end_time(&item, self.playable_download(&item), now) else {
+            return false;
+        };
+        let ms_left_in_minute = 60_000 - end.rem_euclid(60_000);
+        tx.wake_after(Duration::from_millis(ms_left_in_minute.unsigned_abs()));
+        let minute = end.div_euclid(60_000);
         let turned = self.clock_minute != minute;
         self.clock_minute = minute;
         turned

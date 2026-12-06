@@ -40,11 +40,18 @@ pub struct Progress {
 
 /// The position to resume `item` from, as playing it starts: its download's (kept up to date
 /// offline) when it has one, else the server's. `record` is the download it plays from, if any.
-/// A download watched to the end starts over, whatever the server last heard.
+/// A download watched to the end here starts over, unless the server has heard of it being
+/// played since (on another device): as when syncing, whichever changed last wins.
 pub fn resume_position(item: &BaseItem, record: Option<&DownloadRecord>) -> Option<f64> {
     match record {
         Some(r) if r.position > 0.0 => Some(r.position),
-        Some(r) if r.played => None,
+        Some(r) if r.played => item.resume_seconds().filter(|_| {
+            item.user_data
+                .as_ref()
+                .and_then(|u| u.last_played_date.as_deref())
+                .and_then(crate::util::parse_rfc3339)
+                .is_some_and(|at| at > r.position_at)
+        }),
         _ => item.resume_seconds(),
     }
 }
@@ -86,16 +93,21 @@ pub fn progress(item: &BaseItem, record: Option<&DownloadRecord>) -> Option<Prog
     })
 }
 
-/// "Ends at 21:47": when it would finish if played now (from where it was left), for a film or
-/// an episode. `now` is the wall clock in milliseconds since the Unix epoch.
-pub fn ends_at(item: &BaseItem, record: Option<&DownloadRecord>, now: i64) -> Option<String> {
+/// When it would finish if played now (from where it was left), in milliseconds since the Unix
+/// epoch, for a film or an episode. `now` is the wall clock, in the same.
+pub fn end_time(item: &BaseItem, record: Option<&DownloadRecord>, now: i64) -> Option<i64> {
     if !item.is_playable() || item.is_audio() {
         return None;
     }
     let total = item.runtime_seconds()?;
     let left = total - resume_position(item, record).unwrap_or(0.0);
-    let end = LocalTime::at(now + (left.max(0.0) * 1000.0) as i64);
-    Some(format!("Ends at {}", clock(end)))
+    Some(now + (left.max(0.0) * 1000.0) as i64)
+}
+
+/// "Ends at 21:47": [`end_time`] on the clock.
+pub fn ends_at(item: &BaseItem, record: Option<&DownloadRecord>, now: i64) -> Option<String> {
+    let end = end_time(item, record, now)?;
+    Some(format!("Ends at {}", clock(LocalTime::at(end))))
 }
 
 /// "21:47", on a 24-hour clock.
@@ -113,7 +125,8 @@ pub fn facts_line(item: &BaseItem, record: Option<&DownloadRecord>, now: i64) ->
     if let Some(r) = item.community_rating.filter(|r| *r > 0.0) {
         facts.push(format!("★ {r:.1}"));
     }
-    if let Some(r) = item.critic_rating.filter(|r| *r > 0.0) {
+    // A critics' score of 0% is a score; only a missing one is left out.
+    if let Some(r) = item.critic_rating {
         facts.push(format!("{r:.0}% critics"));
     }
     facts
@@ -307,6 +320,12 @@ mod tests {
         let end = LocalTime::at(now + 10_200_000);
         assert_eq!(facts[2], format!("Ends at {}", clock(end)));
         assert_eq!(&facts[3..], ["★ 8.3", "88% critics"]);
+        let mut panned = item;
+        panned.critic_rating = Some(0.0);
+        assert_eq!(
+            facts_line(&panned, None, now).last().map(String::as_str),
+            Some("0% critics")
+        );
     }
 
     #[test]
@@ -506,6 +525,23 @@ mod tests {
             "one finished here starts over, though the server hasn't heard yet"
         );
         assert_eq!(progress(&item, Some(&record)).unwrap().label, "Watched");
+        // Watched part of it again on another device since it finished here: that's newer.
+        record.position_at = 1_796_234_400;
+        let played_at = |stamp: &str| {
+            Some(UserItemData {
+                playback_position_ticks: 600_000_000,
+                last_played_date: Some(stamp.into()),
+                ..Default::default()
+            })
+        };
+        item.user_data = played_at("2026-12-02T18:05:00Z");
+        assert_eq!(resume_position(&item, Some(&record)), Some(60.0));
+        item.user_data = played_at("2026-12-02T17:55:00Z");
+        assert_eq!(
+            resume_position(&item, Some(&record)),
+            None,
+            "finishing it here was later"
+        );
     }
 
     #[test]
