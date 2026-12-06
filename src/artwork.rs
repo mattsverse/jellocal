@@ -56,7 +56,11 @@ impl<'a> Art<'a> {
     }
 
     pub fn file(&self, paths: &Paths) -> PathBuf {
-        paths.image_file(self.item_id, self.tag)
+        match self.kind {
+            Kind::Primary => paths.image_file(self.item_id, self.tag),
+            // Named apart from posters, whose files (named by id and tag) downloads point to.
+            Kind::Backdrop => paths.image_file(&format!("{}-backdrop", self.item_id), self.tag),
+        }
     }
 }
 
@@ -136,4 +140,22 @@ pub fn fetch(client: &Client, url: &str, target: &std::path::Path) -> Result<(),
         return Err("empty image".into());
     }
     write_atomic(target, &bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backdrop_is_cached_apart_from_a_poster_with_the_same_tag() {
+        let paths = Paths::from_env();
+        let poster = Art::primary("item", "tag").file(&paths);
+        let backdrop = Art::backdrop("item", "tag").file(&paths);
+        assert_ne!(poster, backdrop);
+        assert_eq!(
+            poster,
+            paths.image_file("item", "tag"),
+            "posters keep the names downloads already point to"
+        );
+    }
 }

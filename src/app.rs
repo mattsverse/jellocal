@@ -286,6 +286,8 @@ pub struct App {
     pub details_loading: HashSet<String>,
     /// "More like this" for an item's page, by item id.
     pub similar: HashMap<String, Loadable<Vec<BaseItem>>>,
+    /// The minute a page showing the time was last drawn in.
+    clock_minute: u64,
 
     pub downloads: DownloadIndex,
     /// Downloads running (or failed and waiting for a retry). One keeps going when another
@@ -397,6 +399,7 @@ impl App {
             details: HashMap::new(),
             details_loading: HashSet::new(),
             similar: HashMap::new(),
+            clock_minute: 0,
             downloads,
             jobs: BTreeMap::new(),
             stopping: BTreeMap::new(),
@@ -1053,9 +1056,17 @@ impl App {
                         }
                     }
                     s.folders.clear();
-                    // Reload whatever folder is on screen.
-                    if let Page::Folder(item) = s.page().clone() {
-                        s.load_folder(&item);
+                    // Reload whatever folder is on screen, and the details of the page shown
+                    // (opened while offline, they never loaded).
+                    match s.page().clone() {
+                        Page::Folder(item) => {
+                            s.load_folder(&item);
+                            if has_details_page(&item) {
+                                s.load_detail(&item);
+                            }
+                        }
+                        Page::Detail(item) => s.load_detail(&item),
+                        _ => {}
                     }
                 }
                 Err(e) => s.on_api_error(e),
@@ -1563,6 +1574,27 @@ impl App {
         });
     }
 
+    /// Whether `item`'s details are on their way (its page shows placeholders meanwhile).
+    pub fn details_pending(&self, item: &BaseItem) -> bool {
+        self.is_active_server(item) && self.details_loading.contains(&item.id)
+    }
+
+    /// "More like this" for `item`'s page: asked of the server in use, so only for its items.
+    pub fn similar_to(&self, item: &BaseItem) -> Option<&Loadable<Vec<BaseItem>>> {
+        self.similar
+            .get(&item.id)
+            .filter(|_| self.is_active_server(item))
+    }
+
+    /// `item`'s download, when its file is there to play (its drive plugged in): what playing it
+    /// starts from. Otherwise it streams.
+    pub fn playable_download(&self, item: &BaseItem) -> Option<&DownloadRecord> {
+        let key = self.key_of(item);
+        self.downloads
+            .local_path(&self.paths, &key)
+            .and_then(|_| self.downloads.get(&key))
+    }
+
     /// The freshest copy of `item` known: server details, then the download's saved metadata.
     pub fn best_item(&self, item: &BaseItem) -> BaseItem {
         self.details
@@ -1609,6 +1641,20 @@ impl App {
         self.client_for(owner).is_some() && !self.artwork.failed(&self.paths, art)
     }
 
+    /// Redraws a page that shows the time ("Ends at") as the minute turns.
+    fn tick_clock(&mut self, tx: &mut Tx) -> bool {
+        let shows_clock = matches!(self.page(), Page::Detail(item) if !item.is_audio());
+        if !shows_clock {
+            return false;
+        }
+        let now = store::now_secs();
+        tx.wake_after(Duration::from_secs(60 - now % 60));
+        let minute = now / 60;
+        let turned = self.clock_minute != minute;
+        self.clock_minute = minute;
+        turned
+    }
+
     // --- Playback ------------------------------------------------------------------------------
 
     /// Plays `item`, preferring the downloaded copy, so it plays with or without the server.
@@ -1626,8 +1672,7 @@ impl App {
         if let Some(path) = self.downloads.local_path(&self.paths, &key) {
             let record = self.downloads.get(&key);
             let start = at
-                .or_else(|| record.map(|r| r.position).filter(|p| *p > 0.0))
-                .or_else(|| item.resume_seconds())
+                .or_else(|| crate::details::resume_position(&item, record))
                 .unwrap_or(0.0);
             // The tracks the file holds, as the download recorded them.
             let kept = record
@@ -2311,7 +2356,7 @@ impl App {
         self.settle_asked_speed();
         let skip = self.settings.skip;
         let Some(np) = self.playing.as_mut() else {
-            return false;
+            return self.tick_clock(tx);
         };
         let status = np.player.status();
         let time = np.player.time();

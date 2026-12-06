@@ -61,6 +61,10 @@ pub type ApiResult<T> = Result<T, ApiError>;
 const ORIGINAL_AUDIO_BITRATE: u32 = 320_000;
 
 /// `key=value&...` with each value percent-encoded.
+/// The images a listing asks about: posters, and backdrops for the page an item opens to. Jellyfin
+/// fills in an episode's inherited (series) backdrop only when logos are asked for too.
+const LISTED_IMAGES: &str = "Primary,Backdrop,Logo";
+
 fn query_string(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
@@ -376,7 +380,7 @@ impl Client {
             ("startIndex", &start_s),
             ("limit", &limit_s),
             ("fields", "Overview,PrimaryImageAspectRatio"),
-            ("enableImageTypes", "Primary,Backdrop"),
+            ("enableImageTypes", LISTED_IMAGES),
             ("imageTypeLimit", "1"),
         ];
         let ordered = matches!(
@@ -435,7 +439,7 @@ impl Client {
                 ),
                 ("limit", &limit),
                 ("fields", "Overview,PrimaryImageAspectRatio"),
-                ("enableImageTypes", "Primary,Backdrop"),
+                ("enableImageTypes", LISTED_IMAGES),
                 ("imageTypeLimit", "1"),
             ],
         )?;
@@ -449,7 +453,7 @@ impl Client {
         let common = [
             ("userId", user),
             ("fields", "Overview,PrimaryImageAspectRatio"),
-            ("enableImageTypes", "Primary,Backdrop"),
+            ("enableImageTypes", LISTED_IMAGES),
             ("imageTypeLimit", "1"),
         ];
         let res: ItemsResult = match (item.kind.as_str(), &item.series_id, &item.album_id) {

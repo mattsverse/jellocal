@@ -38,18 +38,18 @@ pub struct Progress {
     pub fraction: Option<f32>,
 }
 
-/// The position to resume `item` from: its download's (kept up to date offline) or the
-/// server's.
+/// The position to resume `item` from, as playing it starts: its download's (kept up to date
+/// offline) when it has one, else the server's. `record` is the download it plays from, if any.
 pub fn resume_position(item: &BaseItem, record: Option<&DownloadRecord>) -> Option<f64> {
-    record.map_or_else(
-        || item.resume_seconds(),
-        |r| Some(r.position).filter(|p| *p > 0.0),
-    )
+    record
+        .map(|r| r.position)
+        .filter(|p| *p > 0.0)
+        .or_else(|| item.resume_seconds())
 }
 
 /// Whether it's been watched (or listened) to the end: per its download, else the server.
 fn played(item: &BaseItem, record: Option<&DownloadRecord>) -> bool {
-    record.map_or_else(|| item.played(), |r| r.played)
+    item.played() || record.is_some_and(|r| r.played)
 }
 
 pub fn progress(item: &BaseItem, record: Option<&DownloadRecord>) -> Option<Progress> {
@@ -463,6 +463,39 @@ mod tests {
             ..BaseItem::default()
         };
         assert_eq!(progress(&series, None).unwrap().label, "3 unwatched");
+    }
+
+    #[test]
+    fn a_download_resumes_where_playing_it_would() {
+        let mut item = movie();
+        item.user_data = Some(UserItemData {
+            playback_position_ticks: 600_000_000,
+            ..Default::default()
+        });
+        let mut record = DownloadRecord {
+            item: item.clone(),
+            server_id: "srv".into(),
+            file: "srv_m.mkv".into(),
+            size: 1,
+            image: None,
+            position: 0.0,
+            completed_at: 0,
+            quality: Quality::Original,
+            dir: None,
+            played: false,
+            position_at: 0,
+            pending_sync: false,
+            audio: None,
+            subtitles: Vec::new(),
+            segments: Vec::new(),
+        };
+        assert_eq!(
+            resume_position(&item, Some(&record)),
+            Some(60.0),
+            "a download not started yet resumes from the server's position"
+        );
+        record.position = 90.0;
+        assert_eq!(resume_position(&item, Some(&record)), Some(90.0));
     }
 
     #[test]

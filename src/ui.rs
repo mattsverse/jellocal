@@ -1201,8 +1201,7 @@ const TAGLINE: TextStyle = TextStyle::new(15.0, 500.0).italic();
 /// what's like it.
 fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     let item = s.best_item(item);
-    let record = s.download_of(&item);
-    let resume = details::resume_position(&item, record);
+    let resume = details::resume_position(&item, s.playable_download(&item));
     let play_label = resume.map_or_else(
         || "Play".to_owned(),
         |p| format!("Resume from {}", format_time(p)),
@@ -1339,7 +1338,8 @@ fn backdrop(s: &App, item: &BaseItem, t: &Theme, scale: f32) -> Option<El> {
 /// The top of an item's page: poster, title, tagline, facts, where the user is in it, `below`
 /// (actions), the overview and credits.
 fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) -> El {
-    let record = s.download_of(item);
+    // Where it's at and when it would end, as playing it starts: from the download it plays.
+    let plays_from = s.playable_download(item);
     let (pw, ph) = match poster_size(item) {
         (w, h) if w > h => (360.0, 202.5),
         (w, h) if (w - h).abs() < f32::EPSILON => (260.0, 260.0),
@@ -1370,27 +1370,26 @@ fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-    let facts = details::facts_line(item, record, now);
-    let mut line = row().gap(12.0).items_center().flex_wrap();
+    let mut facts = details::facts_line(item, plays_from, now);
+    if let Some(rec) = s.download_of(item) {
+        facts.push(format!("Downloaded · {}", format_bytes(rec.size)));
+    }
+    // Each fact on its own, so a narrow window wraps the line between them.
+    let mut line = row().w_full().gap(12.0).items_center().flex_wrap();
     if let Some(rating) = item.official_rating.as_deref().filter(|r| !r.is_empty()) {
         line = line.child(badge(rating, t));
     }
-    if !facts.is_empty() {
-        line = line.child(
-            text(facts.join("  ·  "))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
-    }
-    if let Some(rec) = record {
-        line = line.child(
-            text(format!("Downloaded · {}", format_bytes(rec.size)))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
-    }
+    let last = facts.len().saturating_sub(1);
+    line = line.children(facts.into_iter().enumerate().map(|(n, fact)| {
+        let fact = if n < last {
+            format!("{fact}  ·")
+        } else {
+            fact
+        };
+        text(fact).font(type_::LABEL).color(t.text_secondary)
+    }));
     info = info.child(line);
-    if let Some(progress) = details::progress(item, record) {
+    if let Some(progress) = details::progress(item, plays_from) {
         info = info.child(progress_line(&progress, t));
     }
     info = info.children(below);
@@ -1406,7 +1405,7 @@ fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) 
     let credits = details::credits(item);
     if !credits.is_empty() {
         info = info.child(facts_table("credits", &credits, t).mt(4.0));
-    } else if s.details_loading.contains(&item.id) {
+    } else if s.details_pending(item) {
         info = info.child(skeleton_lines("loading/credits", 3, t).mt(4.0));
     }
     row()
@@ -1497,7 +1496,7 @@ fn file_section(s: &App, item: &BaseItem, t: &Theme) -> Option<El> {
     let rows = details::file_info(item, record);
     let body = if !rows.is_empty() {
         facts_table("file", &rows, t)
-    } else if s.details_loading.contains(&item.id) {
+    } else if s.details_pending(item) {
         skeleton_lines("loading/file", 3, t)
     } else {
         return None;
@@ -1519,7 +1518,7 @@ fn cast_section(s: &App, item: &BaseItem, t: &Theme, scale: f32) -> Option<El> {
                 .enumerate()
                 .map(|(n, p)| person_card(s, item, n, p, t, scale)),
         )
-    } else if s.details_loading.contains(&item.id) {
+    } else if s.details_pending(item) {
         skeleton_strip("loading/cast", PERSON_PHOTO, 8, t)
     } else {
         return None;
@@ -1586,7 +1585,7 @@ fn person_card(
 
 /// "More like this": titles the server finds similar, while it's online.
 fn similar_section(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> Option<El> {
-    let body = match s.similar.get(&item.id)? {
+    let body = match s.similar_to(item)? {
         Loadable::Loading => skeleton_strip("loading/similar", (160.0, 240.0), 8, t),
         Loadable::Ready(items) if !items.is_empty() => {
             strip(items.iter().map(|i| card(s, i, scale, t, dark)))
