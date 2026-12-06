@@ -13,6 +13,7 @@ use crate::jellyfin::{
     ApiError, BaseItem, Client, ItemsResult, Markers, MediaSegment, MediaSourceInfo, Quality,
     SegmentKind, StreamChoice, Tracks, normalize_server_url, profile,
 };
+use crate::nav::Nav;
 use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
 use crate::queue;
 use crate::store::{
@@ -288,7 +289,7 @@ pub struct App {
     pub search: Option<Search>,
     pub sign_in: SignIn,
 
-    pub nav: Vec<Page>,
+    pub nav: Nav,
     pub libraries: Loadable<Vec<BaseItem>>,
     pub folders: Folders,
     /// How each library of the server in use is sorted and filtered, by id, as read from or
@@ -412,7 +413,7 @@ impl App {
                 checking: false,
                 error: None,
             },
-            nav: vec![Page::Home],
+            nav: Nav::new(Page::Home),
             libraries: Loadable::Loading,
             folders: Folders::default(),
             views: HashMap::new(),
@@ -536,7 +537,7 @@ impl App {
     }
 
     pub fn page(&self) -> &Page {
-        self.nav.last().unwrap_or(&Page::Home)
+        self.nav.page()
     }
 
     pub fn is_online(&self) -> bool {
@@ -975,7 +976,7 @@ impl App {
         self.similar.clear();
         self.download_audio.clear();
         self.search = None;
-        self.nav = vec![Page::Home];
+        self.nav = Nav::new(Page::Home);
         if !keep_add_server {
             // An Add Server attempt still running is over now, code and all.
             self.cancel_quick_connect();
@@ -1368,7 +1369,7 @@ impl App {
         self.details_loading.clear();
         self.similar.clear();
         self.search = None;
-        self.nav = vec![Page::Home];
+        self.nav = Nav::new(Page::Home);
         if self.adding_server {
             // The form carries on, now as the sign-in screen.
             self.adding_server = false;
@@ -1476,13 +1477,11 @@ impl App {
     }
 
     pub fn go_home(&mut self) {
-        self.nav.truncate(1);
+        self.nav.home();
     }
 
     pub fn back(&mut self) {
-        if self.nav.len() > 1 {
-            self.nav.pop();
-        }
+        self.nav.back();
         // A library listed again since it was left (see `refresh_played_listings`).
         if let Page::Folder(item) = self.page().clone()
             && self.folders.get(&item.id).is_none()

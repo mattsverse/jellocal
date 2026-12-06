@@ -9,9 +9,11 @@ mod chapters;
 mod details;
 mod downloads;
 mod folders;
+mod gamepad;
 mod icons;
 mod jellyfin;
 mod mp4;
+mod nav;
 mod player;
 mod queue;
 mod store;
@@ -76,8 +78,13 @@ fn main() {
     let paths = store::Paths::from_env();
     let ready = handle.clone();
     app.media_keys()
+        // Tab visits buttons too, whatever macOS's Keyboard navigation setting says: the app is
+        // meant to be usable from the keyboard alone.
+        .tab_visits_controls(true)
+        .on_focus(|_: &mut App, focused, _| gamepad::window_focused(focused))
         .init(move || App::new(paths, handle))
         .on_ready(move |_| {
+            gamepad::listen(ready.clone());
             ready.update(|s, _| {
                 s.resume_session();
                 s.clean_up_partials();

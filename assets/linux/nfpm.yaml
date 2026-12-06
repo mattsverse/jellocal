@@ -58,7 +58,7 @@ contents:
     file_info:
       mode: 0644
 
-# Linked: glibc, libxkbcommon and GStreamer (the Linux player). Loaded at run time: Vulkan (the
+# Linked: glibc, libxkbcommon, GStreamer (the Linux player) and libudev (game controllers). Loaded at run time: Vulkan (the
 # only Linux GPU backend), xcb, fontconfig, a Secret Service (such as GNOME Keyring) for the
 # sign-in token, and GStreamer's plugins, which decode the media.
 overrides:
@@ -66,6 +66,7 @@ overrides:
     depends:
       - libc6
       - libxkbcommon0
+      - libudev1
       - libvulkan1
       - libxcb1
       - libfontconfig1
@@ -81,6 +82,7 @@ overrides:
     depends:
       - glibc
       - libxkbcommon
+      - systemd-libs
       - vulkan-loader
       - libxcb
       - fontconfig

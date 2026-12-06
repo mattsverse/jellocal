@@ -10,6 +10,7 @@ use crate::jellyfin::BaseItem;
 use crate::jellyfin::Quality;
 use crate::jellyfin::audio::AudioTrack;
 use crate::jellyfin::browse::{FilterOptions, Filters, Library, View};
+use crate::nav::{self, Nav, leave_on_arrows};
 use crate::player::{SPEED_SUPPORTED, Speed, Status, format_time};
 use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
@@ -79,6 +80,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let scale = cx.env().scale;
     let insets = cx.chrome_insets();
     s.full_screen.set(cx.is_full_screen());
+    s.nav.see_window(cx.window_size());
+    // Return presses the focused control, as Space does (AppKit leaves it to a default button):
+    // a controller's A is Return.
+    cx.press_on_return();
     let body = match &s.playing {
         Some(np) => player_view(s, np, &t, dark, scale, insets, cx),
         None if s.adding_server || (s.session.is_none() && !s.browse_offline) => {
@@ -133,11 +138,14 @@ fn sign_out_dialog(s: &App, server_id: &str, dark: bool) {
         .w_full()
         .gap(8.0)
         .justify_end()
+        .directional_focus()
         .child(
             Button::new("Cancel")
                 .on_press(|s: &mut App| s.confirm_sign_out = None)
                 .build(k)
-                .key("signout-cancel"),
+                .key("signout-cancel")
+                // Focus starts on the actions, where the arrows move, not the header's Close.
+                .autofocus(),
         )
         .child(
             Button::new("Sign out")
@@ -221,7 +229,7 @@ fn quality_select(s: &App, key: &str, menu: Menu, k: &Kit, placement: Placement)
         (s.settings.stream_quality, "Streaming quality")
     };
     let labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
-    with_layer(|layer| {
+    let select = with_layer(|layer| {
         Select::new(key, &labels)
             .label(title)
             .current(Some(current.label()))
@@ -241,7 +249,14 @@ fn quality_select(s: &App, key: &str, menu: Menu, k: &Kit, placement: Placement)
                 }
             })
             .build(k, layer)
-    })
+    });
+    select_on_page(select, key, title)
+}
+
+/// A rune-kit select on a page, where Up and Down move past it rather than open it. Its trigger
+/// is keyed `{key}-trigger`.
+fn select_on_page(select: El, key: &str, label: &str) -> El {
+    leave_on_arrows::<App>(select, &format!("{key}-trigger"), label)
 }
 
 /// A picker for an audio track, like [`quality_select`]. `choose` gets the picked track's
@@ -260,7 +275,7 @@ fn audio_select(
         .find(|t| Some(t.index) == current)
         .map(|t| t.label.as_str());
     let by_label: Vec<(String, i32)> = tracks.iter().map(|t| (t.label.clone(), t.index)).collect();
-    with_layer(|layer| {
+    let select = with_layer(|layer| {
         Select::new(key, &labels)
             .label("Audio track")
             .current(current)
@@ -277,7 +292,17 @@ fn audio_select(
                 }
             })
             .build(k, layer)
-    })
+    });
+    select_on_page(select, key, "Audio track")
+}
+
+/// Whether the player's options button shows: not while a stream with another track or quality
+/// is on its way, nor when there's nothing to choose (one audio track, no subtitles, no speed,
+/// and a local file, so no quality).
+fn has_player_options(s: &App, np: &crate::app::NowPlaying) -> bool {
+    let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
+    let subtitles = !np.subtitles.tracks.is_empty() && !np.player.is_audio();
+    !reopening && (np.audio.switchable(np.local) || subtitles || SPEED_SUPPORTED || !np.local)
 }
 
 /// The player's options button: one menu with a row per option (audio track, subtitles, speed,
@@ -285,16 +310,15 @@ fn audio_select(
 /// control bar nor the menu grows much as options are added. It hides while a stream with
 /// another track or quality is on its way, and when there's nothing to choose.
 fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> El {
-    let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
+    if !has_player_options(s, np) {
+        return el();
+    }
     let audio = np.audio.switchable(np.local);
     let subtitles = if np.subtitles.tracks.is_empty() || np.player.is_audio() {
         Vec::new()
     } else {
         crate::subtitles::menu(&np.subtitles.tracks)
     };
-    if reopening || (!audio && subtitles.is_empty() && !SPEED_SUPPORTED && np.local) {
-        return el();
-    }
     let open = s.menu == Some(Menu::Player);
     // One row: its value on the right, its list (`entries`) opening to the left, as the menu
     // sits at the window's right edge.
@@ -520,16 +544,21 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
         label = format!("{label} from {server}");
     }
     let mut card = col()
-        .key(format!("card/{}", s.key_of(item).file_stem()))
+        .key(card_key(s, item))
         .role("button")
         .label(label)
         .focusable(true)
         .cursor(Cursor::Pointer)
+        .focus_ring_radius(12.0)
         .w(width)
         .gap(6.0)
-        .on_press({
+        .on_press_tx({
             let item = item.clone();
-            move |s: &mut App| s.open(&item)
+            move |s: &mut App, tx: &mut Tx| {
+                // A click focuses the card too: it's the one to come back to.
+                s.nav.note_focus(tx);
+                s.open(&item);
+            }
         })
         .child(art)
         .child(
@@ -557,6 +586,16 @@ fn grid(children: impl IntoIterator<Item = El>) -> El {
 }
 
 /// Cards in one row that scrolls sideways (cast, "More like this").
+/// A card's key: one per item, on every page that shows it.
+fn card_key(s: &App, item: &BaseItem) -> String {
+    format!("card/{}", s.key_of(item).file_stem())
+}
+
+/// A cast or crew member's key, by their place in the list (one person can hold two parts).
+fn person_key(index: usize, person: &crate::jellyfin::Person) -> String {
+    format!("person/{index}/{}", person.id)
+}
+
 fn strip(children: impl IntoIterator<Item = El>) -> El {
     el().w_full()
         .scroll_x()
@@ -635,14 +674,39 @@ fn section(title: &str, t: &Theme) -> El {
         .role("heading")
 }
 
-fn scroll_page(key: &str, content: El) -> El {
-    col()
-        .key(key.to_owned())
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(content.w_full().padding(28.0).gap(26.0))
+/// The page showing, in its scroll view.
+fn scroll_page(s: &App, content: El) -> El {
+    page_view(
+        s,
+        col()
+            .key(nav::page_key(s.page()))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(content.w_full().padding(28.0).gap(26.0)),
+    )
+}
+
+/// The page showing's scroll `view`, put back where it was left as it appears (see
+/// [`nav::page_view`]): once its list is there, for a library still being listed.
+fn page_view(s: &App, view: El) -> El {
+    nav::page_view(
+        view,
+        &s.nav,
+        listing(s),
+        |s: &mut App| &mut s.nav,
+        |s: &mut App, tx: &mut Tx| {
+            let menu_open = s.menu.is_some();
+            s.nav.arrive(tx, !menu_open);
+        },
+    )
+}
+
+/// Whether the library showing is waiting for its list from the server.
+fn listing(s: &App) -> bool {
+    matches!(s.page(), Page::Folder(parent)
+        if s.is_online() && matches!(s.folders.get(&parent.id), None | Some(Loadable::Loading)))
 }
 
 /// "Quick Connect code 1 2 3 4 5 6": spaced so a screen reader reads digits, not a number.
@@ -685,7 +749,13 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                     if let Some(e) = error {
                         field = field.error(e.clone());
                     }
-                    field.build(kit(dark)).key("server-url")
+                    // Up and Down go on to the buttons, as a controller has no Tab.
+                    leave_on_arrows::<App>(
+                        field.build(kit(dark)).key("server-url"),
+                        "server-url",
+                        "Server address",
+                    )
+                    .w_full()
                 });
             let mut actions = row().w_full().gap(10.0).items_center();
             if s.adding_server {
@@ -704,7 +774,7 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                     )
                     .on_press(|s: &mut App| {
                         s.browse_offline = true;
-                        s.nav = vec![Page::Downloads];
+                        s.nav = Nav::new(Page::Downloads);
                     }),
                 );
             }
@@ -759,10 +829,19 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                 None => card.child(waiting("Waiting for approval…", t, dark)),
             };
             card = card.child(
-                row().w_full().child(spacer()).child(
-                    button("qc-cancel", "Back", t, false, dark)
-                        .on_press(|s: &mut App| s.cancel_quick_connect()),
-                ),
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(button("qc-copy", "Copy code", t, false, dark).on_press_tx(
+                        |s: &mut App, tx: &mut Tx| {
+                            copy_code(s, tx);
+                        },
+                    ))
+                    .child(spacer())
+                    .child(
+                        button("qc-cancel", "Back", t, false, dark)
+                            .on_press(|s: &mut App| s.cancel_quick_connect()),
+                    ),
             );
         }
     }
@@ -780,7 +859,12 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     let band = titlebar(insets, t.bg)
         .key("signin/titlebar")
         .build(kit(dark));
-    col().w_full().h_full().child(band).child(page)
+    col()
+        .w_full()
+        .h_full()
+        .directional_focus()
+        .child(band)
+        .child(page)
 }
 
 // --- Shell: header + pages -----------------------------------------------------------------------
@@ -794,9 +878,20 @@ fn shell(s: &App, t: &Theme, dark: bool, scale: f32, insets: ChromeInsets) -> El
         Page::Settings => settings_page(s, t, dark),
         Page::Search => search_page(s, t, dark, scale),
     };
+    // Arrows (and a controller's d-pad) move focus to the nearest control their way, across the
+    // header and the page. Each key notes where focus is, to bring it back with the page.
     col()
         .w_full()
         .h_full()
+        .directional_focus()
+        .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            // Only a key that moves or presses: one that does nothing here (a bumper's Shift+→)
+            // leaves where focus was, and a page waiting for its list, as they were.
+            if nav::moves(ev) {
+                s.nav.note_focus(tx);
+            }
+            false
+        })
         .child(header(s, t, dark, insets))
         .child(el().w_full().h(1.0).fill(t.separator))
         .child(page)
@@ -860,7 +955,7 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
             right = right.child(button("signin", "Sign in", t, true, dark).on_press(
                 |s: &mut App| {
                     s.browse_offline = false;
-                    s.nav = vec![Page::Home];
+                    s.nav = Nav::new(Page::Home);
                 },
             ));
         }
@@ -885,10 +980,12 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
         right = right.child(control);
     }
     if s.page() != &Page::Search {
-        right = right.child(
-            button("search", "Search", t, false, dark)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_search(tx)),
-        );
+        right = right.child(button("search", "Search", t, false, dark).on_press_tx(
+            |s: &mut App, tx: &mut Tx| {
+                s.nav.note_focus(tx);
+                s.open_search(tx);
+            },
+        ));
     }
     let active = s.jobs.values().filter(|j| j.is_running()).count();
     let dl_label = if active > 0 {
@@ -896,12 +993,18 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     } else {
         format!("Downloads ({})", s.downloads.items.len())
     };
-    right = right.child(
-        button("downloads", &dl_label, t, false, dark).on_press(|s: &mut App| s.open_downloads()),
-    );
-    right = right.child(
-        button("settings", "Settings", t, false, dark).on_press(|s: &mut App| s.open_settings()),
-    );
+    right = right.child(button("downloads", &dl_label, t, false, dark).on_press_tx(
+        |s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx);
+            s.open_downloads();
+        },
+    ));
+    right = right.child(button("settings", "Settings", t, false, dark).on_press_tx(
+        |s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx);
+            s.open_settings();
+        },
+    ));
     bar.trailing(right).build(kit(dark))
 }
 
@@ -1089,8 +1192,12 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .child(section("Downloaded", t))
                     .child(spacer())
                     .child(
-                        button("see-downloads", "See all", t, false, dark)
-                            .on_press(|s: &mut App| s.open_downloads()),
+                        button("see-downloads", "See all", t, false, dark).on_press_tx(
+                            |s: &mut App, tx: &mut Tx| {
+                                s.nav.note_focus(tx);
+                                s.open_downloads();
+                            },
+                        ),
                     ),
             )
             .child(grid(
@@ -1100,7 +1207,7 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .map(|r| card(s, &r.item, scale, t, dark)),
             ));
     }
-    scroll_page("page/home", content)
+    scroll_page(s, content)
 }
 
 fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
@@ -1188,13 +1295,14 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     }
     let key = format!("page/folder/{}", parent.id);
     if !crate::app::has_details_page(parent) {
-        return scroll_page(&key, content);
+        return scroll_page(s, content);
     }
     // A series, season, album or artist: a page about it, its list under its own heading.
     let item = s.best_item(parent);
     let mut sections = vec![
         item_header(s, &item, Vec::new(), t, scale),
         col()
+            .key("item/children")
             .gap(12.0)
             .child(section(children_heading(&item), t))
             .child(content.w_full().gap(26.0)),
@@ -1223,8 +1331,10 @@ const TAGLINE: TextStyle = TextStyle::new(15.0, 500.0).italic();
 
 fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) -> El {
     let library = library.clone();
-    button(key, "Clear filters", t, false, dark).on_press(move |s: &mut App| {
+    button(key, "Clear filters", t, false, dark).on_press_tx(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
+        // Gone once the filters are: focus goes on to the Filter button.
+        tx.focus("folder/filter", tx.focus_visible());
         s.change_view(&library, |v| v.filters = Filters::default());
     })
 }
@@ -1285,7 +1395,10 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/sort")
-        .on_press(|s: &mut App| s.toggle_menu(Menu::Sort));
+        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx);
+            s.toggle_menu(Menu::Sort);
+        });
     let mut menu = KitMenu::new("folder/sort-menu")
         .label("Sort by")
         .trigger(trigger)
@@ -1338,7 +1451,10 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/filter")
-        .on_press(move |s: &mut App| s.toggle_filter_menu(&target));
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx);
+            s.toggle_filter_menu(&target);
+        });
     let section = |name: &str, value: String, which: FilterSection, entries: Vec<MenuEntry>| {
         MenuItem::new(name)
             .key(format!("folder/filter/{}", name.to_lowercase()))
@@ -1521,14 +1637,21 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         actions = actions.child(waiting("Starting…", t, dark));
     } else if available {
         let it = item.clone();
-        actions = actions
-            .child(play_button("play", &play_label, dark).on_press(move |s: &mut App| s.play(&it)));
+        actions = actions.child(play_button("play", &play_label, dark).on_press_tx(
+            move |s: &mut App, tx: &mut Tx| {
+                s.nav.note_focus(tx);
+                s.play(&it);
+            },
+        ));
         if resume.is_some() {
             let it = item.clone();
             actions = actions.child(
-                button("play-start", "Play from start", t, false, dark).on_press(
+                button("play-start", "Play from start", t, false, dark).on_press_tx(
                     // Nothing is saved until it plays: where it gets to is, when it stops.
-                    move |s: &mut App| s.play_at(&it, Some(0.0)),
+                    move |s: &mut App, tx: &mut Tx| {
+                        s.nav.note_focus(tx);
+                        s.play_at(&it, Some(0.0));
+                    },
                 ),
             );
         }
@@ -1547,7 +1670,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 .mt(6.0),
         );
     }
-    below.push(actions.mt(6.0));
+    below.push(actions.key("actions").mt(6.0));
     if let Some(job) = s.jobs.get(&key) {
         below.push(job_progress(job, dark));
     }
@@ -1575,20 +1698,26 @@ fn item_page(s: &App, key: &str, item: &BaseItem, sections: Vec<El>, t: &Theme, 
     } else {
         28.0
     };
+    // Keyed down to each section, so a part arriving late (a tagline, a backdrop, a section in
+    // place of its placeholder) doesn't move the focused control to another element.
     let body = col()
+        .key("item/body")
         .w_full()
         .px(28.0)
         .pt(top)
         .pb(28.0)
         .gap(32.0)
         .children(sections);
-    col()
-        .key(key.to_owned())
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(col().w_full().children(backdrop).child(body))
+    page_view(
+        s,
+        col()
+            .key(key.to_owned())
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(col().w_full().children(backdrop).child(body)),
+    )
 }
 
 /// `item`'s backdrop (or its series'), fading into the page below. `None` when it has none, or
@@ -1647,13 +1776,19 @@ fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) 
         (w, h) if (w - h).abs() < f32::EPSILON => (260.0, 260.0),
         _ => (240.0, 360.0),
     };
-    let mut info = col().grow(1.0).min_w(0.0).gap(10.0).max_w(760.0).child(
-        text(item.display_title())
-            .font(HERO)
-            .color(t.text)
-            .wrap()
-            .role("heading"),
-    );
+    let mut info = col()
+        .key("item/info")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .max_w(760.0)
+        .child(
+            text(item.display_title())
+                .font(HERO)
+                .color(t.text)
+                .wrap()
+                .role("heading"),
+        );
     if let Some(tagline) = item.tagline() {
         info = info.child(
             text(tagline.to_owned())
@@ -1696,8 +1831,13 @@ fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) 
     }
     info = info.children(below);
     if let Some(o) = item.overview.as_deref().filter(|o| !o.is_empty()) {
+        // Reachable from the keys, as the facts below it, when nothing follows it.
         info = info.child(
             text(o.to_owned())
+                .key("item/overview")
+                .focusable(true)
+                .keyboard_focus_only()
+                .focus_ring_radius(6.0)
                 .font(OVERVIEW)
                 .color(t.text)
                 .wrap()
@@ -1711,6 +1851,7 @@ fn item_header(s: &App, item: &BaseItem, below: Vec<El>, t: &Theme, scale: f32) 
         info = info.child(skeleton_lines("loading/credits", 3, t).mt(4.0));
     }
     row()
+        .key("item/header")
         .w_full()
         .gap(28.0)
         .items_start()
@@ -1757,8 +1898,15 @@ fn facts_table(key: &str, rows: &[(&'static str, String)], t: &Theme) -> El {
     col()
         .key(key.to_owned())
         .gap(6.0)
-        .children(rows.iter().map(|(heading, value)| {
+        // Each row takes focus from the keys (nothing to press), so the arrows step through a
+        // table taller than the window, or one with nothing focusable after it.
+        .children(rows.iter().enumerate().map(|(i, (heading, value))| {
             row()
+                .key(format!("{key}/{i}"))
+                .label(format!("{heading}: {value}"))
+                .focusable(true)
+                .keyboard_focus_only()
+                .focus_ring_radius(6.0)
                 .w_full()
                 .gap(16.0)
                 .items_start()
@@ -1808,24 +1956,41 @@ fn file_section(s: &App, item: &BaseItem, t: &Theme) -> Option<El> {
     } else {
         "Media info"
     };
-    Some(col().gap(12.0).child(section(title, t)).child(body))
+    Some(
+        col()
+            .key("item/file")
+            .gap(12.0)
+            .child(section(title, t))
+            .child(body),
+    )
 }
 
 /// Cast and crew, with their photos, in a row that scrolls sideways.
 fn cast_section(s: &App, item: &BaseItem, t: &Theme, scale: f32) -> Option<El> {
     let body = if !item.people.is_empty() {
-        strip(
-            item.people
-                .iter()
-                .enumerate()
-                .map(|(n, p)| person_card(s, item, n, p, t, scale)),
+        let key = |n: usize, p: &crate::jellyfin::Person| person_key(n, p);
+        nav::stop_at_ends(
+            strip(
+                item.people
+                    .iter()
+                    .enumerate()
+                    .map(|(n, p)| person_card(s, item, n, p, t, scale)),
+            ),
+            item.people.first().map(|p| key(0, p)),
+            item.people.last().map(|p| key(item.people.len() - 1, p)),
         )
     } else if s.details_pending(item) {
         skeleton_strip("loading/cast", PERSON_PHOTO, 8, t)
     } else {
         return None;
     };
-    Some(col().gap(12.0).child(section("Cast & crew", t)).child(body))
+    Some(
+        col()
+            .key("item/cast")
+            .gap(12.0)
+            .child(section("Cast & crew", t))
+            .child(body),
+    )
 }
 
 /// Someone in the cast or crew: their photo, name and part. (Opening a person's own page is
@@ -1851,12 +2016,16 @@ fn person_card(
     let label = credit
         .as_ref()
         .map_or_else(|| person.name.clone(), |c| format!("{}, {c}", person.name));
-    let key = format!("person/{index}/{}", person.id);
+    let key = person_key(index, person);
+    // Nothing to press, but the arrows reach it, so a row of them scrolls into view.
     let mut card = col()
         .key(key.clone())
         .w(w)
         .gap(4.0)
         .label(label)
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring_radius(12.0)
         .child(picture(
             image,
             pending,
@@ -1889,14 +2058,17 @@ fn person_card(
 fn similar_section(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> Option<El> {
     let body = match s.similar_to(item)? {
         Loadable::Loading => skeleton_strip("loading/similar", (160.0, 240.0), 8, t),
-        Loadable::Ready(items) if !items.is_empty() => {
-            strip(items.iter().map(|i| card(s, i, scale, t, dark)))
-        }
+        Loadable::Ready(items) if !items.is_empty() => nav::stop_at_ends(
+            strip(items.iter().map(|i| card(s, i, scale, t, dark))),
+            items.first().map(|i| card_key(s, i)),
+            items.last().map(|i| card_key(s, i)),
+        ),
         // None, or it couldn't be asked: the page is complete without it.
         Loadable::Ready(_) | Loadable::Failed(_) => return None,
     };
     Some(
         col()
+            .key("item/similar")
             .gap(12.0)
             .child(section("More like this", t))
             .child(body),
@@ -1921,7 +2093,12 @@ fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
         .max_w(560.0)
         .gap(8.0)
         .items_center()
-        .child(el().grow(1.0).min_w(0.0).child(field))
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                // Down goes on to the results.
+                .child(leave_on_arrows::<App>(field, "search-field", "Search").w_full()),
+        )
         .child(button("search-go", "Search", t, true, dark).on_press(|s: &mut App| s.run_search()));
     let mut content = col().child(bar);
     if let Some(search) = &s.search {
@@ -1953,7 +2130,7 @@ fn search_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             }
         }
     }
-    scroll_page("page/search", content)
+    scroll_page(s, content)
 }
 
 fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
@@ -2197,8 +2374,12 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .child(poster(s, &rec.item, thumb_w, thumb_w * ph / pw, scale, t))
                     .child(info)
                     .child(
-                        play_button(format!("dl/{id}/play"), "Play", dark)
-                            .on_press(move |s: &mut App| s.play(&it)),
+                        play_button(format!("dl/{id}/play"), "Play", dark).on_press_tx(
+                            move |s: &mut App, tx: &mut Tx| {
+                                s.nav.note_focus(tx);
+                                s.play(&it);
+                            },
+                        ),
                     )
                     .child(
                         button(format!("dl/{id}/delete"), "Remove", t, false, dark)
@@ -2208,7 +2389,7 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
         }
         content = content.child(list);
     }
-    scroll_page("page/downloads", content)
+    scroll_page(s, content)
 }
 
 /// Every server signed in to: the one in use, a way to switch to each other, sign out of
@@ -2303,7 +2484,11 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
     );
     if Updater::enabled() {
         updates_col = updates_col
-            .child(track_picker)
+            .child(leave_on_arrows::<App>(
+                track_picker,
+                "update-channel",
+                "Update channel",
+            ))
             .child(
                 text(if current == Track::Nightly {
                     NIGHTLY_BLURB
@@ -2373,7 +2558,7 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
                 .key("autoplay"),
         );
     scroll_page(
-        "page/settings",
+        s,
         content
             .child(playback)
             .child(skipping_section(s, t, dark))
@@ -2411,6 +2596,8 @@ fn skipping_section(s: &App, t: &Theme, dark: bool) -> El {
         })
         .build(k)
         .key(format!("skip/{name}"));
+        // Up and Down go on to the next kind, rather than through its options.
+        let picker = leave_on_arrows::<App>(picker, &format!("skip/{name}"), name);
         group = group.child(
             row()
                 .gap(12.0)
@@ -2591,7 +2778,12 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
         return;
     };
     let k = kit(dark);
-    let mut actions = row().w_full().gap(8.0).justify_end().items_center();
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .items_center()
+        .directional_focus();
     // What the dialog says past its description; the actions go last.
     let mut body = col().w_full().gap(16.0).shrink().min_h(0.0);
     let (title, description) = match &u.phase {
@@ -2610,7 +2802,8 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                 Button::new("Hide")
                     .on_press(|s: &mut App| s.updater.dismiss())
                     .build(k)
-                    .key("update-dialog-later"),
+                    .key("update-dialog-later")
+                    .autofocus(),
             );
             (
                 "Updating Jellocal".to_owned(),
@@ -2623,7 +2816,8 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                     Button::new("Later")
                         .on_press(|s: &mut App| s.updater.dismiss())
                         .build(k)
-                        .key("update-dialog-later"),
+                        .key("update-dialog-later")
+                        .autofocus(),
                 )
                 .child(
                     Button::new("Restart now")
@@ -2668,7 +2862,8 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                 Button::new("Later")
                     .on_press(|s: &mut App| s.updater.dismiss())
                     .build(k)
-                    .key("update-dialog-later"),
+                    .key("update-dialog-later")
+                    .autofocus(),
             );
             actions = if u.can_install() {
                 actions.child(
@@ -3207,19 +3402,28 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 // --- Keys ----------------------------------------------------------------------------------------
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.confirm_sign_out.is_some() && matches!(event.key, Key::Escape) {
+    // With nothing focused the shell's key preview doesn't run: note a key that moves or presses
+    // here, so a page waiting for its list knows the user has started moving.
+    if tx.focused().is_none() && nav::moves(event) {
+        s.nav.note_focus(tx);
+    }
+    // Backspace goes back as Escape does, when no text field has it: it closes what's open first.
+    let back = matches!(event.key, Key::Escape)
+        || (matches!(event.key, Key::Backspace)
+            && !(event.mods.cmd || event.mods.ctrl || event.mods.alt));
+    if s.confirm_sign_out.is_some() && back {
         s.confirm_sign_out = None;
         return true;
     }
     if s.updater.dialog && s.playing.is_none() {
-        if matches!(event.key, Key::Escape) {
+        if back {
             s.updater.dismiss();
             return true;
         }
         // The page's shortcuts (Search, Back) stay off under the dialog; it and Rune get the key.
         return false;
     }
-    if s.menu.is_some() && matches!(event.key, Key::Escape) {
+    if s.menu.is_some() && back {
         s.menu = None;
         return true;
     }
@@ -3234,7 +3438,14 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::PageUp => s.step_chapter(false),
             Key::Right if shift => s.step_chapter(true),
             Key::Left if shift => s.step_chapter(false),
+            // Return reaches here when no control has focus: a controller's A plays and pauses.
             Key::Text(c) if c == " " || c == "k" => p.toggle(),
+            // Once a press: a held Return doesn't flicker between play and pause.
+            Key::Enter if !tx.key_repeat() => p.toggle(),
+            Key::Enter => {}
+            // The Menu key (a controller's X) opens and closes the options: audio, subtitles,
+            // speed and quality.
+            Key::ContextMenu if has_player_options(s, np) => s.toggle_menu(Menu::Player),
             Key::Left => p.seek(p.time() - 10.0),
             Key::Right => p.seek(p.time() + 30.0),
             Key::Up => {
@@ -3255,19 +3466,62 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Media(MediaKey::Previous) => s.play_previous(),
             // The first Escape leaves full screen; only one in a window closes the player.
             Key::Escape if s.full_screen.get() => tx.set_full_screen(false),
-            Key::Escape => s.stop_playback(),
+            Key::Escape => {
+                s.nav.keys_drove();
+                s.stop_playback();
+            }
             _ => return false,
         }
         return true;
     }
+    if event.is_command('c') && copy_code(s, tx) {
+        return true;
+    }
     if event.is_command('f') && (s.session.is_some() || s.browse_offline) && !s.adding_server {
+        s.nav.note_focus(tx);
         s.open_search(tx);
         return true;
     }
     match &event.key {
-        Key::Escape if s.adding_server => s.cancel_add_server(),
-        Key::Escape if s.nav.len() > 1 => s.back(),
-        _ => return false,
+        // On the Quick Connect code, back to the server's address.
+        _ if back && matches!(s.sign_in, SignIn::Code { .. }) => s.cancel_quick_connect(),
+        _ if back && s.adding_server => s.cancel_add_server(),
+        _ if back && s.nav.len() > 1 => {
+            // Through the app, which also fetches details the page is missing.
+            s.nav.keys_drove();
+            s.back();
+        }
+        _ => return nav::unhandled_arrow(event, tx, landing(s)),
     }
     true
+}
+
+/// Copies the Quick Connect code showing, to enter on a device that's signed in; false when
+/// none shows.
+fn copy_code(s: &mut App, tx: &mut Tx) -> bool {
+    let SignIn::Code { code, .. } = &s.sign_in else {
+        return false;
+    };
+    if s.playing.is_some() || !(s.adding_server || (s.session.is_none() && !s.browse_offline)) {
+        return false;
+    }
+    tx.copy(code.clone());
+    s.toast = Some("Code copied".to_owned());
+    true
+}
+
+/// Where the arrows start when nothing has focus: the sign-in card, or the page showing, else
+/// its header.
+fn landing(s: &App) -> nav::Landing {
+    if s.adding_server || (s.session.is_none() && !s.browse_offline) {
+        nav::Landing {
+            page: "signin".to_owned(),
+            header: None,
+        }
+    } else {
+        nav::Landing {
+            page: nav::page_key(s.page()),
+            header: Some("header"),
+        }
+    }
 }

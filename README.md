@@ -44,9 +44,11 @@ access token is kept in the OS credential store (Keychain, Credential Manager, S
 Rune's player has no Linux backend yet, so Linux uses GStreamer. Building needs its development
 headers, and playback needs the plugin sets:
 
-- Debian/Ubuntu: `apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev`
-- Fedora: `dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel`
-- Arch: `pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav libxkbcommon wayland`
+- Debian/Ubuntu: `apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev libudev-dev`
+- Fedora: `dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel systemd-devel`
+- Arch: `pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav libxkbcommon wayland systemd-libs`
+
+(`libudev` finds game controllers.)
 
 Downloads keep the original file when this platform can open it; otherwise the server converts it
 (MP4 on macOS, MKV elsewhere). A converted download can't resume after an interruption and shows
@@ -245,13 +247,33 @@ Repository secrets, the same as Postden's:
   place (ported from Postden's `postden-update`); `src/updater.rs`: the update state the UI shows.
 - `scripts/`: `release.py` (versions and tags), `bundle-macos.sh`, `sign-macos.sh`,
   `package.sh`, `icons.sh`.
-- `src/app.rs`: state and flows; `src/ui.rs`: views and keys.
+- `src/app.rs`: state and flows; `src/ui.rs`: views and keys; `src/nav.rs`: the page stack and
+  getting around with the arrows; `src/gamepad.rs`: game controllers, as keys.
 
 ## Keys
 
-In the player: Space or K play/pause, ←/→ back 10 s / forward 30 s, Shift+←/→ or Page Up/Down
-previous/next chapter, Shift+P / Shift+N previous / next episode or track, ↑/↓ volume, M mute,
-< / > slower / faster, F full screen, Esc close. Elsewhere Esc goes back.
+The whole app works from the keyboard or a game controller, as well as the mouse.
+
+Outside the player, the arrow keys move focus (a ring) to the nearest control that way, across
+the header and the page's grids, rows and buttons, scrolling it into view; the first arrow on a
+page starts at its first control. Return or Space presses what has focus. Esc or Backspace goes
+back (Esc first leaves a text field, or closes an open list), and the page comes back as it was
+left: scrolled as far, with the same card focused. Tab and Shift+Tab visit every control in
+order, ⌘F (Ctrl+F) opens Search, and typing goes to a focused text field as usual; ↑/↓ leave it.
+In a list (a select, a menu) the arrows move within it and Return picks. On the Quick Connect code,
+**Copy code** (or ⌘C / Ctrl+C) copies it, to paste on the device that approves it.
+
+In the player: Space or K play/pause (Return too, when no button has focus), ←/→ back 10 s /
+forward 30 s, Shift+←/→ or Page Up/Down previous/next chapter, Shift+P / Shift+N previous / next
+episode or track, ↑/↓ volume, M mute, < / > slower / faster, F full screen, the Menu key the
+options (audio, subtitles, speed, quality), Esc close.
+
+A game controller (Xbox, PlayStation, Switch Pro and the others SDL knows, read with
+[gilrs](https://gitlab.com/gilrs-project/gilrs)) stands in for those keys while Jellocal's
+window is in front: the d-pad or left stick are the arrows (repeating while held), A is Return,
+B is Esc, X (or View) opens the player's options, Y is Search, Start is Space, and the bumpers
+are Shift+← / Shift+→ (previous / next chapter in the player). Focus never
+animates, so there's nothing for Reduce Motion to turn off.
 
 ## Linting and formatting
 

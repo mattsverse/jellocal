@@ -30,6 +30,9 @@ ring = "0.17"
 # The database (src/store.rs): SQLite compiled in, so there's no system library to need, and
 # u64 columns for sizes and timestamps.
 rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+# Game controllers (src/gamepad.rs), which Rune doesn't read: IOKit on macOS, Windows.Gaming.Input
+# on Windows, evdev on Linux (finding them with libudev, needed to build and run).
+gilrs = "0.11"
 # The schema's numbered migrations (migrations/*.sql), tracked with SQLite's user_version.
 rusqlite_migration = "2.9.0"
 
