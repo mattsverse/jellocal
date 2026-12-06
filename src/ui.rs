@@ -76,6 +76,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let scale = cx.env().scale;
     let insets = cx.chrome_insets();
     s.full_screen.set(cx.is_full_screen());
+    s.nav.see_window(cx.window_size());
     // Return presses the focused control, as Space does (AppKit leaves it to a default button):
     // a controller's A is Return.
     cx.press_on_return();
@@ -623,7 +624,7 @@ fn scroll_page(s: &App, content: El) -> El {
         .scroll(ScrollSpec::default())
         .on_mount(|s: &mut App, tx: &mut Tx| s.nav.arrive(tx))
         .child(content.w_full().padding(28.0).gap(26.0));
-    nav::track_scroll(view, s.nav.scroll())
+    nav::track_scroll(view, &s.nav)
 }
 
 /// "Quick Connect code 1 2 3 4 5 6": spaced so a screen reader reads digits, not a number.
@@ -884,10 +885,12 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
         right = right.child(control);
     }
     if s.page() != &Page::Search {
-        right = right.child(
-            button("search", "Search", t, false, dark)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_search(tx)),
-        );
+        right = right.child(button("search", "Search", t, false, dark).on_press_tx(
+            |s: &mut App, tx: &mut Tx| {
+                s.nav.note_focus(tx.focused());
+                s.open_search(tx);
+            },
+        ));
     }
     let active = s.jobs.values().filter(|j| j.is_running()).count();
     let dl_label = if active > 0 {
@@ -895,12 +898,18 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     } else {
         format!("Downloads ({})", s.downloads.items.len())
     };
-    right = right.child(
-        button("downloads", &dl_label, t, false, dark).on_press(|s: &mut App| s.open_downloads()),
-    );
-    right = right.child(
-        button("settings", "Settings", t, false, dark).on_press(|s: &mut App| s.open_settings()),
-    );
+    right = right.child(button("downloads", &dl_label, t, false, dark).on_press_tx(
+        |s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx.focused());
+            s.open_downloads();
+        },
+    ));
+    right = right.child(button("settings", "Settings", t, false, dark).on_press_tx(
+        |s: &mut App, tx: &mut Tx| {
+            s.nav.note_focus(tx.focused());
+            s.open_settings();
+        },
+    ));
     bar.trailing(right).build(kit(dark))
 }
 
@@ -1088,8 +1097,12 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .child(section("Downloaded", t))
                     .child(spacer())
                     .child(
-                        button("see-downloads", "See all", t, false, dark)
-                            .on_press(|s: &mut App| s.open_downloads()),
+                        button("see-downloads", "See all", t, false, dark).on_press_tx(
+                            |s: &mut App, tx: &mut Tx| {
+                                s.nav.note_focus(tx.focused());
+                                s.open_downloads();
+                            },
+                        ),
                     ),
             )
             .child(grid(
@@ -1206,14 +1219,21 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         actions = actions.child(waiting("Starting…", t, dark));
     } else if available {
         let it = item.clone();
-        actions = actions
-            .child(play_button("play", &play_label, dark).on_press(move |s: &mut App| s.play(&it)));
+        actions = actions.child(play_button("play", &play_label, dark).on_press_tx(
+            move |s: &mut App, tx: &mut Tx| {
+                s.nav.note_focus(tx.focused());
+                s.play(&it);
+            },
+        ));
         if resume.is_some() {
             let it = item.clone();
             actions = actions.child(
-                button("play-start", "Play from start", t, false, dark).on_press(
+                button("play-start", "Play from start", t, false, dark).on_press_tx(
                     // Nothing is saved until it plays: where it gets to is, when it stops.
-                    move |s: &mut App| s.play_at(&it, Some(0.0)),
+                    move |s: &mut App, tx: &mut Tx| {
+                        s.nav.note_focus(tx.focused());
+                        s.play_at(&it, Some(0.0));
+                    },
                 ),
             );
         }
@@ -1572,8 +1592,12 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .child(poster(s, &rec.item, thumb_w, thumb_w * ph / pw, scale, t))
                     .child(info)
                     .child(
-                        play_button(format!("dl/{id}/play"), "Play", dark)
-                            .on_press(move |s: &mut App| s.play(&it)),
+                        play_button(format!("dl/{id}/play"), "Play", dark).on_press_tx(
+                            move |s: &mut App, tx: &mut Tx| {
+                                s.nav.note_focus(tx.focused());
+                                s.play(&it);
+                            },
+                        ),
                     )
                     .child(
                         button(format!("dl/{id}/delete"), "Remove", t, false, dark)
@@ -2656,12 +2680,17 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('f') && (s.session.is_some() || s.browse_offline) && !s.adding_server {
+        s.nav.note_focus(tx.focused());
         s.open_search(tx);
         return true;
     }
     match &event.key {
+        // On the Quick Connect code, back to the server's address.
+        _ if back && matches!(s.sign_in, SignIn::Code { .. }) => s.cancel_quick_connect(),
         _ if back && s.adding_server => s.cancel_add_server(),
-        _ if back && s.nav.len() > 1 => s.back(),
+        _ if back && s.nav.len() > 1 => {
+            s.nav.back_by_keys();
+        }
         _ => return nav::unhandled_arrow(event, tx, landing(s)),
     }
     true

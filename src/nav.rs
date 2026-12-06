@@ -15,6 +15,10 @@ use std::rc::Rc;
 #[derive(Debug)]
 pub struct Nav {
     stack: Vec<Entry>,
+    /// The window's size now, as the view last saw it.
+    window: Rc<Cell<(f32, f32)>>,
+    /// Whether a key went back (when nothing had focus to show the keyboard was driving).
+    by_keys: Cell<bool>,
 }
 
 #[derive(Debug)]
@@ -24,6 +28,8 @@ struct Entry {
     focus: Option<String>,
     /// How far down the page is scrolled, kept by its scroll view as it moves.
     scroll: Rc<Cell<f32>>,
+    /// The window's size while the page last showed, kept with `scroll`.
+    window: Rc<Cell<(f32, f32)>>,
 }
 
 impl Entry {
@@ -32,6 +38,7 @@ impl Entry {
             page,
             focus: None,
             scroll: Rc::new(Cell::new(0.0)),
+            window: Rc::new(Cell::new((0.0, 0.0))),
         }
     }
 }
@@ -40,6 +47,8 @@ impl Nav {
     pub fn new(page: Page) -> Self {
         Self {
             stack: vec![Entry::new(page)],
+            window: Rc::new(Cell::new((0.0, 0.0))),
+            by_keys: Cell::new(false),
         }
     }
 
@@ -55,6 +64,12 @@ impl Nav {
 
     pub fn push(&mut self, page: Page) {
         self.stack.push(Entry::new(page));
+    }
+
+    /// [`Nav::back`] from a key, so the page comes back with its focus ring showing.
+    pub fn back_by_keys(&mut self) -> bool {
+        self.by_keys.set(true);
+        self.back()
     }
 
     /// Back to the page before, as it was left. False on the first page.
@@ -80,6 +95,10 @@ impl Nav {
         let key = WITHIN
             .with_borrow(Clone::clone)
             .or_else(|| key.map(str::to_owned));
+        if key.is_some() {
+            // Focus is somewhere: an arrow after a blur tries the page again first.
+            LANDED.set(None);
+        }
         if let (Some(entry), Some(key)) = (self.stack.last_mut(), key)
             && !key.starts_with('#')
         {
@@ -87,31 +106,48 @@ impl Nav {
         }
     }
 
-    /// The scroll position of the page showing, for its scroll view to keep up to date.
-    pub fn scroll(&self) -> Rc<Cell<f32>> {
+    /// How far the page showing is scrolled.
+    #[cfg(test)]
+    fn scroll(&self) -> Rc<Cell<f32>> {
         self.stack
             .last()
             .map_or_else(|| Rc::new(Cell::new(0.0)), |e| Rc::clone(&e.scroll))
     }
 
+    /// Notes the window's size (`Cx::window_size`), for the view to call each time it runs.
+    pub fn see_window(&self, size: (f32, f32)) {
+        self.window.set(size);
+    }
+
     /// As the page showing appears (opened, gone back to, or shown again when the player
     /// closes), puts it back where it was left: its scroll, and focus on the control that had
     /// it, with its ring when the keyboard is driving. A page opened from the keyboard focuses
-    /// its first control instead, so the next arrow goes on from there.
+    /// its first control instead, so the next arrow goes on from there. When the window has
+    /// changed size meanwhile (full screen in the player, say), the page's rows have moved, so
+    /// it scrolls just far enough to show that control instead.
     pub fn arrive(&self, tx: &mut Tx) {
         let Some(entry) = self.stack.last() else {
             return;
         };
         let key = page_key(&entry.page);
-        let ring = tx.focus_visible();
+        let ring = self.by_keys.take() || tx.focus_visible();
+        let resized = entry.window.get() != self.window.get();
         let y = entry.scroll.get();
-        if y > 0.0 {
-            tx.scroll_to_instant(key.clone(), 0.0, y);
-        }
         match &entry.focus {
-            Some(focus) => tx.focus(focus.clone(), ring),
-            None if ring => tx.focus(key, true),
-            None => {}
+            Some(focus) if resized => {
+                tx.focus(focus.clone(), ring);
+                tx.scroll_into_view(focus.clone());
+            }
+            Some(focus) => {
+                tx.scroll_to_instant(key, 0.0, y);
+                tx.focus(focus.clone(), ring);
+            }
+            None => {
+                tx.scroll_to_instant(key.clone(), 0.0, y);
+                if ring {
+                    tx.focus(key, true);
+                }
+            }
         }
     }
 }
@@ -128,13 +164,23 @@ pub fn page_key(page: &Page) -> String {
     }
 }
 
-/// Keeps `scroll` up to date with where a page's scroll view is scrolled to. Only movement
-/// counts: a view laid out afresh (a page shown again) starts at the top before it's put back.
-pub fn track_scroll(view: El, scroll: Rc<Cell<f32>>) -> El {
+/// Keeps the page showing's scroll up to date as its scroll `view` moves, with the window's size
+/// at the time. Only movement counts: a view laid out afresh (a page shown again) starts at the
+/// top before it's put back.
+pub fn track_scroll(view: El, nav: &Nav) -> El {
+    let Some(entry) = nav.stack.last() else {
+        return view;
+    };
+    let (scroll, left_at, window) = (
+        Rc::clone(&entry.scroll),
+        Rc::clone(&entry.window),
+        Rc::clone(&nav.window),
+    );
     view.on_scroll_offset(move |at: ScrollPos| {
         if at.source != ScrollSource::None {
             scroll.set(at.offset[1]);
         }
+        left_at.set(window.get());
     })
 }
 
@@ -155,10 +201,12 @@ thread_local! {
 /// as from any other: a select would open on them, a segmented control's options take them, and
 /// a text field keeps them for its caret, which would strand a controller there. The arrow
 /// moves focus to this wrapper, which Rune's arrow navigation then moves on from, as it covers
-/// the control. Focus that arrives at the wrapper any other way goes on to the control.
+/// the control. Focus that arrives at the wrapper any other way goes on to the control (see
+/// [`enter`]), and while focus is in the control, the page remembers the wrapper.
 pub fn leave_on_arrows<S: 'static>(control: El, key: &str, label: &str) -> El {
     let hop = format!("{key}{HOP}");
     let inner = key.to_owned();
+    let remembered = hop.clone();
     el().key(hop.clone())
         .role("group")
         .label(label.to_owned())
@@ -166,19 +214,16 @@ pub fn leave_on_arrows<S: 'static>(control: El, key: &str, label: &str) -> El {
         .keyboard_focus_only()
         .tab_index(-1)
         .no_focus_ring()
-        .on_focus_change_any({
-            let inner = inner.clone();
-            move |focused, tx: &mut Tx| {
-                if focused && !HOPPING.with(Cell::take) {
-                    tx.focus(inner.clone(), tx.focus_visible());
-                }
+        .on_focus_change_any(move |focused, tx: &mut Tx| {
+            if focused && !HOPPING.with(Cell::take) {
+                enter(tx, &inner);
             }
         })
         .on_focus_within_change_any(move |within, _: &mut Tx| {
             WITHIN.with_borrow_mut(|w| {
                 if within {
-                    *w = Some(inner.clone());
-                } else if w.as_ref() == Some(&inner) {
+                    *w = Some(remembered.clone());
+                } else if w.as_ref() == Some(&remembered) {
                     *w = None;
                 }
             });
@@ -193,6 +238,20 @@ pub fn leave_on_arrows<S: 'static>(control: El, key: &str, label: &str) -> El {
             true
         })
         .child(control)
+}
+
+/// Moves focus from a [`leave_on_arrows`] wrapper into its control `inner`: with the keyboard,
+/// by Tab, which lands where the control takes it (a segmented control's chosen option, not its
+/// first); otherwise on its first control, without a ring.
+fn enter(tx: &mut Tx, inner: &str) {
+    if tx.focus_visible() {
+        tx.send_key(KeyEvent {
+            key: Key::Tab,
+            mods: rune::Mods::default(),
+        });
+    } else {
+        tx.focus(inner.to_owned(), false);
+    }
 }
 
 /// Where an arrow puts focus when nothing has it: the first control of `page`, or of `header`
@@ -212,7 +271,12 @@ pub fn unhandled_arrow(ev: &KeyEvent, tx: &mut Tx, landing: Landing) -> bool {
     }
     let target = if let Some(focused) = tx.focused() {
         LANDED.set(None);
-        focused.strip_suffix(HOP).map(str::to_owned)
+        if let Some(inner) = focused.strip_suffix(HOP) {
+            let inner = inner.to_owned();
+            enter(tx, &inner);
+            return true;
+        }
+        None
     } else {
         let empty = LANDED.with_borrow(|l| l.as_ref() == Some(&landing.page));
         match landing.header {
@@ -347,7 +411,9 @@ mod tests {
         } else {
             col().child(button("other"))
         };
-        let scroll = nav.map_or_else(|| Rc::new(Cell::new(0.0)), Nav::scroll);
+        if let Some(nav) = nav {
+            nav.see_window(cx.window_size());
+        }
         let view = col()
             .key(page_key(page))
             .w_full()
@@ -365,7 +431,10 @@ mod tests {
                 false
             })
             .child(row().child(button("header")))
-            .child(track_scroll(view, scroll))
+            .child(match nav {
+                Some(nav) => track_scroll(view, nav),
+                None => view,
+            })
     }
 
     fn button(key: &str) -> El {
@@ -454,6 +523,21 @@ mod tests {
         );
         press(&mut rt, Key::Up);
         assert_eq!(focus(&rt), Some("header"), "as Up does at once");
+    }
+
+    #[test]
+    fn the_card_focused_again_shows_after_the_window_narrowed() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        assert_eq!(focus(&rt), Some("card/24"), "seven rows down");
+        press(&mut rt, Key::Enter);
+        rt.set_viewport((230.0, 300.0), 1.0);
+        press(&mut rt, Key::Escape);
+        assert_eq!(focus(&rt), Some("card/24"), "the same card has focus");
+        let (_, y) = rt.find("card/24").expect("the card is shown");
+        assert!((0.0..300.0).contains(&y), "and is in view: {y}");
     }
 
     #[test]
@@ -639,18 +723,21 @@ mod tests {
         rt.update(|s, tx| s.nav().note_focus(tx.focused()));
         assert_eq!(
             rt.state.nav().stack[0].focus.as_deref(),
-            Some("skip/C"),
+            Some("skip/C/hop"),
             "the third control, not an option keyed as in the first"
         );
         rt.update(|_, tx| tx.focus("top", true));
         rt.frame(0.0);
-        rt.update(|_, tx| tx.focus("skip/C", true));
-        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("skip/C/hop", true));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
         assert!(
-            focused_path(&rt).contains("skip%2FC/"),
-            "which focus finds again: {}",
+            focused_path(&rt).ends_with("skip%2FC/segment1"),
+            "which focus finds again, on its chosen option: {}",
             focused_path(&rt)
         );
+        assert_eq!(rt.state.pick, 0, "without picking anything");
     }
 
     #[test]

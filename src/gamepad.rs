@@ -55,8 +55,11 @@ fn pump(mut gilrs: Gilrs, handle: &AppHandle<App>) -> ! {
         keys.extend(pad.tick(now));
         if !keys.is_empty() && WINDOW_FOCUSED.load(Ordering::Relaxed) {
             handle.update(move |_: &mut App, tx| {
-                for key in keys {
-                    tx.send_key(key);
+                // Checked again: the window may have gone behind another since.
+                if WINDOW_FOCUSED.load(Ordering::Relaxed) {
+                    for key in keys {
+                        tx.send_key(key);
+                    }
                 }
             });
         }
