@@ -241,7 +241,8 @@ page starts at its first control. Return or Space presses what has focus. Esc or
 back (Esc first leaves a text field, or closes an open list), and the page comes back as it was
 left: scrolled as far, with the same card focused. Tab and Shift+Tab visit every control in
 order, ⌘F (Ctrl+F) opens Search, and typing goes to a focused text field as usual; ↑/↓ leave it.
-In a list (a select, a menu) the arrows move within it and Return picks.
+In a list (a select, a menu) the arrows move within it and Return picks. On the Quick Connect code,
+**Copy code** (or ⌘C / Ctrl+C) copies it, to paste on the device that approves it.
 
 In the player: Space or K play/pause (Return too, when no button has focus), ←/→ back 10 s /
 forward 30 s, Shift+←/→ or Page Up/Down previous/next chapter, Shift+P / Shift+N previous / next

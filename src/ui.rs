@@ -747,10 +747,19 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                 None => card.child(waiting("Waiting for approval…", t, dark)),
             };
             card = card.child(
-                row().w_full().child(spacer()).child(
-                    button("qc-cancel", "Back", t, false, dark)
-                        .on_press(|s: &mut App| s.cancel_quick_connect()),
-                ),
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(button("qc-copy", "Copy code", t, false, dark).on_press_tx(
+                        |s: &mut App, tx: &mut Tx| {
+                            copy_code(s, tx);
+                        },
+                    ))
+                    .child(spacer())
+                    .child(
+                        button("qc-cancel", "Back", t, false, dark)
+                            .on_press(|s: &mut App| s.cancel_quick_connect()),
+                    ),
             );
         }
     }
@@ -2674,9 +2683,15 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Media(MediaKey::Previous) => s.play_previous(),
             // The first Escape leaves full screen; only one in a window closes the player.
             Key::Escape if s.full_screen.get() => tx.set_full_screen(false),
-            Key::Escape => s.stop_playback(),
+            Key::Escape => {
+                s.nav.keys_drove();
+                s.stop_playback();
+            }
             _ => return false,
         }
+        return true;
+    }
+    if event.is_command('c') && copy_code(s, tx) {
         return true;
     }
     if event.is_command('f') && (s.session.is_some() || s.browse_offline) && !s.adding_server {
@@ -2693,6 +2708,20 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => return nav::unhandled_arrow(event, tx, landing(s)),
     }
+    true
+}
+
+/// Copies the Quick Connect code showing, to enter on a device that's signed in; false when
+/// none shows.
+fn copy_code(s: &mut App, tx: &mut Tx) -> bool {
+    let SignIn::Code { code, .. } = &s.sign_in else {
+        return false;
+    };
+    if s.playing.is_some() || !(s.adding_server || (s.session.is_none() && !s.browse_offline)) {
+        return false;
+    }
+    tx.copy(code.clone());
+    s.toast = Some("Code copied".to_owned());
     true
 }
 

@@ -30,6 +30,9 @@ struct Entry {
     scroll: Rc<Cell<f32>>,
     /// The window's size while the page last showed, kept with `scroll`.
     window: Rc<Cell<(f32, f32)>>,
+    /// Set while the page, shown again, waits for its scroll to be put back: until then its
+    /// scroll view, laid out afresh at the top, says nothing about where it was left.
+    restoring: Rc<Cell<bool>>,
 }
 
 impl Entry {
@@ -39,6 +42,7 @@ impl Entry {
             focus: None,
             scroll: Rc::new(Cell::new(0.0)),
             window: Rc::new(Cell::new((0.0, 0.0))),
+            restoring: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -68,8 +72,14 @@ impl Nav {
 
     /// [`Nav::back`] from a key, so the page comes back with its focus ring showing.
     pub fn back_by_keys(&mut self) -> bool {
-        self.by_keys.set(true);
+        self.keys_drove();
         self.back()
+    }
+
+    /// Notes that a key is leaving what shows (the player, a page), so the page that comes back
+    /// shows its focus ring, whatever had focus.
+    pub fn keys_drove(&self) {
+        self.by_keys.set(true);
     }
 
     /// Back to the page before, as it was left. False on the first page.
@@ -133,21 +143,21 @@ impl Nav {
         let ring = self.by_keys.take() || tx.focus_visible();
         let resized = entry.window.get() != self.window.get();
         let y = entry.scroll.get();
+        let reveal = entry.focus.as_ref().filter(|_| resized);
+        let restore = y > 0.0 && reveal.is_none();
+        entry.restoring.set(restore);
+        if restore {
+            tx.scroll_to_instant(key.clone(), 0.0, y);
+        }
         match &entry.focus {
-            Some(focus) if resized => {
-                tx.focus(focus.clone(), ring);
-                tx.scroll_into_view(focus.clone());
-            }
             Some(focus) => {
-                tx.scroll_to_instant(key, 0.0, y);
                 tx.focus(focus.clone(), ring);
-            }
-            None => {
-                tx.scroll_to_instant(key.clone(), 0.0, y);
-                if ring {
-                    tx.focus(key, true);
+                if reveal.is_some() {
+                    tx.scroll_into_view(focus.clone());
                 }
             }
+            None if ring => tx.focus(key, true),
+            None => {}
         }
     }
 }
@@ -164,22 +174,25 @@ pub fn page_key(page: &Page) -> String {
     }
 }
 
-/// Keeps the page showing's scroll up to date as its scroll `view` moves, with the window's size
-/// at the time. Only movement counts: a view laid out afresh (a page shown again) starts at the
-/// top before it's put back.
+/// Keeps the page showing's scroll up to date as its scroll `view` moves or resizes, with the
+/// window's size at the time, except while the page waits for its scroll to be put back.
 pub fn track_scroll(view: El, nav: &Nav) -> El {
     let Some(entry) = nav.stack.last() else {
         return view;
     };
-    let (scroll, left_at, window) = (
+    let (scroll, left_at, window, restoring) = (
         Rc::clone(&entry.scroll),
         Rc::clone(&entry.window),
         Rc::clone(&nav.window),
+        Rc::clone(&entry.restoring),
     );
     view.on_scroll_offset(move |at: ScrollPos| {
-        if at.source != ScrollSource::None {
-            scroll.set(at.offset[1]);
+        // A fresh layout at the top before the restore lands; any movement ends the wait.
+        if restoring.get() && at.source == ScrollSource::None {
+            return;
         }
+        restoring.set(false);
+        scroll.set(at.offset[1]);
         left_at.set(window.get());
     })
 }
@@ -538,6 +551,28 @@ mod tests {
         assert_eq!(focus(&rt), Some("card/24"), "the same card has focus");
         let (_, y) = rt.find("card/24").expect("the card is shown");
         assert!((0.0..300.0).contains(&y), "and is in view: {y}");
+    }
+
+    #[test]
+    fn a_page_resized_while_it_showed_comes_back_as_it_then_was() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        // Wider: two more cards a row, so the page is shorter and scrolls less.
+        rt.set_viewport((670.0, 300.0), 1.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let shown = rt.find("card/24").expect("the card is shown");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Escape);
+        assert_eq!(focus(&rt), Some("card/24"), "the same card has focus");
+        let back = rt.find("card/24").expect("the card is shown");
+        assert!(
+            (back.1 - shown.1).abs() < 0.5,
+            "where it was when the page was left: {back:?} vs {shown:?}"
+        );
     }
 
     #[test]
