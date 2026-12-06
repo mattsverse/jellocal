@@ -79,6 +79,19 @@ with the time it was watched (so Jellyfin shows when it happened, not when it sy
 server one, watched further on another device, becomes the download's resume point. Finishing it
 marks it played.
 
+### Sorting and filtering
+
+A library's Sort menu orders it by name, date added, release date, year, community or critic
+rating, runtime, date played, or at random, either way round; Filter narrows it to unplayed,
+played or in-progress items, favourites, and the genres, years and (for films and shows) parental
+ratings the server lists for it (`/Items/Filters`). Each library offers the ones that suit it:
+music has no watched state, shows nothing to resume, and a library listed a folder at a time
+(home videos, say) no genre or year lists. One sorted by date played or filtered by watched
+state is listed again after something plays. The server sorts and filters (`/Items`), so
+pages load as before, and a page still on its way from before a change is dropped. Each
+library's choice is remembered per server. Series, seasons, albums and playlists keep their own
+order. Random draws one order when it's picked and pages through it, so nothing repeats.
+
 ### Original downloads on macOS
 
 macOS's player can't open Matroska, so an *Original* download of an `.mkv` is repackaged by the
@@ -224,6 +237,8 @@ Repository secrets, the same as Postden's:
   `ui::detail`.
 - `src/player/`: one playback API over Rune's `Player` and the Linux GStreamer backend.
 - `src/subtitles.rs`: subtitle tracks, the remembered language, and reading WebVTT/SRT cues.
+- `src/jellyfin/browse.rs`: a library's sorts and filters as `/Items` parameters; `src/folders.rs`:
+  folders' pages as they arrive, dropping stale ones.
 - `src/queue.rs`: what plays next (the series or album order, online or from the downloads) and
   when the *Up next* card shows.
 - `src/updates/`: finding releases on GitHub, versions and tracks, and putting an update in

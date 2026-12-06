@@ -1,6 +1,6 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
-use crate::app::{App, Connection, Loadable, Menu, Page, PlayerSection, SignIn};
+use crate::app::{App, Connection, FilterSection, Loadable, Menu, Page, PlayerSection, SignIn};
 use crate::artwork::Art;
 use crate::chapters::{self, SKIPPABLE, SegmentAction};
 use crate::details;
@@ -9,6 +9,7 @@ use crate::icons;
 use crate::jellyfin::BaseItem;
 use crate::jellyfin::Quality;
 use crate::jellyfin::audio::AudioTrack;
+use crate::jellyfin::browse::{FilterOptions, Filters, Library, View};
 use crate::player::{SPEED_SUPPORTED, Speed, Status, format_time};
 use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
@@ -25,6 +26,7 @@ use rune_kit::{
     Spinner, Switch, TextField, Toast, ToastRegion,
 };
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 const QC_HOW_TO: &str =
     "On a device that's already signed in, open your profile → Quick Connect and enter this code:";
@@ -1103,9 +1105,31 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
 
 fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     let mut content = col();
+    let library = Library::of(parent).filter(|_| s.is_online());
+    let view = s.views.get(&parent.id).cloned().unwrap_or_default();
+    if let Some(library) = library {
+        content = content.child(folder_toolbar(s, parent, library, &view, t, dark));
+    }
     match s.folders.get(&parent.id) {
         Some(Loadable::Ready(f)) => {
-            if f.items.is_empty() {
+            if f.items.is_empty() && library.is_some() && !view.filters.is_empty() {
+                content = content.child(
+                    col()
+                        .key("folder/no-matches")
+                        .gap(12.0)
+                        .child(
+                            text("Nothing matches these filters.")
+                                .font(type_::BODY)
+                                .color(t.text_secondary),
+                        )
+                        .child(row().child(clear_filters_button(
+                            "folder/empty/clear",
+                            parent,
+                            t,
+                            dark,
+                        ))),
+                );
+            } else if f.items.is_empty() {
                 content = content.child(
                     text("Nothing here yet.")
                         .font(type_::BODY)
@@ -1113,7 +1137,7 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 );
             }
             content = content.child(grid(f.items.iter().map(|i| card(s, i, scale, t, dark))));
-            if f.items.len() < f.total {
+            if f.has_more() {
                 let p = parent.clone();
                 let label = if f.loading_more {
                     "Loading more…".to_owned()
@@ -1196,6 +1220,284 @@ const BACKDROP_HEIGHT: f32 = 440.0;
 /// A cast or crew member's photo.
 const PERSON_PHOTO: (f32, f32) = (110.0, 165.0);
 const TAGLINE: TextStyle = TextStyle::new(15.0, 500.0).italic();
+
+fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) -> El {
+    let library = library.clone();
+    button(key, "Clear filters", t, false, dark).on_press(move |s: &mut App| {
+        s.menu = None;
+        s.change_view(&library, |v| v.filters = Filters::default());
+    })
+}
+
+/// A library's sort and filter menus, a way to clear its filters, and how many items it lists.
+fn folder_toolbar(
+    s: &App,
+    parent: &BaseItem,
+    library: Library,
+    view: &View,
+    t: &Theme,
+    dark: bool,
+) -> El {
+    let k = kit(dark);
+    let mut bar = row()
+        .key("folder/toolbar")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(sort_menu(s, parent, library, view, k))
+        .child(filter_menu(s, parent, library, view, k));
+    if !view.filters.is_empty() {
+        bar = bar.child(clear_filters_button(
+            "folder/clear-filters",
+            parent,
+            t,
+            dark,
+        ));
+    }
+    if let Some(Loadable::Ready(f)) = s.folders.get(&parent.id) {
+        let count = match f.total {
+            1 => "1 item".to_owned(),
+            n => format!("{n} items"),
+        };
+        bar = bar.child(spacer()).child(
+            text(count)
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .role("status"),
+        );
+    }
+    bar
+}
+
+/// The library's sort, and its direction when it has one.
+fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit) -> El {
+    let open = s.menu == Some(Menu::Sort);
+    let direction = view
+        .sort
+        .directions()
+        .map_or("", |(up, down)| if view.descending { down } else { up });
+    let label = if direction.is_empty() {
+        format!("Sort: {}", view.sort.label())
+    } else {
+        format!("Sort: {} · {direction}", view.sort.label())
+    };
+    let trigger = Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .build(k)
+        .key("folder/sort")
+        .on_press(|s: &mut App| s.toggle_menu(Menu::Sort));
+    let mut menu = KitMenu::new("folder/sort-menu")
+        .label("Sort by")
+        .trigger(trigger)
+        .placement(Placement::BottomStart)
+        .min_width(200.0)
+        .open(open)
+        .on_close(|s: &mut App| s.menu = None);
+    for &sort in library.sorts() {
+        let p = parent.clone();
+        menu = menu.item(
+            MenuItem::new(sort.label())
+                .key(format!("folder/sort/{sort:?}"))
+                .checked(view.sort == sort)
+                .on_select(move |s: &mut App| {
+                    s.menu = None;
+                    s.change_view(&p, |v| v.choose_sort(sort));
+                }),
+        );
+    }
+    if let Some((up, down)) = view.sort.directions() {
+        menu = menu.separator();
+        for (label, descending) in [(up, false), (down, true)] {
+            let p = parent.clone();
+            menu = menu.item(
+                MenuItem::new(label)
+                    .key(format!("folder/order/{descending}"))
+                    .checked(view.descending == descending)
+                    .on_select(move |s: &mut App| {
+                        s.menu = None;
+                        s.change_view(&p, |v| v.descending = descending);
+                    }),
+            );
+        }
+    }
+    with_layer(|layer| menu.build(k, layer))
+}
+
+/// The library's filters: its watched state and favourites, and the genres, years and ratings
+/// the server says its items have, each a list beside the menu.
+fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit) -> El {
+    let open = s.menu == Some(Menu::Filter);
+    let filters = &view.filters;
+    let label = if filters.is_empty() {
+        "Filter".to_owned()
+    } else {
+        format!("Filter · {}", filters.count())
+    };
+    let target = parent.clone();
+    let trigger = Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .build(k)
+        .key("folder/filter")
+        .on_press(move |s: &mut App| s.toggle_filter_menu(&target));
+    let section = |name: &str, value: String, which: FilterSection, entries: Vec<MenuEntry>| {
+        MenuItem::new(name)
+            .key(format!("folder/filter/{}", name.to_lowercase()))
+            .shortcut(value)
+            .submenu(entries, open && s.filter_section == Some(which))
+            .on_submenu(move |s: &mut App, show: bool| {
+                if show {
+                    s.filter_section = Some(which);
+                } else if s.filter_section == Some(which) {
+                    s.filter_section = None;
+                }
+            })
+            .on_select(move |s: &mut App| s.filter_section = Some(which))
+            .submenu_placement(Placement::RightStart)
+            .submenu_min_width(180.0)
+    };
+    let mut menu = KitMenu::new("folder/filter-menu")
+        .label("Filters")
+        .trigger(trigger)
+        .placement(Placement::BottomStart)
+        .min_width(240.0)
+        .open(open)
+        .on_close(|s: &mut App| s.menu = None);
+    if !library.statuses().is_empty() {
+        let choices = std::iter::once(None).chain(library.statuses().iter().copied().map(Some));
+        let entries = choices
+            .map(|status| {
+                let target = parent.clone();
+                MenuEntry::item(
+                    MenuItem::new(status.map_or("All", |st| st.label()))
+                        .key(format!("folder/status/{status:?}"))
+                        .checked(filters.status == status)
+                        .on_select(move |s: &mut App| {
+                            s.change_view(&target, |v| v.filters.status = status);
+                        }),
+                )
+            })
+            .collect();
+        let value = filters.status.map_or("All", |st| st.label()).to_owned();
+        menu = menu.item(section("Status", value, FilterSection::Status, entries));
+    }
+    let target = parent.clone();
+    menu = menu.item(
+        MenuItem::new("Favourites")
+            .key("folder/filter/favorites")
+            .checked(filters.favorites)
+            .on_select(move |s: &mut App| {
+                s.change_view(&target, |v| v.filters.favorites = !v.filters.favorites);
+            }),
+    );
+    if !library.has_lists() {
+        return finish_filter_menu(menu, parent, filters, k);
+    }
+    let options = s.filter_options.get(&parent.id);
+    let offered = match options {
+        Some(Loadable::Ready(opts)) => opts.clone(),
+        _ => FilterOptions::default(),
+    };
+    let genres = filter_rows(parent, "genre", &offered.genres, &filters.genres, |f| {
+        &mut f.genres
+    });
+    let mut years = filter_rows(parent, "year", &offered.years, &filters.years, |f| {
+        &mut f.years
+    });
+    years.reverse(); // newest first
+    let mut lists = vec![
+        (
+            "Genres",
+            FilterSection::Genres,
+            genres,
+            picked(&filters.genres),
+        ),
+        ("Years", FilterSection::Years, years, picked(&filters.years)),
+    ];
+    if library.has_ratings() {
+        let ratings = filter_rows(
+            parent,
+            "rating",
+            &offered.official_ratings,
+            &filters.ratings,
+            |f| &mut f.ratings,
+        );
+        let value = picked(&filters.ratings);
+        lists.push(("Parental rating", FilterSection::Ratings, ratings, value));
+    }
+    for (name, which, entries, value) in lists {
+        if !entries.is_empty() {
+            menu = menu.item(section(name, value, which, entries));
+        }
+    }
+    let note = match options {
+        Some(Loadable::Ready(_)) => None,
+        Some(Loadable::Failed(_)) => Some("Couldn't load genres and years"),
+        _ => Some("Loading genres and years…"),
+    };
+    if let Some(note) = note {
+        menu = menu.item(MenuItem::new(note).key("folder/filter/note").disabled(true));
+    }
+    finish_filter_menu(menu, parent, filters, k)
+}
+
+/// The filter menu's way to clear its filters, when any are on, and the menu built.
+fn finish_filter_menu(mut menu: KitMenu, parent: &BaseItem, filters: &Filters, k: &Kit) -> El {
+    if !filters.is_empty() {
+        let target = parent.clone();
+        menu = menu.separator().item(
+            MenuItem::new("Clear filters")
+                .key("folder/filter/clear")
+                .on_select(move |s: &mut App| {
+                    s.menu = None;
+                    s.change_view(&target, |v| v.filters = Filters::default());
+                }),
+        );
+    }
+    with_layer(|layer| menu.build(k, layer))
+}
+
+/// A filter list's rows: what the server offers, and anything picked it no longer lists (so it
+/// can be unpicked). Each is a checkbox that adds its value to the set `field` picks out of the
+/// filters, or takes it out.
+fn filter_rows<T: Ord + Clone + ToString + 'static>(
+    parent: &BaseItem,
+    kind: &str,
+    offered: &[T],
+    chosen: &BTreeSet<T>,
+    field: fn(&mut Filters) -> &mut BTreeSet<T>,
+) -> Vec<MenuEntry> {
+    let all: BTreeSet<&T> = offered.iter().chain(chosen).collect();
+    all.into_iter()
+        .map(|value| {
+            let label = value.to_string();
+            let target = parent.clone();
+            let value = value.clone();
+            MenuEntry::item(
+                MenuItem::new(&label)
+                    .key(format!("folder/{kind}/{label}"))
+                    .checked(chosen.contains(&value))
+                    .on_select(move |s: &mut App| {
+                        let value = value.clone();
+                        s.change_view(&target, move |v| {
+                            let set = field(&mut v.filters);
+                            if !set.remove(&value) {
+                                set.insert(value);
+                            }
+                        });
+                    }),
+            )
+        })
+        .collect()
+}
+
+/// A filter list's value beside its name: "Any", the one picked, or how many.
+fn picked<T: ToString>(chosen: &BTreeSet<T>) -> String {
+    match chosen.len() {
+        0 => "Any".to_owned(),
+        1 => chosen.iter().map(ToString::to_string).collect(),
+        n => format!("{n} picked"),
+    }
+}
 
 /// The page of something that plays: its header with Play and Download, its file, its cast, and
 /// what's like it.
