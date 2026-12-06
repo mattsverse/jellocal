@@ -159,7 +159,10 @@ impl Nav {
     /// its first control instead, so the next arrow goes on from there. When the window has
     /// changed size meanwhile (full screen in the player, say), the page's rows have moved, so
     /// it scrolls just far enough to show that control instead.
-    pub fn arrive(&self, tx: &mut Tx) {
+    ///
+    /// With `focus` false (a menu open over the page, as a filter's pick lists it afresh), only
+    /// the scroll goes back: focus stays in the menu, which hands it to its button as it closes.
+    pub fn arrive(&self, tx: &mut Tx, focus: bool) {
         let Some(entry) = self.stack.last() else {
             return;
         };
@@ -176,12 +179,15 @@ impl Nav {
         let reveal = entry
             .focus
             .as_ref()
-            .filter(|_| resized && entry.focus_in_page);
+            .filter(|_| focus && resized && entry.focus_in_page);
         // The offset goes back whenever the window is the size it was (at the top too), so a
         // reveal below moves only a row that scrolls sideways.
         entry.restoring.set(y > 0.0 && reveal.is_none());
         if reveal.is_none() {
             tx.scroll_to_instant(key.clone(), 0.0, y);
+        }
+        if !focus {
+            return;
         }
         match &entry.focus {
             Some(focus) => {
@@ -511,7 +517,7 @@ mod tests {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .on_mount(|s: &mut S, tx: &mut Tx| s.nav().arrive(tx))
+            .on_mount(|s: &mut S, tx: &mut Tx| s.nav().arrive(tx, true))
             .child(content);
         col()
             .w_full()

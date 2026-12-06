@@ -695,7 +695,10 @@ fn page_view(s: &App, view: El) -> El {
             .child(view);
     }
     nav::track_scroll(
-        view.on_mount(|s: &mut App, tx: &mut Tx| s.nav.arrive(tx)),
+        view.on_mount(|s: &mut App, tx: &mut Tx| {
+            let menu_open = s.menu.is_some();
+            s.nav.arrive(tx, !menu_open);
+        }),
         &s.nav,
     )
 }
