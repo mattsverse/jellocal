@@ -296,6 +296,8 @@ pub struct App {
     pub views: HashMap<String, View>,
     /// The genres, years and ratings each library can be filtered by, by id.
     pub filter_options: HashMap<String, Loadable<FilterOptions>>,
+    /// Libraries whose filter lists are being asked for again, while the old ones show.
+    refreshing_filters: HashSet<String>,
     /// Which of a library's filters shows its list, while the filter menu is open.
     pub filter_section: Option<FilterSection>,
     pub details: HashMap<String, BaseItem>,
@@ -415,6 +417,7 @@ impl App {
             folders: Folders::default(),
             views: HashMap::new(),
             filter_options: HashMap::new(),
+            refreshing_filters: HashSet::new(),
             filter_section: None,
             details: HashMap::new(),
             details_loading: HashSet::new(),
@@ -966,6 +969,7 @@ impl App {
         self.folders.clear();
         self.views.clear();
         self.filter_options.clear();
+        self.refreshing_filters.clear();
         self.details.clear();
         self.details_loading.clear();
         self.similar.clear();
@@ -1359,6 +1363,7 @@ impl App {
         self.folders.clear();
         self.views.clear();
         self.filter_options.clear();
+        self.refreshing_filters.clear();
         self.details.clear();
         self.details_loading.clear();
         self.similar.clear();
@@ -1640,13 +1645,16 @@ impl App {
     fn load_filter_options(&mut self, library: &BaseItem) {
         let shown = match self.filter_options.get(&library.id) {
             Some(Loadable::Loading) => return,
+            Some(Loadable::Ready(_)) if self.refreshing_filters.contains(&library.id) => return,
             Some(Loadable::Ready(_)) => true,
             _ => false,
         };
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             return;
         };
-        if !shown {
+        if shown {
+            self.refreshing_filters.insert(library.id.clone());
+        } else {
             self.filter_options
                 .insert(library.id.clone(), Loadable::Loading);
         }
@@ -1659,6 +1667,7 @@ impl App {
                 if s.generation() != generation {
                     return;
                 }
+                s.refreshing_filters.remove(&library.id);
                 match res {
                     Ok(options) => {
                         s.filter_options
