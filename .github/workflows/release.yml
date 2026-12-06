@@ -20,6 +20,8 @@ on:
         required: true
       RELEASE_PLEASE_TOKEN:
         required: true
+      HOMEBREW_TAP_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       tag:
@@ -236,3 +238,18 @@ jobs:
           release_id="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
             --field draft=false --field "prerelease=$NIGHTLY" --raw-field "make_latest=$latest" --silent
+
+  # Also runs when retrying an already-published release, so a failed tap update can be redone.
+  # Homebrew installs releases only, never nightlies.
+  homebrew:
+    needs: [metadata, publish]
+    if: >-
+      !cancelled() && needs.metadata.result == 'success' && needs.metadata.outputs.nightly != 'true' &&
+      (needs.publish.result == 'success' || needs.metadata.outputs.state == 'published')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ inputs.tag }}
+    secrets:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

@@ -1,0 +1,98 @@
+name: Publish Homebrew formula and cask
+
+# Points Casks/jellocal.rb (the universal DMG, macOS) and Formula/jellocal.rb (the archives,
+# Linux) in mattsverse/homebrew-tap at a published release. The Release workflow runs it once the
+# release is published; run it by hand to redo only the tap update.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Published release tag (for example v0.1.0)
+        type: string
+        required: true
+    secrets:
+      HOMEBREW_TAP_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to point the formula and cask at (for example v0.1.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Releases queue rather than race; release.py also refuses to replace a newer version.
+concurrency:
+  group: jellocal-homebrew
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tap:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Require tap credentials
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          [[ -n "$TAP_TOKEN" ]] || {
+            echo '::error::Set HOMEBREW_TAP_TOKEN (contents: read/write on mattsverse/homebrew-tap).'
+            exit 1
+          }
+      # The workflow's own revision, not the tag: a tag from before these commands existed (such
+      # as v0.4.0) can still be put in the tap. release.py takes the version from the tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mattsverse/homebrew-tap
+          ref: main
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      # The runner's python3 runs release.py, which needs only the standard library and refuses
+      # nightly tags. The checksums come from the published release, so the tap can't point at
+      # assets that were never published or have since changed.
+      - name: Write the formula and cask from the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" == false ]] || {
+            echo "::error::$RELEASE_TAG is still a draft; its download URLs don't work yet."
+            exit 1
+          }
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          python3 source/scripts/release.py formula --tag "$RELEASE_TAG" \
+            --sums "$RUNNER_TEMP/SHA256SUMS" --output tap/Formula/jellocal.rb
+          python3 source/scripts/release.py cask --tag "$RELEASE_TAG" \
+            --sums "$RUNNER_TEMP/SHA256SUMS" --output tap/Casks/jellocal.rb
+          cat tap/Formula/jellocal.rb tap/Casks/jellocal.rb
+      - name: Commit and push the formula and cask
+        working-directory: tap
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- Formula/jellocal.rb Casks/jellocal.rb
+          if git diff --cached --quiet; then
+            echo "The tap already has jellocal $RELEASE_TAG."
+            exit 0
+          fi
+          git commit -m "jellocal ${RELEASE_TAG#v}"
+          # Other projects' release workflows push to the same tap, so a push can lose a race;
+          # rebase and try again a few times.
+          for attempt in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep $((attempt * 10))
+          done
+          echo '::error::Could not push to mattsverse/homebrew-tap; check HOMEBREW_TAP_TOKEN, then rerun.'
+          exit 1
