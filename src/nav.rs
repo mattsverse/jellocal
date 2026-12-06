@@ -255,7 +255,10 @@ pub fn page_view<S: 'static>(
                 }
             })
     });
+    // A scope of its own inside the window's, so the arrows go to the next control in the
+    // page (one scrolled out of view above, say) before the header over it.
     let view = view
+        .directional_focus()
         .on_mount(move |s: &mut S, tx: &mut Tx| {
             // A wait left unfinished (the page left before its list came) is over.
             if let Some(entry) = nav_of(s).stack.last() {
@@ -965,6 +968,26 @@ mod tests {
         assert_eq!(focus(&rt), Some("card/24"), "the card has focus");
         let (_, y) = rt.find("card/24").expect("the card is shown");
         assert!((0.0..300.0).contains(&y), "and is in view: {y}");
+    }
+
+    #[test]
+    fn up_in_a_scrolled_page_goes_to_the_card_above_before_the_header() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        assert_eq!(focus(&rt), Some("card/24"), "seven rows down");
+        for row in (0..6).rev() {
+            press(&mut rt, Key::Up);
+            let card = format!("card/{}", row * 4);
+            assert_eq!(
+                focus(&rt),
+                Some(card.as_str()),
+                "up a row, still in the page"
+            );
+        }
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("header"), "and the header past the top");
     }
 
     #[test]
