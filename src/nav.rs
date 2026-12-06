@@ -315,10 +315,13 @@ pub fn track_scroll(view: El, nav: &Nav) -> El {
         }
         // Placeholders laid out while the content loads: not where the page was left. The user
         // scrolling them (a wheel, End, Page Down) is going somewhere, as a key would be.
+        // Momentum or a rubber-band return counts only after that: a fling begun on the page
+        // before isn't the user moving here.
         if waiting.get() {
             match at.source {
-                ScrollSource::None | ScrollSource::Programmatic => return,
-                _ => moved.set(true),
+                ScrollSource::Direct => moved.set(true),
+                ScrollSource::Momentum | ScrollSource::EdgeReturn if moved.get() => {}
+                _ => return,
             }
         }
         restoring.set(false);
@@ -457,6 +460,20 @@ pub fn unhandled_arrow(ev: &KeyEvent, tx: &mut Tx, landing: Landing) -> bool {
     };
     tx.focus(target, true);
     true
+}
+
+/// Whether `ev` moves focus or presses something: the keys that count as the user going
+/// somewhere (plain arrows, Return and Space, and Tab with or without Shift). A modified arrow (a
+/// controller's bumper, Shift+→) or a key that does nothing here doesn't.
+pub fn moves(ev: &KeyEvent) -> bool {
+    let m = ev.mods;
+    let plain = !(m.shift || m.cmd || m.ctrl || m.alt || m.logo);
+    match &ev.key {
+        Key::Tab => !(m.cmd || m.ctrl || m.alt || m.logo),
+        Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter => plain,
+        Key::Text(t) => plain && t == " ",
+        _ => false,
+    }
 }
 
 fn is_plain(ev: &KeyEvent, keys: &[Key]) -> bool {
@@ -637,8 +654,10 @@ mod tests {
             .w_full()
             .h_full()
             .directional_focus()
-            .on_key_preview(|s: &mut S, _: &KeyEvent, tx: &mut Tx| {
-                s.nav().note_focus(tx);
+            .on_key_preview(|s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                if moves(ev) {
+                    s.nav().note_focus(tx);
+                }
                 false
             })
             .child(row().child(button("header")))
@@ -656,7 +675,7 @@ mod tests {
 
     fn on_key(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // As ui::on_key: a key with nothing focused (the shell's preview doesn't hear it).
-        if tx.focused().is_none() {
+        if tx.focused().is_none() && moves(ev) {
             s.nav().note_focus(tx);
         }
         if ev.key == Key::Escape && s.nav().back() {
@@ -1072,6 +1091,32 @@ mod tests {
             "the page stays where the user scrolled it: {} vs {scrolled}",
             rt.state.nav().scroll().get()
         );
+    }
+
+    #[test]
+    fn a_modified_arrow_while_a_page_waits_leaves_its_restore() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        rt.update(|s, _| s.loading = true);
+        press(&mut rt, Key::Escape);
+        rt.update(|_, tx| tx.focus("header", true));
+        rt.frame(0.0);
+        // A controller's bumper: Shift+→, which moves nothing here.
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.update(|s, _| s.loading = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(focus(&rt), Some("card/24"), "the card is put back");
     }
 
     #[test]

@@ -884,8 +884,12 @@ fn shell(s: &App, t: &Theme, dark: bool, scale: f32, insets: ChromeInsets) -> El
         .w_full()
         .h_full()
         .directional_focus()
-        .on_key_preview(|s: &mut App, _: &KeyEvent, tx: &mut Tx| {
-            s.nav.note_focus(tx);
+        .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            // Only a key that moves or presses: one that does nothing here (a bumper's Shift+→)
+            // leaves where focus was, and a page waiting for its list, as they were.
+            if nav::moves(ev) {
+                s.nav.note_focus(tx);
+            }
             false
         })
         .child(header(s, t, dark, insets))
@@ -3400,16 +3404,7 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     // With nothing focused the shell's key preview doesn't run: note a key that moves or presses
     // here, so a page waiting for its list knows the user has started moving.
-    let m = event.mods;
-    let plain = !(m.shift || m.cmd || m.ctrl || m.alt || m.logo);
-    let moves = match &event.key {
-        // Shift+Tab goes back through the controls.
-        Key::Tab => !(m.cmd || m.ctrl || m.alt || m.logo),
-        Key::Up | Key::Down | Key::Left | Key::Right | Key::Enter => plain,
-        Key::Text(t) => plain && t == " ",
-        _ => false,
-    };
-    if tx.focused().is_none() && moves {
+    if tx.focused().is_none() && nav::moves(event) {
         s.nav.note_focus(tx);
     }
     // Backspace goes back as Escape does, when no text field has it: it closes what's open first.
