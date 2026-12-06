@@ -173,8 +173,13 @@ impl Nav {
         // what it did.
         let moved = entry.relisted.take();
         entry.waiting.set(false);
-        // Somewhere the user went while the page loaded wins over where it was left.
-        let focus = focus && !entry.moved_meanwhile.take();
+        // Somewhere the user went while the page loaded wins over where it was left: its focus,
+        // and the scroll that shows it.
+        let moved_meanwhile = entry.moved_meanwhile.take();
+        if moved_meanwhile {
+            entry.restoring.set(false);
+            return;
+        }
         let resized = moved || entry.window.get() != self.window.get();
         let y = entry.scroll.get();
         // Only a control inside the page can bring its scroll along; one in the header can't.
@@ -242,7 +247,13 @@ pub fn page_view<S: 'static>(
     let ready = (!loading && entry.waiting.get()).then(|| {
         el().key("nav/arrive")
             .a11y_hidden()
-            .on_mount(move |s: &mut S, tx: &mut Tx| arrive(s, tx))
+            .on_mount(move |s: &mut S, tx: &mut Tx| {
+                // Unless the page was put back already, mounting with its content (shown again
+                // after it finished loading while hidden).
+                if nav_of(s).stack.last().is_some_and(|e| e.waiting.get()) {
+                    arrive(s, tx);
+                }
+            })
     });
     let view = view
         .on_mount(move |s: &mut S, tx: &mut Tx| {
@@ -606,6 +617,10 @@ mod tests {
     }
 
     fn on_key(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        // As ui::on_key: a key with nothing focused (the shell's preview doesn't hear it).
+        if tx.focused().is_none() {
+            s.nav().note_focus(tx);
+        }
         if ev.key == Key::Escape && s.nav().back() {
             return true;
         }
@@ -901,6 +916,55 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         assert_eq!(focus(&rt), Some("header"), "stays where the user took it");
+        assert!(
+            rt.state.nav().scroll().get() < 0.5,
+            "and the page where it was: {}",
+            rt.state.nav().scroll().get()
+        );
+    }
+
+    #[test]
+    fn the_first_key_with_nothing_focused_counts_as_a_move_while_waiting() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        rt.update(|s, _| s.loading = true);
+        press(&mut rt, Key::Escape);
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.0);
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("header"), "Up from nothing: the header");
+        rt.update(|s, _| s.loading = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(focus(&rt), Some("header"), "stays there");
+    }
+
+    #[test]
+    fn a_page_that_finished_loading_while_hidden_comes_back_on_its_card() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        rt.update(|s, _| s.loading = true);
+        press(&mut rt, Key::Escape);
+        // Left again before its list came, which then comes while it's hidden.
+        rt.update(|s, _| s.nav().push(Page::Downloads));
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.loading = false);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        press(&mut rt, Key::Escape);
+        assert_eq!(focus(&rt), Some("card/24"), "the card has focus");
+        let (_, y) = rt.find("card/24").expect("the card is shown");
+        assert!((0.0..300.0).contains(&y), "and is in view: {y}");
     }
 
     #[test]

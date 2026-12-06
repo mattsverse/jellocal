@@ -3381,6 +3381,11 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 // --- Keys ----------------------------------------------------------------------------------------
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // With nothing focused the shell's key preview doesn't run: note the key here, so a page
+    // waiting for its list knows the user has started moving.
+    if tx.focused().is_none() {
+        s.nav.note_focus(tx);
+    }
     // Backspace goes back as Escape does, when no text field has it: it closes what's open first.
     let back = matches!(event.key, Key::Escape)
         || (matches!(event.key, Key::Backspace)
