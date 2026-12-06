@@ -152,8 +152,8 @@ fn button_key(button: Button) -> Option<KeyEvent> {
 /// stick, sends its arrow at once and again while held.
 #[derive(Debug, Default)]
 struct Pad {
-    /// The d-pad direction held, the last one pressed.
-    dpad: Option<Dir>,
+    /// The d-pad directions held, in the order they were pressed: the last one counts.
+    dpad: Vec<Dir>,
     /// Where the left stick is, `[x, y]`.
     stick: [f32; 2],
     stick_dir: Option<Dir>,
@@ -166,14 +166,15 @@ impl Pad {
         match input {
             Input::Press(button) => match Dir::of_dpad(button) {
                 Some(dir) => {
-                    self.dpad = Some(dir);
+                    self.dpad.retain(|d| *d != dir);
+                    self.dpad.push(dir);
                     self.steer(now)
                 }
                 None => button_key(button).into_iter().collect(),
             },
             Input::Release(button) => {
-                if Dir::of_dpad(button).is_some() && Dir::of_dpad(button) == self.dpad {
-                    self.dpad = None;
+                if let Some(dir) = Dir::of_dpad(button) {
+                    self.dpad.retain(|d| *d != dir);
                 }
                 self.steer(now)
             }
@@ -192,7 +193,7 @@ impl Pad {
 
     /// The arrow for a direction that just started; a held one waits for [`Self::tick`].
     fn steer(&mut self, now: f64) -> Vec<KeyEvent> {
-        match (self.dpad.or(self.stick_dir), self.held) {
+        match (self.dpad.last().copied().or(self.stick_dir), self.held) {
             (Some(dir), Some((held, _))) if dir == held => Vec::new(),
             (Some(dir), _) => {
                 self.held = Some((dir, now + REPEAT_DELAY));
@@ -312,6 +313,22 @@ mod tests {
             Some(Key::Right),
             "right repeats"
         );
+    }
+
+    #[test]
+    fn letting_go_of_the_newer_direction_goes_back_to_the_one_still_held() {
+        let mut pad = Pad::default();
+        pad.input(Input::Press(Button::DPadDown), 0.0);
+        pad.input(Input::Press(Button::DPadRight), 0.1);
+        let down = pad.input(Input::Release(Button::DPadRight), 0.2);
+        assert_eq!(keys(&down), [Key::Down], "down again, still held");
+        assert_eq!(
+            pad.tick(0.7).map(|e| e.key.clone()),
+            Some(Key::Down),
+            "and repeating"
+        );
+        pad.input(Input::Release(Button::DPadDown), 0.8);
+        assert_eq!(pad.next_repeat(), None, "until it's let go too");
     }
 
     #[test]

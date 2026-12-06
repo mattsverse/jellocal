@@ -138,7 +138,9 @@ fn sign_out_dialog(s: &App, server_id: &str, dark: bool) {
             Button::new("Cancel")
                 .on_press(|s: &mut App| s.confirm_sign_out = None)
                 .build(k)
-                .key("signout-cancel"),
+                .key("signout-cancel")
+                // Focus starts on the actions, where the arrows move, not the header's Close.
+                .autofocus(),
         )
         .child(
             Button::new("Sign out")
@@ -1994,7 +1996,8 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                 Button::new("Hide")
                     .on_press(|s: &mut App| s.updater.dismiss())
                     .build(k)
-                    .key("update-dialog-later"),
+                    .key("update-dialog-later")
+                    .autofocus(),
             );
             (
                 "Updating Jellocal".to_owned(),
@@ -2007,7 +2010,8 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                     Button::new("Later")
                         .on_press(|s: &mut App| s.updater.dismiss())
                         .build(k)
-                        .key("update-dialog-later"),
+                        .key("update-dialog-later")
+                        .autofocus(),
                 )
                 .child(
                     Button::new("Restart now")
@@ -2052,7 +2056,8 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                 Button::new("Later")
                     .on_press(|s: &mut App| s.updater.dismiss())
                     .build(k)
-                    .key("update-dialog-later"),
+                    .key("update-dialog-later")
+                    .autofocus(),
             );
             actions = if u.can_install() {
                 actions.child(
@@ -2591,19 +2596,23 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 // --- Keys ----------------------------------------------------------------------------------------
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.confirm_sign_out.is_some() && matches!(event.key, Key::Escape) {
+    // Backspace goes back as Escape does, when no text field has it: it closes what's open first.
+    let back = matches!(event.key, Key::Escape)
+        || (matches!(event.key, Key::Backspace)
+            && !(event.mods.cmd || event.mods.ctrl || event.mods.alt));
+    if s.confirm_sign_out.is_some() && back {
         s.confirm_sign_out = None;
         return true;
     }
     if s.updater.dialog && s.playing.is_none() {
-        if matches!(event.key, Key::Escape) {
+        if back {
             s.updater.dismiss();
             return true;
         }
         // The page's shortcuts (Search, Back) stay off under the dialog; it and Rune get the key.
         return false;
     }
-    if s.menu.is_some() && matches!(event.key, Key::Escape) {
+    if s.menu.is_some() && back {
         s.menu = None;
         return true;
     }
@@ -2650,23 +2659,26 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_search(tx);
         return true;
     }
-    // Backspace goes back too, when no text field has it.
-    let back = matches!(event.key, Key::Escape)
-        || (matches!(event.key, Key::Backspace)
-            && !(event.mods.cmd || event.mods.ctrl || event.mods.alt));
     match &event.key {
         _ if back && s.adding_server => s.cancel_add_server(),
         _ if back && s.nav.len() > 1 => s.back(),
-        _ => return nav::unhandled_arrow(event, tx, Some(landing(s))),
+        _ => return nav::unhandled_arrow(event, tx, landing(s)),
     }
     true
 }
 
-/// Where the arrows start when nothing has focus: the sign-in card, or the page showing.
-fn landing(s: &App) -> String {
+/// Where the arrows start when nothing has focus: the sign-in card, or the page showing, else
+/// its header.
+fn landing(s: &App) -> nav::Landing {
     if s.adding_server || (s.session.is_none() && !s.browse_offline) {
-        "signin".to_owned()
+        nav::Landing {
+            page: "signin".to_owned(),
+            header: None,
+        }
     } else {
-        nav::page_key(s.page())
+        nav::Landing {
+            page: nav::page_key(s.page()),
+            header: Some("header"),
+        }
     }
 }

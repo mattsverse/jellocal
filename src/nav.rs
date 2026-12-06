@@ -8,7 +8,7 @@
 
 use crate::app::Page;
 use rune::{El, Key, KeyEvent, ScrollPos, ScrollSource, Tx, el};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The pages opened, Home (or wherever browsing started) first.
@@ -73,12 +73,17 @@ impl Nav {
     }
 
     /// Notes the control focused on the page showing (`Tx::focused`), to focus it again when the
-    /// page is back. An unkeyed one (`#n`, its place among its siblings) can't be found again.
+    /// page is back. Inside a [`leave_on_arrows`] control it's that control, whose key is its
+    /// own (a segmented control's options are keyed alike in every one). An unkeyed one (`#n`,
+    /// its place among its siblings) can't be found again.
     pub fn note_focus(&mut self, key: Option<&str>) {
+        let key = WITHIN
+            .with_borrow(Clone::clone)
+            .or_else(|| key.map(str::to_owned));
         if let (Some(entry), Some(key)) = (self.stack.last_mut(), key)
             && !key.starts_with('#')
         {
-            entry.focus = Some(key.to_owned());
+            entry.focus = Some(key);
         }
     }
 
@@ -140,6 +145,10 @@ thread_local! {
     /// Set while a [`leave_on_arrows`] wrapper takes focus to move on from it, so it doesn't
     /// hand focus straight back.
     static HOPPING: Cell<bool> = const { Cell::new(false) };
+    /// The key of the [`leave_on_arrows`] control focus is in, if any.
+    static WITHIN: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The page [`unhandled_arrow`] last tried to land on, finding it had nothing to focus.
+    static LANDED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Lets Up and Down leave `control` (keyed `key`, named `label`) for the control above or below,
@@ -157,10 +166,22 @@ pub fn leave_on_arrows<S: 'static>(control: El, key: &str, label: &str) -> El {
         .keyboard_focus_only()
         .tab_index(-1)
         .no_focus_ring()
-        .on_focus_change_any(move |focused, tx: &mut Tx| {
-            if focused && !HOPPING.with(Cell::take) {
-                tx.focus(inner.clone(), tx.focus_visible());
+        .on_focus_change_any({
+            let inner = inner.clone();
+            move |focused, tx: &mut Tx| {
+                if focused && !HOPPING.with(Cell::take) {
+                    tx.focus(inner.clone(), tx.focus_visible());
+                }
             }
+        })
+        .on_focus_within_change_any(move |within, _: &mut Tx| {
+            WITHIN.with_borrow_mut(|w| {
+                if within {
+                    *w = Some(inner.clone());
+                } else if w.as_ref() == Some(&inner) {
+                    *w = None;
+                }
+            });
         })
         .on_key_preview(move |_: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             if !is_plain(ev, &[Key::Up, Key::Down]) || tx.focused() == Some(hop.as_str()) {
@@ -174,16 +195,37 @@ pub fn leave_on_arrows<S: 'static>(control: El, key: &str, label: &str) -> El {
         .child(control)
 }
 
+/// Where an arrow puts focus when nothing has it: the first control of `page`, or of `header`
+/// for Up, or when the page had none to focus the last time.
+#[derive(Debug)]
+pub struct Landing {
+    pub page: String,
+    pub header: Option<&'static str>,
+}
+
 /// For an arrow nothing took: when it found no control past a [`leave_on_arrows`] wrapper,
-/// focus goes back into the control it covers; when nothing had focus, it lands on `landing`'s
-/// first control, so the arrows start from the page. True when it moved focus.
-pub fn unhandled_arrow(ev: &KeyEvent, tx: &mut Tx, landing: Option<String>) -> bool {
+/// focus goes back into the control it covers; when nothing had focus, it lands as `landing`
+/// says, so the arrows start from the page. True when it asked for focus.
+pub fn unhandled_arrow(ev: &KeyEvent, tx: &mut Tx, landing: Landing) -> bool {
     if !is_plain(ev, &[Key::Up, Key::Down, Key::Left, Key::Right]) {
         return false;
     }
-    let target = tx.focused().map_or(landing, |focused| {
+    let target = if let Some(focused) = tx.focused() {
+        LANDED.set(None);
         focused.strip_suffix(HOP).map(str::to_owned)
-    });
+    } else {
+        let empty = LANDED.with_borrow(|l| l.as_ref() == Some(&landing.page));
+        match landing.header {
+            Some(header) if empty || ev.key == Key::Up => {
+                LANDED.set(None);
+                Some(header.to_owned())
+            }
+            _ => {
+                LANDED.set(Some(landing.page.clone()));
+                Some(landing.page)
+            }
+        }
+    };
     let Some(target) = target else {
         return false;
     };
@@ -269,7 +311,7 @@ mod tests {
         open: bool,
         pick: usize,
         field: rune::TextEdit,
-        /// The controls page without the buttons above and below.
+        /// The controls page without the buttons above and below; the cards page without cards.
         bare: bool,
     }
 
@@ -284,7 +326,9 @@ mod tests {
         cx.press_on_return();
         let nav = s.nav.as_ref();
         let page = nav.map_or(&Page::Home, Nav::page);
-        let content = if page == &Page::Home {
+        let content = if s.bare {
+            col()
+        } else if page == &Page::Home {
             row()
                 .w_full()
                 .flex_wrap()
@@ -337,7 +381,10 @@ mod tests {
         if ev.key == Key::Escape && s.nav().back() {
             return true;
         }
-        let landing = Some(page_key(s.nav().page()));
+        let landing = Landing {
+            page: page_key(s.nav().page()),
+            header: Some("header"),
+        };
         unhandled_arrow(ev, tx, landing)
     }
 
@@ -381,6 +428,32 @@ mod tests {
         press(&mut rt, Key::Down);
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.opened, 1, "Return presses the focused card");
+    }
+
+    #[test]
+    fn on_an_empty_page_the_arrows_find_the_header() {
+        let state = S {
+            bare: true,
+            ..S::default()
+        };
+        let mut rt = run(state, cards);
+        press(&mut rt, Key::Down);
+        assert_eq!(focus(&rt), None, "nothing on the page to land on");
+        press(&mut rt, Key::Down);
+        assert_eq!(
+            focus(&rt),
+            Some("header"),
+            "so the next arrow tries the header"
+        );
+        let mut rt = run(
+            S {
+                bare: true,
+                ..S::default()
+            },
+            cards,
+        );
+        press(&mut rt, Key::Up);
+        assert_eq!(focus(&rt), Some("header"), "as Up does at once");
     }
 
     #[test]
@@ -553,6 +626,31 @@ mod tests {
         press(&mut rt, Key::Up);
         assert_eq!(focus(&rt), Some("top"), "and out the top");
         assert_eq!(rt.state.pick, 0, "no option was picked on the way");
+    }
+
+    #[test]
+    fn focus_in_a_segmented_control_is_remembered_as_that_control() {
+        let mut rt = run(S::default(), stacked);
+        rt.update(|_, tx| tx.focus("top", true));
+        rt.frame(0.0);
+        for _ in 0..3 {
+            press(&mut rt, Key::Down);
+        }
+        rt.update(|s, tx| s.nav().note_focus(tx.focused()));
+        assert_eq!(
+            rt.state.nav().stack[0].focus.as_deref(),
+            Some("skip/C"),
+            "the third control, not an option keyed as in the first"
+        );
+        rt.update(|_, tx| tx.focus("top", true));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("skip/C", true));
+        rt.frame(0.0);
+        assert!(
+            focused_path(&rt).contains("skip%2FC/"),
+            "which focus finds again: {}",
+            focused_path(&rt)
+        );
     }
 
     #[test]
