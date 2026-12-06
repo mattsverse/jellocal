@@ -187,8 +187,9 @@ pub fn track_scroll(view: El, nav: &Nav) -> El {
         Rc::clone(&entry.restoring),
     );
     view.on_scroll_offset(move |at: ScrollPos| {
-        // A fresh layout at the top before the restore lands; any movement ends the wait.
-        if restoring.get() && at.source == ScrollSource::None {
+        // A fresh layout at the top before the restore lands; any movement ends the wait, as
+        // does a page grown too short to scroll that far (the jump, clamped, goes nowhere).
+        if restoring.get() && at.source == ScrollSource::None && at.max[1] + 0.5 >= scroll.get() {
             return;
         }
         restoring.set(false);
@@ -572,6 +573,33 @@ mod tests {
         assert!(
             (back.1 - shown.1).abs() < 0.5,
             "where it was when the page was left: {back:?} vs {shown:?}"
+        );
+    }
+
+    #[test]
+    fn a_page_too_short_to_scroll_back_keeps_track_after() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        // Emptied while away: nothing to scroll back to.
+        rt.state.bare = true;
+        press(&mut rt, Key::Escape);
+        // Filled again at the top, then left and come back to.
+        rt.update(|s, _| s.bare = false);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.nav().push(Page::Downloads));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        press(&mut rt, Key::Escape);
+        let (_, y) = rt.find("card/0").expect("the first card is shown");
+        assert!(
+            (0.0..300.0).contains(&y),
+            "the page is at its top, as left: {y}"
         );
     }
 
