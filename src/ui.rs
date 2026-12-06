@@ -533,7 +533,7 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
             let item = item.clone();
             move |s: &mut App, tx: &mut Tx| {
                 // A click focuses the card too: it's the one to come back to.
-                s.nav.note_focus(tx.focused());
+                s.nav.note_focus(tx);
                 s.open(&item);
             }
         })
@@ -803,7 +803,7 @@ fn shell(s: &App, t: &Theme, dark: bool, scale: f32, insets: ChromeInsets) -> El
         .h_full()
         .directional_focus()
         .on_key_preview(|s: &mut App, _: &KeyEvent, tx: &mut Tx| {
-            s.nav.note_focus(tx.focused());
+            s.nav.note_focus(tx);
             false
         })
         .child(header(s, t, dark, insets))
@@ -896,7 +896,7 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     if s.page() != &Page::Search {
         right = right.child(button("search", "Search", t, false, dark).on_press_tx(
             |s: &mut App, tx: &mut Tx| {
-                s.nav.note_focus(tx.focused());
+                s.nav.note_focus(tx);
                 s.open_search(tx);
             },
         ));
@@ -909,13 +909,13 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     };
     right = right.child(button("downloads", &dl_label, t, false, dark).on_press_tx(
         |s: &mut App, tx: &mut Tx| {
-            s.nav.note_focus(tx.focused());
+            s.nav.note_focus(tx);
             s.open_downloads();
         },
     ));
     right = right.child(button("settings", "Settings", t, false, dark).on_press_tx(
         |s: &mut App, tx: &mut Tx| {
-            s.nav.note_focus(tx.focused());
+            s.nav.note_focus(tx);
             s.open_settings();
         },
     ));
@@ -1108,7 +1108,7 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .child(
                         button("see-downloads", "See all", t, false, dark).on_press_tx(
                             |s: &mut App, tx: &mut Tx| {
-                                s.nav.note_focus(tx.focused());
+                                s.nav.note_focus(tx);
                                 s.open_downloads();
                             },
                         ),
@@ -1230,7 +1230,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         let it = item.clone();
         actions = actions.child(play_button("play", &play_label, dark).on_press_tx(
             move |s: &mut App, tx: &mut Tx| {
-                s.nav.note_focus(tx.focused());
+                s.nav.note_focus(tx);
                 s.play(&it);
             },
         ));
@@ -1240,7 +1240,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                 button("play-start", "Play from start", t, false, dark).on_press_tx(
                     // Nothing is saved until it plays: where it gets to is, when it stops.
                     move |s: &mut App, tx: &mut Tx| {
-                        s.nav.note_focus(tx.focused());
+                        s.nav.note_focus(tx);
                         s.play_at(&it, Some(0.0));
                     },
                 ),
@@ -1603,7 +1603,7 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .child(
                         play_button(format!("dl/{id}/play"), "Play", dark).on_press_tx(
                             move |s: &mut App, tx: &mut Tx| {
-                                s.nav.note_focus(tx.focused());
+                                s.nav.note_focus(tx);
                                 s.play(&it);
                             },
                         ),
@@ -2662,7 +2662,12 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Left if shift => s.step_chapter(false),
             // Return reaches here when no control has focus: a controller's A plays and pauses.
             Key::Text(c) if c == " " || c == "k" => p.toggle(),
-            Key::Enter => p.toggle(),
+            // Once a press: a held Return doesn't flicker between play and pause.
+            Key::Enter if !tx.key_repeat() => p.toggle(),
+            Key::Enter => {}
+            // The Menu key (a controller's X) opens and closes the options: audio, subtitles,
+            // speed and quality.
+            Key::ContextMenu => s.toggle_menu(Menu::Player),
             Key::Left => p.seek(p.time() - 10.0),
             Key::Right => p.seek(p.time() + 30.0),
             Key::Up => {
@@ -2695,7 +2700,7 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('f') && (s.session.is_some() || s.browse_offline) && !s.adding_server {
-        s.nav.note_focus(tx.focused());
+        s.nav.note_focus(tx);
         s.open_search(tx);
         return true;
     }

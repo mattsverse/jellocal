@@ -26,6 +26,8 @@ struct Entry {
     page: Page,
     /// The key of the control last focused on the page, from the keyboard or a controller.
     focus: Option<String>,
+    /// Whether `focus` is inside the page's scroll view (not in the header above it).
+    focus_in_page: bool,
     /// How far down the page is scrolled, kept by its scroll view as it moves.
     scroll: Rc<Cell<f32>>,
     /// The window's size while the page last showed, kept with `scroll`.
@@ -40,6 +42,7 @@ impl Entry {
         Self {
             page,
             focus: None,
+            focus_in_page: false,
             scroll: Rc::new(Cell::new(0.0)),
             window: Rc::new(Cell::new((0.0, 0.0))),
             restoring: Rc::new(Cell::new(false)),
@@ -101,7 +104,16 @@ impl Nav {
     /// page is back. Inside a [`leave_on_arrows`] control it's that control, whose key is its
     /// own (a segmented control's options are keyed alike in every one). An unkeyed one (`#n`,
     /// its place among its siblings) can't be found again.
-    pub fn note_focus(&mut self, key: Option<&str>) {
+    pub fn note_focus(&mut self, tx: &Tx) {
+        let in_page = self
+            .stack
+            .last()
+            .is_some_and(|e| tx.focus_within(&page_key(&e.page)));
+        self.note(tx.focused(), in_page);
+    }
+
+    /// [`Nav::note_focus`] of `key`, inside the page's scroll view or not.
+    fn note(&mut self, key: Option<&str>, in_page: bool) {
         let key = WITHIN
             .with_borrow(Clone::clone)
             .or_else(|| key.map(str::to_owned));
@@ -113,6 +125,7 @@ impl Nav {
             && !key.starts_with('#')
         {
             entry.focus = Some(key);
+            entry.focus_in_page = in_page;
         }
     }
 
@@ -143,7 +156,11 @@ impl Nav {
         let ring = self.by_keys.take() || tx.focus_visible();
         let resized = entry.window.get() != self.window.get();
         let y = entry.scroll.get();
-        let reveal = entry.focus.as_ref().filter(|_| resized);
+        // Only a control inside the page can bring its scroll along; one in the header can't.
+        let reveal = entry
+            .focus
+            .as_ref()
+            .filter(|_| resized && entry.focus_in_page);
         let restore = y > 0.0 && reveal.is_none();
         entry.restoring.set(restore);
         if restore {
@@ -348,15 +365,15 @@ mod tests {
     #[test]
     fn each_page_keeps_its_own_focus_and_scroll() {
         let mut nav = Nav::new(Page::Home);
-        nav.note_focus(Some("card/a"));
+        nav.note(Some("card/a"), true);
         nav.scroll().set(300.0);
         nav.push(folder("a"));
         assert!(
             nav.scroll().get() < f32::EPSILON,
             "a new page starts at the top"
         );
-        nav.note_focus(Some("card/b"));
-        nav.note_focus(Some("#3"));
+        nav.note(Some("card/b"), true);
+        nav.note(Some("#3"), true);
         assert_eq!(
             nav.stack[1].focus.as_deref(),
             Some("card/b"),
@@ -441,7 +458,7 @@ mod tests {
             .h_full()
             .directional_focus()
             .on_key_preview(|s: &mut S, _: &KeyEvent, tx: &mut Tx| {
-                s.nav().note_focus(tx.focused());
+                s.nav().note_focus(tx);
                 false
             })
             .child(row().child(button("header")))
@@ -600,6 +617,33 @@ mod tests {
         assert!(
             (0.0..300.0).contains(&y),
             "the page is at its top, as left: {y}"
+        );
+    }
+
+    #[test]
+    fn a_page_left_from_its_header_keeps_its_scroll_after_a_resize() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        let scrolled = rt.state.nav().scroll().get();
+        rt.update(|_, tx| tx.focus("header", true));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.nav().note_focus(tx);
+            s.nav().push(Page::Downloads);
+        });
+        rt.set_viewport((440.0, 300.0), 1.0);
+        press(&mut rt, Key::Escape);
+        assert_eq!(
+            focus(&rt),
+            Some("header"),
+            "the header button has focus again"
+        );
+        assert!(
+            (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
+            "and the page is scrolled as before: {} vs {scrolled}",
+            rt.state.nav().scroll().get()
         );
     }
 
@@ -783,7 +827,7 @@ mod tests {
         for _ in 0..3 {
             press(&mut rt, Key::Down);
         }
-        rt.update(|s, tx| s.nav().note_focus(tx.focused()));
+        rt.update(|s, tx| s.nav().note_focus(tx));
         assert_eq!(
             rt.state.nav().stack[0].focus.as_deref(),
             Some("skip/C/hop"),

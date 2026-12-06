@@ -246,12 +246,14 @@ In a list (a select, a menu) the arrows move within it and Return picks. On the 
 
 In the player: Space or K play/pause (Return too, when no button has focus), ←/→ back 10 s /
 forward 30 s, Shift+←/→ or Page Up/Down previous/next chapter, Shift+P / Shift+N previous / next
-episode or track, ↑/↓ volume, M mute, < / > slower / faster, F full screen, Esc close.
+episode or track, ↑/↓ volume, M mute, < / > slower / faster, F full screen, the Menu key the
+options (audio, subtitles, speed, quality), Esc close.
 
 A game controller (Xbox, PlayStation, Switch Pro and the others SDL knows, read with
 [gilrs](https://gitlab.com/gilrs-project/gilrs)) stands in for those keys while Jellocal's
 window is in front: the d-pad or left stick are the arrows (repeating while held), A is Return,
-B is Esc, Y is Search, Start is Space, and the bumpers are Page Up / Page Down. Focus never
+B is Esc, X (or View) opens the player's options, Y is Search, Start is Space, and the bumpers
+are Shift+← / Shift+→ (previous / next chapter in the player). Focus never
 animates, so there's nothing for Reduce Motion to turn off.
 
 ## Linting and formatting

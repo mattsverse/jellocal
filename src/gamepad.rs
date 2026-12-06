@@ -1,7 +1,8 @@
 //! Game controllers, read with `gilrs` (Rune has no controller input): each press becomes the
 //! key it stands for, sent to the window as if typed, so a controller goes wherever the keyboard
 //! does. The d-pad or left stick are the arrows (repeating while held), A is Return, B is
-//! Escape, Y is Search, Start is Space, and the bumpers are Page Up and Page Down.
+//! Escape, X (or View) is the Menu key, Y is Search, Start is Space, and the bumpers are
+//! Shift+← and Shift+→ (chapters in the player).
 
 use crate::app::App;
 use crate::util::best_effort;
@@ -132,14 +133,27 @@ fn plain(key: Key) -> KeyEvent {
     }
 }
 
+fn shifted(key: Key) -> KeyEvent {
+    KeyEvent {
+        key,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    }
+}
+
 /// The key a (non-direction) button stands for.
 fn button_key(button: Button) -> Option<KeyEvent> {
     Some(match button {
         Button::South => plain(Key::Enter),
         Button::East => plain(Key::Escape),
         Button::Start => plain(Key::Text(" ".into())),
-        Button::LeftTrigger => plain(Key::PageUp),
-        Button::RightTrigger => plain(Key::PageDown),
+        // Shift+←/→: chapters in the player. Paging (Page Up/Down) would scroll the page from
+        // under a focused card that A could still press.
+        Button::LeftTrigger => shifted(Key::Left),
+        Button::RightTrigger => shifted(Key::Right),
+        Button::West | Button::Select => plain(Key::ContextMenu),
         Button::North => KeyEvent {
             key: Key::Command('f'),
             mods: Mods {
@@ -258,9 +272,10 @@ mod tests {
         assert_eq!(press(Button::North), [Key::Command('f')], "Y searches");
         assert_eq!(
             press(Button::RightTrigger),
-            [Key::PageDown],
-            "a bumper pages"
+            [Key::Right],
+            "a bumper is Shift+→"
         );
+        assert_eq!(press(Button::West), [Key::ContextMenu], "X is the Menu key");
         assert!(
             press(Button::Mode).is_empty(),
             "the guide button is the system's"
