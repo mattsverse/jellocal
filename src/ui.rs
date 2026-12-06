@@ -679,12 +679,23 @@ fn scroll_page(s: &App, content: El) -> El {
 }
 
 /// The page showing's scroll `view`, which puts the page back where it was left as it appears
-/// and keeps track of its scroll after.
+/// and keeps track of its scroll after. A library still being listed (opened, or listed again
+/// after playback) is a view of its own until the list is there: its placeholders say nothing
+/// about where the page was left, and the control to focus again isn't there yet.
 fn page_view(s: &App, view: El) -> El {
+    if listing(s) {
+        return view.key(format!("{}/listing", nav::page_key(s.page())));
+    }
     nav::track_scroll(
         view.on_mount(|s: &mut App, tx: &mut Tx| s.nav.arrive(tx)),
         &s.nav,
     )
+}
+
+/// Whether the library showing is waiting for its list from the server.
+fn listing(s: &App) -> bool {
+    matches!(s.page(), Page::Folder(parent)
+        if s.is_online() && matches!(s.folders.get(&parent.id), None | Some(Loadable::Loading)))
 }
 
 /// "Quick Connect code 1 2 3 4 5 6": spaced so a screen reader reads digits, not a number.
