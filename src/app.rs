@@ -1586,9 +1586,12 @@ impl App {
         });
     }
 
-    /// Whether `item`'s details are on their way (its page shows placeholders meanwhile).
+    /// Whether `item`'s details are on their way for the first time (its page shows placeholders
+    /// meanwhile; a refresh keeps showing the ones it has).
     pub fn details_pending(&self, item: &BaseItem) -> bool {
-        self.is_active_server(item) && self.details_loading.contains(&item.id)
+        self.is_active_server(item)
+            && self.details_loading.contains(&item.id)
+            && !self.details.contains_key(&item.id)
     }
 
     /// "More like this" for `item`'s page: asked of the server in use, so only for its items.
