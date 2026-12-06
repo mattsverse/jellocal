@@ -765,7 +765,7 @@ pub struct DownloadIndex {
 }
 
 /// A download in progress, saved so it continues after the app quits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PendingDownload {
     /// The server it comes from, which has to be the one in use to continue it.
     pub server_id: String,

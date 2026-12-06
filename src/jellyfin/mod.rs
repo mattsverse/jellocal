@@ -305,15 +305,35 @@ impl Client {
         Ok(res.items)
     }
 
+    /// An item's details: what its page shows (cast, genres, studios, taglines, its files) and
+    /// what playing it needs (chapters).
     pub fn item(&self, id: &str) -> ApiResult<BaseItem> {
         let user = self.user_id()?;
         self.get(
             &format!("/Items/{id}"),
             &[
                 ("userId", user),
-                ("fields", "Overview,MediaSources,Chapters"),
+                (
+                    "fields",
+                    "Overview,MediaSources,Chapters,Genres,Studios,People,Taglines",
+                ),
             ],
         )
+    }
+
+    /// Titles like `id` ("More like this"), as many as `limit`.
+    pub fn similar(&self, id: &str, limit: usize) -> ApiResult<Vec<BaseItem>> {
+        let user = self.user_id()?;
+        let limit = limit.to_string();
+        let res: ItemsResult = self.get(
+            &format!("/Items/{id}/Similar"),
+            &[
+                ("userId", user),
+                ("limit", &limit),
+                ("fields", "PrimaryImageAspectRatio"),
+            ],
+        )?;
+        Ok(res.items)
     }
 
     /// The intros, credits, recaps and the like marked in `item_id`. Servers before Jellyfin
@@ -356,7 +376,7 @@ impl Client {
             ("startIndex", &start_s),
             ("limit", &limit_s),
             ("fields", "Overview,PrimaryImageAspectRatio"),
-            ("enableImageTypes", "Primary"),
+            ("enableImageTypes", "Primary,Backdrop"),
             ("imageTypeLimit", "1"),
         ];
         let ordered = matches!(
@@ -415,7 +435,7 @@ impl Client {
                 ),
                 ("limit", &limit),
                 ("fields", "Overview,PrimaryImageAspectRatio"),
-                ("enableImageTypes", "Primary"),
+                ("enableImageTypes", "Primary,Backdrop"),
                 ("imageTypeLimit", "1"),
             ],
         )?;
@@ -429,7 +449,7 @@ impl Client {
         let common = [
             ("userId", user),
             ("fields", "Overview,PrimaryImageAspectRatio"),
-            ("enableImageTypes", "Primary"),
+            ("enableImageTypes", "Primary,Backdrop"),
             ("imageTypeLimit", "1"),
         ];
         let res: ItemsResult = match (item.kind.as_str(), &item.series_id, &item.album_id) {
@@ -807,6 +827,15 @@ impl Client {
         )
     }
 
+    /// `item_id`'s first backdrop, scaled to at most `max_width` wide.
+    pub fn backdrop_url(&self, item_id: &str, tag: &str, max_width: u32) -> String {
+        format!(
+            "{}/Items/{item_id}/Images/Backdrop/0?tag={}&maxWidth={max_width}&quality=85",
+            self.base,
+            urlencoding::encode(tag)
+        )
+    }
+
     pub fn report_start(
         &self,
         item_id: &str,
@@ -1002,6 +1031,48 @@ mod tests {
             }
         });
         base
+    }
+
+    #[test]
+    fn reads_what_an_items_page_shows_and_whats_like_it() {
+        let base = serve(vec![
+            (
+                "200 OK",
+                r#"{"id":"e1","name":"Pilot","type":"Episode","taglines":["It begins."],
+                   "genres":["Drama"],"studios":[{"name":"HBO","id":"st"}],
+                   "officialRating":"TV-MA","communityRating":8.6,
+                   "backdropImageTags":[],"parentBackdropItemId":"show","parentBackdropImageTags":["bd"],
+                   "people":[{"id":"p","name":"Ann","role":"Kim","type":"Actor","primaryImageTag":"pt"}],
+                   "userData":{"playbackPositionTicks":0,"played":false,"unplayedItemCount":2}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"items":[{"id":"m2","name":"Other","type":"Movie"}],"totalRecordCount":1}"#,
+            ),
+        ]);
+        let c = Client::new(base, "dev".into()).with_session("u".into(), "tok".into());
+        let item = c.item("e1").unwrap();
+        assert_eq!(item.tagline(), Some("It begins."));
+        assert_eq!(item.genres, ["Drama"]);
+        assert_eq!(item.studios[0].name, "HBO");
+        assert_eq!(item.official_rating.as_deref(), Some("TV-MA"));
+        assert_eq!(item.community_rating, Some(8.6));
+        assert_eq!(
+            item.backdrop(),
+            Some(("show", "bd")),
+            "an episode shows its series' backdrop"
+        );
+        assert_eq!(item.people[0].primary_image_tag.as_deref(), Some("pt"));
+        assert_eq!(item.user_data.unwrap().unplayed_item_count, Some(2));
+        let similar = c.similar("e1", 12).unwrap();
+        assert_eq!(similar[0].id, "m2");
+        assert_eq!(
+            c.backdrop_url("show", "bd", 1920),
+            format!(
+                "{}/Items/show/Images/Backdrop/0?tag=bd&maxWidth=1920&quality=85",
+                c.base
+            )
+        );
     }
 
     #[test]
