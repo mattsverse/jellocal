@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.5.0](https://github.com/mattsverse/jellocal/compare/v0.4.0...v0.5.0) (2026-12-06)
+
+
+### Features
+
+* **browse:** sort and filter libraries ([9a55877](https://github.com/mattsverse/jellocal/commit/9a5587704eaaf370294203e05479b997dac19125))
+* copy the Quick Connect code ([2201824](https://github.com/mattsverse/jellocal/commit/22018249470d70351eeaeb533416782c7a65e41c))
+* **detail:** show backdrop, cast, ratings, file info and similar titles ([189e775](https://github.com/mattsverse/jellocal/commit/189e775ffa3e337bd51e56bafd35b68cb4a10ae4))
+* navigate the app with the keyboard or a game controller ([5e77abe](https://github.com/mattsverse/jellocal/commit/5e77abe06b81acda5654a75c7152f437f4e79a0f))
+* **release:** publish a Homebrew cask and formula with each release ([edfe35b](https://github.com/mattsverse/jellocal/commit/edfe35ba9063b2e8dec1ebe0cd96e1ae9fcf2327))
+
+
+### Bug Fixes
+
+* bring a page back in view and on the chosen option ([d34864e](https://github.com/mattsverse/jellocal/commit/d34864e21492b9340a2fa64d4fd16c801549d208))
+* **browse:** ask for a library's filter lists once at a time ([c2cbef1](https://github.com/mattsverse/jellocal/commit/c2cbef13e4e0a7db326a1072b75798e11c1f6771))
+* **browse:** drop date played from music, read big random scans ([cec102f](https://github.com/mattsverse/jellocal/commit/cec102fb3baa4aa7c39cd395c1dadceaf2b9d1ef))
+* **browse:** page through one random order, and ignore stale failures ([efd8799](https://github.com/mattsverse/jellocal/commit/efd8799cb4531d3646faf7ceb69ebbc1be6b1b61))
+* **browse:** refresh a library's filter lists when the menu opens ([ad83c75](https://github.com/mattsverse/jellocal/commit/ad83c751780324ee84f217926cfeef451839e0c8))
+* **browse:** relist after a download's watch syncs ([0b02728](https://github.com/mattsverse/jellocal/commit/0b027281a1271a43ca43e9d1acae209b74af122b))
+* **browse:** relist after playback, and no nested-only filter values ([b47749e](https://github.com/mattsverse/jellocal/commit/b47749e32177e3dbd41ca448877ce95a0916eff6))
+* count the first key during a wait, restore a hidden-loaded page once ([03a820a](https://github.com/mattsverse/jellocal/commit/03a820aeec229a1bcac48367377bc599b33a4e64))
+* **detail:** don't call a song's download converted to a video quality ([8af96a5](https://github.com/mattsverse/jellocal/commit/8af96a51d54ab125ad3628c1c6aff4df4ed0998a))
+* **detail:** keep full details with downloads and scope page state to its server ([c721fd0](https://github.com/mattsverse/jellocal/commit/c721fd0ae02f7e32888bf4ae039ee4cb9b01ef66))
+* **detail:** let the latest watch win, and keep series counts and "ends at" current ([f2f7ff2](https://github.com/mattsverse/jellocal/commit/f2f7ff2a9d5e7a20e31bd51f8544129e613eb9a7))
+* **detail:** resume a finished download from the start and keep details through sync ([1deebc0](https://github.com/mattsverse/jellocal/commit/1deebc034bd77162f52e4cbd85ce27a5396b7e14))
+* **detail:** show loading placeholders only until a page's first details land ([ed08725](https://github.com/mattsverse/jellocal/commit/ed08725c4b7d3e553dc33c414909ce6d2e62a387))
+* focus Filter as the page's Clear filters is pressed ([16dc075](https://github.com/mattsverse/jellocal/commit/16dc0751d8d0c31c28387cc6676501bb15e7f8e2))
+* keep a landing from scrolling another page, and reach the media info ([3107daf](https://github.com/mattsverse/jellocal/commit/3107daff68d40834fd430da1c48a316aa55e0b05))
+* keep a library on its toolbar when its sort or filters change ([0853cf9](https://github.com/mattsverse/jellocal/commit/0853cf9ff5c25d8b0ee94a713765b0e0ff929d7d))
+* keep focus and rows in view on the new detail pages ([ebfa51f](https://github.com/mattsverse/jellocal/commit/ebfa51f70d3e2784ac93108b9e89d08ca0477bde))
+* keep Left and Right in a sideways row, and count a scroll while a page waits ([dc07608](https://github.com/mattsverse/jellocal/commit/dc076084d6e83d96873900f99a4b5a4b49121cf7))
+* keep the arrows in a scrolled page before the header ([d6c269f](https://github.com/mattsverse/jellocal/commit/d6c269f11b3c5408dd4fff011792c45738abd759))
+* keep the Filter button as the target when its menu clears filters ([e9c6a33](https://github.com/mattsverse/jellocal/commit/e9c6a33fcfbdbf344c620d88117dab4dd3c5b4df))
+* keep tracking a page too short to scroll back to where it was ([47d8720](https://github.com/mattsverse/jellocal/commit/47d8720885bdff6d22c19f774eba4482723ae285))
+* leave focus in an open menu when its pick lists the library again ([7d275b6](https://github.com/mattsverse/jellocal/commit/7d275b61a9b55b241d2c121e22ea55957ddedcc1))
+* leave focus where the user took it while a page waits for its list ([54dba88](https://github.com/mattsverse/jellocal/commit/54dba88ddc5edcbd50e1c6f8ba322599142d9fc5))
+* let a move to another toolbar button replace the one remembered ([e49668d](https://github.com/mattsverse/jellocal/commit/e49668d01bde84b788d5ed947aa877ab330b8179))
+* only keys that move count as the user moving, and momentum only after a scroll ([aa2dfb3](https://github.com/mattsverse/jellocal/commit/aa2dfb3d1ebc021a4f41ff7b4d348cdbc70e7c84))
+* open the player's options from a key only when they show ([8b49de8](https://github.com/mattsverse/jellocal/commit/8b49de8cd8e30ad374dcf878121c61cd262e82bd))
+* put a library back once it's listed again ([1b57775](https://github.com/mattsverse/jellocal/commit/1b577751d2c1e5f2a957d94c6c70795a30a22e55))
+* reach dialog actions, empty pages and held directions from a controller ([bfd9c90](https://github.com/mattsverse/jellocal/commit/bfd9c904f56cb5300f920393eb1733f1253f1e62))
+* reach the player's options from a controller and stop paging focus away ([da43e13](https://github.com/mattsverse/jellocal/commit/da43e139e904c61a647269225f62509d5fa8f871))
+* **release:** let the tap update run for older tags and retry lost pushes ([fb6b843](https://github.com/mattsverse/jellocal/commit/fb6b843c4e58f45a2677aaae15a2d4624bff1c03))
+* show a relisted library's card, and keep focus when filters clear ([1952d08](https://github.com/mattsverse/jellocal/commit/1952d08816bbb004cd838450685a6a27c762cf79))
+
 ## [0.4.0](https://github.com/mattsverse/jellocal/compare/v0.3.0...v0.4.0) (2026-12-04)
 
 
