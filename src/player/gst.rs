@@ -727,7 +727,11 @@ mod tests {
     fn wait_for(player: &GstPlayer, status: &Status) {
         let until = Instant::now() + Duration::from_secs(10);
         while player.status() != *status {
-            assert!(Instant::now() < until, "reached {status:?}");
+            assert!(
+                Instant::now() < until,
+                "reached {status:?}, not {:?}",
+                player.status()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -813,7 +817,15 @@ mod tests {
             file.display()
         ));
         let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
-        wait_until("a frame", || player.surface().latest().is_some());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while player.surface().latest().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "no frame arrived; the player is {:?}",
+                player.status()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let frame = player.surface().latest().unwrap();
         assert_eq!(frame.size, [320, 240], "cut to an even size");
         assert!(

@@ -96,6 +96,9 @@ jobs:
       # Linux's plain test run covers these already.
       - name: Test the GStreamer player
         if: runner.os != 'Linux'
+        # GStreamer's own warnings and errors, which it writes straight to stderr.
+        env:
+          GST_DEBUG: "2"
         run: 'cargo test --locked --features gstreamer player::'
       - name: Check release helpers
         if: runner.os == 'Linux'
