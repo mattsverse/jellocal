@@ -67,10 +67,10 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           root='C:\gstreamer\1.0\msvc_x86_64'
-          echo "$root\bin" >> "$GITHUB_PATH"
-          echo "PKG_CONFIG_PATH=$root\lib\pkgconfig" >> "$GITHUB_ENV"
+          printf '%s\n' "$root\bin" >> "$GITHUB_PATH"
+          printf '%s\n' "PKG_CONFIG_PATH=$root\lib\pkgconfig" >> "$GITHUB_ENV"
           if [ -e "/c/gstreamer/1.0/msvc_x86_64/bin/pkg-config.exe" ]; then
-            echo "PKG_CONFIG=$root\bin\pkg-config.exe" >> "$GITHUB_ENV"
+            printf '%s\n' "PKG_CONFIG=$root\bin\pkg-config.exe" >> "$GITHUB_ENV"
           else
             choco install -y --no-progress pkgconfiglite
             echo 'PKG_CONFIG=C:\ProgramData\chocolatey\bin\pkg-config.exe' >> "$GITHUB_ENV"
@@ -96,7 +96,7 @@ jobs:
       # Linux's plain test run covers these already.
       - name: Test the GStreamer player
         if: runner.os != 'Linux'
-        run: cargo test --locked --features gstreamer player::
+        run: 'cargo test --locked --features gstreamer player::'
       - name: Check release helpers
         if: runner.os == 'Linux'
         run: |
