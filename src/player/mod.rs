@@ -4,6 +4,8 @@
 //! build.rs, picks the first.
 
 #[cfg(gst_player)]
+pub mod formats;
+#[cfg(gst_player)]
 mod gst;
 mod speed;
 
