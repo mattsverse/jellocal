@@ -702,15 +702,25 @@ mod tests {
     fn tone(path: &std::path::Path, seconds: u32) {
         // audiotestsrc's buffers are 1024 samples at 44.1 kHz.
         let buffers = seconds * 44_100 / 1024;
-        run(&format!(
-            "audiotestsrc num-buffers={buffers} freq=440 ! audioconvert ! wavenc ! filesink location={}",
-            path.display()
-        ));
+        write(
+            &format!("audiotestsrc num-buffers={buffers} freq=440 ! audioconvert ! wavenc"),
+            path,
+        );
     }
 
-    /// Runs the pipeline `description` to its end.
-    fn run(description: &str) {
-        let pipeline = gst::parse::launch(description).unwrap();
+    /// Runs the pipeline `description`, ending in a file sink writing `path`, to its end. The path
+    /// is set as a property, not written into the description, where Windows' `\` would be read
+    /// as escapes.
+    fn write(description: &str, path: &std::path::Path) {
+        let description = format!("{description} ! filesink name=out");
+        let pipeline = gst::parse::launch(&description)
+            .unwrap()
+            .downcast::<gst::Bin>()
+            .unwrap();
+        pipeline
+            .by_name("out")
+            .unwrap()
+            .set_property("location", path.to_str().unwrap());
         pipeline.set_state(gst::State::Playing).unwrap();
         let bus = pipeline.bus().unwrap();
         let done = bus.timed_pop_filtered(
@@ -811,11 +821,11 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("odd.mkv");
-        run(&format!(
+        write(
             "videotestsrc num-buffers=5 ! video/x-raw,width=321,height=241,framerate=30/1 \
-             ! matroskamux ! filesink location={}",
-            file.display()
-        ));
+             ! matroskamux",
+            &file,
+        );
         let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
         let deadline = Instant::now() + Duration::from_secs(15);
         while player.surface().latest().is_none() {
