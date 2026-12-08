@@ -1,6 +1,7 @@
-//! Linux playback: `GStreamer`'s `playbin` decodes and plays the sound; video frames arrive at an
-//! `appsink` as BGRA and are pushed into a Rune `NativeSurface`, which the view draws like any
-//! other video. A bus thread keeps the status current and wakes the UI.
+//! Playback through `GStreamer` (Linux, and macOS or Windows with the `gstreamer` feature):
+//! `playbin` decodes and plays the sound; video frames arrive at an `appsink` as NV12, the layout
+//! decoders give, and are pushed into a Rune `NativeSurface`, which the view draws like any other
+//! video and turns into RGB on the GPU. A bus thread keeps the status current and wakes the UI.
 //!
 //! Needs `GStreamer` 1.x at runtime with the base, good, bad and libav plugin sets (most distros
 //! ship them as `gstreamer1.0-plugins-*` / `gst-plugins-*` and `gstreamer1.0-libav`).
@@ -11,7 +12,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
-use rune::native_surface::{ByteFrame, ColorInfo, Format};
+use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
 use rune::{NativeSurface, Waker};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,6 +131,65 @@ impl Playback {
     }
 }
 
+/// Rows `0..rows` of a plane whose rows start `stride` bytes apart, each cut to its first `row`
+/// bytes and packed tight. `None` when the plane is shorter than that.
+fn pack_plane(data: &[u8], stride: usize, row: usize, rows: usize) -> Option<Vec<u8>> {
+    let mut packed = Vec::with_capacity(row * rows);
+    for y in 0..rows {
+        packed.extend_from_slice(data.get(y * stride..y * stride + row)?);
+    }
+    Some(packed)
+}
+
+/// An NV12 frame for Rune, which takes only even sizes: an odd last row or column is left out.
+/// `None` when the frame is too small or its planes are short.
+fn nv12_frame(
+    frame: &gst_video::VideoFrameRef<&gst::BufferRef>,
+    info: &gst_video::VideoInfo,
+) -> Option<ByteFrame> {
+    let (w, h) = (info.width() & !1, info.height() & !1);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let strides = info.stride();
+    let stride = |i: usize| strides.get(i).and_then(|s| usize::try_from(*s).ok());
+    let luma = pack_plane(
+        frame.plane_data(0).ok()?,
+        stride(0)?,
+        w as usize,
+        h as usize,
+    )?;
+    let chroma = pack_plane(
+        frame.plane_data(1).ok()?,
+        stride(1)?,
+        w as usize,
+        h as usize / 2,
+    )?;
+    let colorimetry = info.colorimetry();
+    let full_range = colorimetry.range() == gst_video::VideoColorRange::Range0_255;
+    Some(ByteFrame {
+        width: w,
+        height: h,
+        format: if full_range {
+            Format::Nv12Full
+        } else {
+            Format::Nv12Video
+        },
+        color: ColorInfo {
+            // SD video is BT.601, as GStreamer guesses for a stream that doesn't say.
+            matrix: if colorimetry.matrix() == gst_video::VideoColorMatrix::Bt601 {
+                Matrix::Bt601
+            } else {
+                Matrix::Bt709
+            },
+            // As Rune's own video decoders give their frames.
+            transfer: Transfer::Bt709,
+            ..ColorInfo::default()
+        },
+        planes: [luma, chroma],
+    })
+}
+
 /// Seeks `pipeline` to `seconds`, playing on at `rate`. `accurate` lands on that exact time;
 /// otherwise the nearest keyframe, which is quicker. False when the pipeline refuses it, as a
 /// stream the server can't seek in does.
@@ -222,7 +282,7 @@ impl GstPlayer {
             playbin.set_property("video-sink", &fake);
         } else {
             let caps = gst_video::VideoCapsBuilder::new()
-                .format(gst_video::VideoFormat::Bgra)
+                .format(gst_video::VideoFormat::Nv12)
                 .build();
             let sink = gst_app::AppSink::builder()
                 .caps(&caps)
@@ -245,21 +305,8 @@ impl GstPlayer {
                             gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
                                 .map_err(|_| gst::FlowError::Error)?;
                         let (w, h) = (info.width(), info.height());
-                        let stride = info.stride()[0] as usize;
-                        let data = frame.plane_data(0).map_err(|_| gst::FlowError::Error)?;
-                        let row = w as usize * 4;
-                        let mut bytes = Vec::with_capacity(row * h as usize);
-                        for y in 0..h as usize {
-                            bytes.extend_from_slice(&data[y * stride..y * stride + row]);
-                        }
+                        let pushed = nv12_frame(&frame, &info).ok_or(gst::FlowError::Error)?;
                         let id = frame_id.fetch_add(1, Ordering::Relaxed);
-                        let pushed = ByteFrame {
-                            width: w,
-                            height: h,
-                            format: Format::Bgra,
-                            color: ColorInfo::default(),
-                            planes: [bytes, Vec::new()],
-                        };
                         crate::util::best_effort(
                             "showing a video frame",
                             surface.push_bytes(pushed, id),
@@ -491,7 +538,7 @@ fn bus_loop(bus: &gst::Bus, playbin: &gst::glib::WeakRef<gst::Element>, shared: 
 
 #[cfg(test)]
 mod tests {
-    use super::{GstPlayer, Playback, Source, Status, gst};
+    use super::{Format, GstPlayer, Playback, Source, Status, gst, pack_plane};
     use gstreamer::prelude::*;
     use std::time::{Duration, Instant};
 
@@ -627,15 +674,43 @@ mod tests {
         plain.finish_preroll(|_, _| panic!("nothing owed"));
     }
 
+    #[test]
+    fn planes_are_packed_without_their_row_padding() {
+        let padded = [1, 2, 0, 0, 3, 4, 0, 0, 5, 6];
+        assert_eq!(
+            pack_plane(&padded, 4, 2, 3),
+            Some(vec![1, 2, 3, 4, 5, 6]),
+            "padding dropped"
+        );
+        assert_eq!(pack_plane(&padded, 4, 2, 4), None, "a short plane");
+    }
+
+    /// Whether `GStreamer` and the given elements are installed; says which is missing if not, for
+    /// the tests that need them to skip themselves (as on CI).
+    fn have(elements: &[&str]) -> bool {
+        gst::init().unwrap();
+        let missing = elements
+            .iter()
+            .find(|e| gst::ElementFactory::find(e).is_none());
+        if let Some(missing) = missing {
+            eprintln!("skipped: GStreamer's {missing} isn't installed");
+        }
+        missing.is_none()
+    }
+
     /// Writes `seconds` of a 440 Hz tone to a WAV file.
     fn tone(path: &std::path::Path, seconds: u32) {
         // audiotestsrc's buffers are 1024 samples at 44.1 kHz.
         let buffers = seconds * 44_100 / 1024;
-        let pipeline = gst::parse::launch(&format!(
+        run(&format!(
             "audiotestsrc num-buffers={buffers} freq=440 ! audioconvert ! wavenc ! filesink location={}",
             path.display()
-        ))
-        .unwrap();
+        ));
+    }
+
+    /// Runs the pipeline `description` to its end.
+    fn run(description: &str) {
+        let pipeline = gst::parse::launch(description).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         let bus = pipeline.bus().unwrap();
         let done = bus.timed_pop_filtered(
@@ -645,7 +720,7 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         assert!(
             done.is_some_and(|m| m.type_() == gst::MessageType::Eos),
-            "wrote the tone"
+            "ran {description}"
         );
     }
 
@@ -669,13 +744,7 @@ mod tests {
     /// them, as on CI.
     #[test]
     fn speed_holds_through_seeks() {
-        gst::init().unwrap();
-        let needed = ["playbin", "audiotestsrc", "wavenc", "scaletempo"];
-        if let Some(missing) = needed
-            .iter()
-            .find(|e| gst::ElementFactory::find(e).is_none())
-        {
-            eprintln!("skipped: GStreamer's {missing} isn't installed");
+        if !have(&["playbin", "audiotestsrc", "wavenc", "scaletempo"]) {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -725,6 +794,32 @@ mod tests {
         assert!(
             (before..=before + 1.0).contains(&at),
             "carries on from {before}, not {at}"
+        );
+    }
+
+    /// Plays a video of an odd size: its frames reach the surface as NV12, a row and a column
+    /// short, as Rune takes only even sizes. Needs `GStreamer`'s base and good plugins; skipped
+    /// without them.
+    #[test]
+    fn video_frames_reach_the_surface_as_nv12() {
+        if !have(&["playbin", "videotestsrc", "matroskamux", "matroskademux"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("odd.mkv");
+        run(&format!(
+            "videotestsrc num-buffers=5 ! video/x-raw,width=321,height=241,framerate=30/1 \
+             ! matroskamux ! filesink location={}",
+            file.display()
+        ));
+        let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
+        wait_until("a frame", || player.surface().latest().is_some());
+        let frame = player.surface().latest().unwrap();
+        assert_eq!(frame.size, [320, 240], "cut to an even size");
+        assert!(
+            matches!(frame.format, Format::Nv12Video | Format::Nv12Full),
+            "NV12, not {:?}",
+            frame.format
         );
     }
 

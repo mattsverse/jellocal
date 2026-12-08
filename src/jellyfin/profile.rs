@@ -1,40 +1,43 @@
 //! What this build can decode, told to Jellyfin as a `DeviceProfile` so the server picks direct
 //! play or a transcode it knows we can open.
 //!
-//! - macOS plays through `AVFoundation`: MP4/MOV with H.264/HEVC, and HLS. No Matroska.
-//! - Windows plays through Media Foundation: MP4/MOV/MKV with H.264/HEVC.
-//! - Linux plays through `GStreamer`, which takes nearly any container and codec when the usual
-//!   plugin sets (good, bad, ugly, libav) are installed.
+//! - `GStreamer` (Linux, and macOS or Windows with the `gstreamer` feature) takes nearly any
+//!   container and codec when the usual plugin sets (good, bad, libav) are installed.
+//! - Otherwise macOS plays through `AVFoundation`: MP4/MOV with H.264/HEVC, and HLS. No Matroska.
+//! - Otherwise Windows plays through Media Foundation: MP4/MOV/MKV with H.264/HEVC.
 //!
-//! Rune's player always plays a file's default audio track, so on macOS and Windows another
-//! track is streamed by the server (see [`super::Client::playback_info`]). `GStreamer` switches
-//! between a file's tracks itself.
+//! Rune's player always plays a file's default audio track, so with it another track is streamed
+//! by the server (see [`super::Client::playback_info`]). `GStreamer` switches between a file's
+//! tracks itself.
 
 use serde_json::{Value, json};
 
+/// Whether playback goes through `GStreamer` (see [`crate::player`]).
+const GSTREAMER: bool = cfg!(gst_player);
+
 /// Containers this platform's player opens from a local file or a progressive HTTP stream.
 pub const fn local_containers() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
-        &[
-            "mp4", "m4v", "mov", "mp3", "aac", "m4a", "m4b", "flac", "wav", "aiff", "aif", "ogg",
-            "alac",
-        ]
-    } else if cfg!(target_os = "windows") {
-        &[
-            "mp4", "m4v", "mov", "mkv", "mp3", "aac", "m4a", "m4b", "flac", "wav", "wma",
-        ]
-    } else {
+    if GSTREAMER {
         &[
             "mkv", "webm", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mpegts", "wmv", "asf", "flv",
             "ogv", "3gp", "mp3", "aac", "m4a", "m4b", "flac", "wav", "ogg", "oga", "opus", "wma",
             "aiff", "aif", "alac",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "mp4", "m4v", "mov", "mp3", "aac", "m4a", "m4b", "flac", "wav", "aiff", "aif", "ogg",
+            "alac",
+        ]
+    } else {
+        &[
+            "mp4", "m4v", "mov", "mkv", "mp3", "aac", "m4a", "m4b", "flac", "wav", "wma",
         ]
     }
 }
 
 /// The container a transcoded *file* (an offline download Jellyfin has to convert) is written in.
 pub const fn download_transcode_container() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && !GSTREAMER {
         "mp4"
     } else {
         "mkv"
@@ -77,7 +80,7 @@ fn mkv_transcode() -> Value {
 }
 
 /// Whether this platform's player switches between the audio tracks within a file.
-pub const SWITCHES_AUDIO_IN_FILE: bool = cfg!(target_os = "linux");
+pub const SWITCHES_AUDIO_IN_FILE: bool = GSTREAMER;
 
 /// Subtitle formats the server sends as a file (converted to `WebVTT`), which the app draws itself.
 const TEXT_SUBTITLES: &[&str] = &[
@@ -97,7 +100,14 @@ fn subtitle_profiles() -> Value {
 }
 
 pub fn device_profile() -> Value {
-    let (video_direct, audio_codecs, transcode) = if cfg!(target_os = "macos") {
+    let (video_direct, audio_codecs, transcode) = if GSTREAMER {
+        (
+            // No codec lists: GStreamer decodes whatever its installed plugins cover.
+            json!({"Container": local_containers().join(","), "Type": "Video"}),
+            "",
+            mkv_transcode(),
+        )
+    } else if cfg!(target_os = "macos") {
         (
             json!({
                 "Container": "mp4,m4v,mov",
@@ -118,7 +128,7 @@ pub fn device_profile() -> Value {
                 "BreakOnNonKeyFrames": true,
             }),
         )
-    } else if cfg!(target_os = "windows") {
+    } else {
         (
             json!({
                 "Container": "mp4,m4v,mov,mkv",
@@ -127,13 +137,6 @@ pub fn device_profile() -> Value {
                 "AudioCodec": "aac,ac3,eac3,mp3,flac",
             }),
             "aac,mp3,flac,wma",
-            mkv_transcode(),
-        )
-    } else {
-        (
-            // No codec lists: GStreamer decodes whatever its installed plugins cover.
-            json!({"Container": local_containers().join(","), "Type": "Video"}),
-            "",
             mkv_transcode(),
         )
     };

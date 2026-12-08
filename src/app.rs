@@ -200,9 +200,9 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
-    /// The speed last asked for, until playback runs: the player may yet refuse it (on Linux,
-    /// a stream the server can't seek in), so it's kept for later items only once it plays at
-    /// it (see [`settle`]).
+    /// The speed last asked for, until playback runs: the player may yet refuse it (with
+    /// `GStreamer`, a stream the server can't seek in), so it's kept for later items only once it
+    /// plays at it (see [`settle`]).
     pub asked_speed: Option<Speed>,
     pub last_report: f64,
     pub last_time: f64,

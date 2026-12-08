@@ -50,6 +50,14 @@ headers, and playback needs the plugin sets:
 
 (`libudev` finds game controllers.)
 
+To play through GStreamer on macOS or Windows too, build with the `gstreamer` feature
+(`cargo run --release --features gstreamer`). It plays what the installed plugins decode
+(AV1, VP9, Opus, DTS, TrueHD, Matroska, WebM...) without the server converting it, switches
+audio tracks within the file, and changes speed on Windows. GStreamer has to be installed:
+`brew install gstreamer` on macOS, or the MSVC runtime and development installers from
+[gstreamer.freedesktop.org](https://gstreamer.freedesktop.org/download/) on Windows. Release
+builds don't use it yet.
+
 Downloads keep the original file when this platform can open it; otherwise the server converts it
 (MP4 on macOS, MKV elsewhere). A converted download can't resume after an interruption and shows
 no total size, since the server doesn't know the size ahead of time.

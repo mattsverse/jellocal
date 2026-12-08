@@ -12,6 +12,11 @@ categories = ["multimedia::video", "gui"]
 [features]
 # Rune's headless CLI (--snap, --script, --tree) in release builds; debug builds always have it.
 tooling = ["rune/tooling"]
+# Plays through GStreamer on macOS and Windows too, as Linux always does, instead of Rune's
+# `Player` (AVFoundation, Media Foundation): every codec and container its plugins decode, audio
+# tracks switched within the file, and speed changes on Windows. Needs GStreamer's development
+# files to build and its base, good, bad and libav plugins at runtime (see README).
+gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 
 [dependencies]
 # `native-file-dialog`: the folder picker for where downloads go.
@@ -35,6 +40,10 @@ rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 gilrs = "0.11"
 # The schema's numbered migrations (migrations/*.sql), tracked with SQLite's user_version.
 rusqlite_migration = "2.9.0"
+# Optional off Linux: the `gstreamer` feature. Linux always has them (below).
+gstreamer = { version = "0.25", optional = true }
+gstreamer-app = { version = "0.25", optional = true }
+gstreamer-video = { version = "0.25", optional = true }
 
 # Rune's player has no Linux backend, so Linux decodes with GStreamer and pushes frames into a
 # Rune `NativeSurface` (see src/player/gst.rs).

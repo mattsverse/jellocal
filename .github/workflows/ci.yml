@@ -39,6 +39,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/install-system-deps
+      # For the `gstreamer` feature, which the lint below builds (Linux has GStreamer already).
+      - name: Install GStreamer
+        if: runner.os == 'macOS'
+        run: brew install gstreamer
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
@@ -53,8 +57,9 @@ jobs:
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --check
+      # Windows leaves out the `gstreamer` feature: its runner has no GStreamer to build against.
       - name: Lint
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --all-targets ${{ runner.os == 'Windows' && '--features tooling' || '--all-features' }} --locked -- -D warnings
       - name: Test
         run: cargo test --locked
       - name: Check release helpers
