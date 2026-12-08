@@ -16,9 +16,17 @@ use crate::player::formats::{self, Formats};
 use serde_json::{Value, json};
 
 /// Containers this platform's player opens from a local file or a progressive HTTP stream.
-#[cfg(gst_player)]
+#[cfg(all(gst_player, not(test)))]
 pub fn local_containers() -> &'static [&'static str] {
     &formats::installed().containers
+}
+
+/// Tests get the same containers whatever plugins the machine has (CI's Linux job has none).
+#[cfg(all(gst_player, test))]
+pub const fn local_containers() -> &'static [&'static str] {
+    &[
+        "mkv", "webm", "mp4", "m4v", "mov", "m4a", "mp3", "aac", "flac", "ogg", "wav",
+    ]
 }
 
 /// Containers this platform's player opens from a local file or a progressive HTTP stream.
