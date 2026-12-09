@@ -60,9 +60,10 @@ files (the *Complete* install, or `/TYPE=devel` silently), then point the build 
 as CI does, in Git Bash:
 
 ```sh
-root='C:\gstreamer\1.0\msvc_x86_64'   # where it was installed
-export PATH="$root\bin:$PATH"          # its DLLs, for the app and the tests
-export PKG_CONFIG_PATH="$root\lib\pkgconfig" PKG_CONFIG="$root\bin\pkg-config.exe"
+# Where it was installed. PATH takes Git Bash's /c/... form: a C: path's colon would split it.
+export PATH="/c/gstreamer/1.0/msvc_x86_64/bin:$PATH"   # its DLLs, for the app and the tests
+root='C:/gstreamer/1.0/msvc_x86_64'                    # pkg-config reads Windows paths
+export PKG_CONFIG_PATH="$root/lib/pkgconfig" PKG_CONFIG="$root/bin/pkg-config.exe"
 ```
 
 (If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one.) Release builds
