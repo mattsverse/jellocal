@@ -200,9 +200,9 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
-    /// The speed last asked for, until playback runs: the player may yet refuse it (on Linux,
-    /// a stream the server can't seek in), so it's kept for later items only once it plays at
-    /// it (see [`settle`]).
+    /// The speed last asked for, until playback runs: the player may yet refuse it (with
+    /// `GStreamer`, a stream the server can't seek in), so it's kept for later items only once it
+    /// plays at it (see [`settle`]).
     pub asked_speed: Option<Speed>,
     pub last_report: f64,
     pub last_time: f64,
@@ -2370,6 +2370,12 @@ impl App {
         }
     }
 
+    /// Shows HDR video at full brightness from the next start on (see `Settings::hdr_video`).
+    pub fn set_hdr_video(&mut self, on: bool) {
+        self.settings.hdr_video = on;
+        self.save_settings();
+    }
+
     pub fn set_autoplay(&mut self, on: bool) {
         self.settings.autoplay = on;
         self.save_settings();
@@ -2756,6 +2762,13 @@ impl App {
                 eprintln!("jellocal: removed {removed} leftover partial download file(s)");
             }
         });
+    }
+
+    /// Removes what the last update replaced but couldn't remove while the app ran (on Windows,
+    /// its DLLs), off the UI thread.
+    pub fn clean_up_after_update(&self) {
+        let install = self.updater.install.clone();
+        spawn("clean-update", move || updates::clean_up(&install));
     }
 
     /// Brings watched positions in step with the server: local changes it hasn't heard about

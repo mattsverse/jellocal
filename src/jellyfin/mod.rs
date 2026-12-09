@@ -27,6 +27,12 @@ pub enum ApiError {
     Other(String),
 }
 
+/// Jellyfin's stream option `{codec}-{option}`, such as `hevc-rangetype`: a limit on what it may
+/// copy of that codec rather than re-encode.
+fn codec_option(codec: &str, option: &str) -> String {
+    format!("{codec}-{option}")
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -785,57 +791,86 @@ impl Client {
             );
             return Ok((url, ext, source.size));
         }
+        let unplayable = || {
+            ApiError::Other(
+                "This can't be downloaded: it would need converting into a format this device \
+                 plays, and it plays none the server makes"
+                    .into(),
+            )
+        };
         if item.is_audio() {
+            let (ext, codec) = profile::music_conversion().ok_or_else(unplayable)?;
             let query = query_string(&[
                 ("static", "false"),
                 ("mediaSourceId", &source.id),
-                ("audioCodec", "mp3"),
+                ("audioCodec", codec),
                 ("audioBitRate", "320000"),
                 ("deviceId", &self.device_id),
             ]);
             let url = format!(
-                "{}/Audio/{}/stream.mp3?{query}&{}",
+                "{}/Audio/{}/stream.{ext}?{query}&{}",
                 self.base,
                 item.id,
                 self.token_query()
             );
-            return Ok((url, "mp3".into(), None));
+            return Ok((url, ext.into(), None));
         }
-        let ext = profile::download_transcode_container();
+        let conversion = profile::conversion().ok_or_else(unplayable)?;
+        let ext = conversion.container;
         let session = uuid::Uuid::new_v4().simple().to_string();
         let mut params = vec![
             ("static", "false".to_owned()),
             ("container", ext.to_owned()),
             ("mediaSourceId", source.id.clone()),
-            ("audioCodec", "aac".to_owned()),
+            ("audioCodec", conversion.audio.to_owned()),
             ("deviceId", self.device_id.clone()),
             ("playSessionId", session),
         ];
         if let Some(index) = audio {
             params.push(("audioStreamIndex", index.to_string()));
         }
+        // Per-codec limits on what may be copied (`{codec}-{option}`).
+        let mut options: Vec<(String, String)> = Vec::new();
         if let (Some((_, height)), Some(width), Some(video)) =
             (quality.cap(), quality.max_width(), quality.video_bitrate())
         {
-            // A smaller copy: re-encoded to H.264 within the cap.
-            params.push(("videoCodec", "h264".to_owned()));
+            // A smaller copy: re-encoded within the cap, to H.264 where it's played.
+            params.push(("videoCodec", conversion.video[0].to_owned()));
             params.push(("videoBitRate", video.to_string()));
             params.push(("audioBitRate", quality::AUDIO_BITRATE.to_string()));
             params.push(("maxAudioChannels", "2".to_owned()));
             params.push(("maxWidth", width.to_string()));
             params.push(("maxHeight", height.to_string()));
         } else {
-            // The original in a container this platform opens: H.264 or HEVC video is copied
-            // as it is (a remux), and anything that must be re-encoded gets the original's
-            // budget. Without a bitrate, Jellyfin re-encodes at a tiny default (an HEVC film
-            // came out 416×234), so one is always sent.
-            params.push(("videoCodec", "h264,hevc".to_owned()));
+            // The original in a container this platform opens: video in a codec it plays is
+            // copied as it is (a remux), and anything that must be re-encoded gets the
+            // original's budget. Without a bitrate, Jellyfin re-encodes at a tiny default (an
+            // HEVC film came out 416×234), so one is always sent.
+            params.push(("videoCodec", conversion.video.join(",")));
             params.push(("videoBitRate", quality::ORIGINAL_BITRATE.to_string()));
             params.push(("audioBitRate", ORIGINAL_AUDIO_BITRATE.to_string()));
             params.push(("AllowVideoStreamCopy", "true".to_owned()));
             params.push(("AllowAudioStreamCopy", "true".to_owned()));
+            // Copied only in a range this player shows, as the profile says for direct play:
+            // otherwise re-encoded, which tone-maps HDR on a server set up to.
+            if let Some(ranges) = profile::PLAYABLE_RANGES {
+                for codec in &conversion.video {
+                    options.push((codec_option(codec, "rangetype"), ranges.join(",")));
+                }
+            }
+            // Nor copied deeper than this player's decoders of the codec take, as the profile
+            // says for direct play (`openh264dec` takes no High 10).
+            for codec in profile::eight_bit_only() {
+                if conversion.video.contains(codec) {
+                    options.push((codec_option(codec, "videobitdepth"), "8".to_owned()));
+                }
+            }
         }
-        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let pairs: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .chain(options.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .collect();
         let query = query_string(&pairs);
         let url = format!(
             "{}/Videos/{}/stream.{ext}?{query}&{}",
@@ -1275,7 +1310,7 @@ mod tests {
         let (dl, ext, size) = c
             .download_url(&item, &info, Quality::Original, None)
             .unwrap();
-        assert_eq!(ext, profile::download_transcode_container());
+        assert_eq!(ext, profile::conversion().unwrap().container);
         assert!(dl.contains("static=false"));
         assert_eq!(size, None);
         // An original that has to change container copies H.264/HEVC as it is and never falls
@@ -1283,6 +1318,15 @@ mod tests {
         assert!(dl.contains("videoCodec=h264%2Chevc"), "{dl}");
         assert!(dl.contains("videoBitRate=120000000"), "{dl}");
         assert!(dl.contains("AllowVideoStreamCopy=true"), "{dl}");
+        if let Some(ranges) = profile::PLAYABLE_RANGES {
+            // Copied only in a range this player shows.
+            let ranges = ranges.join("%2C");
+            assert!(dl.contains(&format!("hevc-rangetype={ranges}")), "{dl}");
+        }
+        for codec in profile::eight_bit_only() {
+            // Not copied deeper than this player's decoders take: 10-bit H.264 is re-encoded.
+            assert!(dl.contains(&format!("{codec}-videobitdepth=8")), "{dl}");
+        }
         assert!(
             !dl.contains("maxWidth") && !dl.contains("maxAudioChannels"),
             "{dl}"

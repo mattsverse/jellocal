@@ -17,16 +17,27 @@ case "${1:-}" in
   *) echo "Usage: $0 [--universal | --dev]" >&2; exit 2 ;;
 esac
 
+# With GSTREAMER_ROOT (from `scripts/gstreamer.py fetch`, as releases do), the app plays with
+# GStreamer and carries the parts of it that it uses, in Contents/Frameworks/GStreamer.framework.
+# Without it, it plays with AVFoundation.
+features=()
+if [[ -n "${GSTREAMER_ROOT:-}" ]]; then
+  features=(--features gstreamer)
+  export PKG_CONFIG_PATH="$GSTREAMER_ROOT/lib/pkgconfig"
+  # Its libraries are universal, so the Intel build links to them from an Apple Silicon Mac.
+  export PKG_CONFIG_ALLOW_CROSS=1
+fi
+
 # Keep artifact paths deterministic even with a user-configured target directory.
 desktop=()
 if [[ -n "$dev" ]]; then
   # No deployment target here: setting it would rerun build scripts that `cargo test` already ran.
-  cargo build --locked --target-dir "$PWD/target"
+  cargo build --locked ${features[@]+"${features[@]}"} --target-dir "$PWD/target"
   desktop+=(target/debug/jellocal)
 else
   export MACOSX_DEPLOYMENT_TARGET=13.0
   for target in "${targets[@]}"; do
-    cargo build --release --locked --target "$target" --target-dir "$PWD/target"
+    cargo build --release --locked ${features[@]+"${features[@]}"} --target "$target" --target-dir "$PWD/target"
     desktop+=("target/$target/release/jellocal")
   done
 fi
@@ -38,5 +49,11 @@ lipo -create "${desktop[@]}" -output "$bundle/Contents/MacOS/jellocal"
 # A release build passes RELEASE_TAG, which may be a nightly's.
 python3 scripts/release.py plist ${RELEASE_TAG:+--tag "$RELEASE_TAG"} --output "$bundle/Contents/Info.plist"
 cp LICENSE assets/macos/AppIcon.icns "$bundle/Contents/Resources/"
+if [[ -n "${GSTREAMER_ROOT:-}" ]]; then
+  python3 scripts/gstreamer.py bundle --root "$GSTREAMER_ROOT" \
+    --dest "$bundle/Contents/Frameworks/GStreamer.framework" --binary "$bundle/Contents/MacOS/jellocal"
+fi
+source scripts/sign-frameworks.sh
+sign_frameworks "$bundle" --sign -
 codesign --force --sign - "$bundle"
 echo "Ready: $bundle"

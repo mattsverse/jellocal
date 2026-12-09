@@ -37,18 +37,48 @@ access token is kept in the OS credential store (Keychain, Credential Manager, S
 
 | | Playback engine | Plays directly | Otherwise |
 |---|---|---|---|
-| macOS | AVFoundation (Rune `Player`) | MP4/MOV, H.264/HEVC | Server transcodes to HLS |
-| Windows | Media Foundation (Rune `Player`) | MP4/MOV/MKV, H.264/HEVC | Server transcodes to MKV (H.264/AAC) |
-| Linux | GStreamer, drawn into a Rune `NativeSurface` | Whatever the installed plugins decode | Server transcodes to MKV |
+| macOS | GStreamer carried in the app, drawn into a Rune `NativeSurface` | What its plugins decode: the usual containers and codecs (see below) | Server transcodes to MKV |
+| Windows | GStreamer carried in the app, as on macOS | As on macOS | Server transcodes to MKV |
+| Linux | The system's GStreamer, as on macOS | Whatever the installed plugins decode | Server transcodes to MKV |
 
-Rune's player has no Linux backend yet, so Linux uses GStreamer. Building needs its development
-headers, and playback needs the plugin sets:
+HDR (HDR10, HDR10+, HLG, and Dolby Vision with an HDR10, HLG or SDR base layer, profile 7's
+included) plays as it is and is tone-mapped to the display; only Dolby Vision profile 5, which
+has no such base layer, is converted by the server. On macOS, video decoded by the hardware (VideoToolbox) is drawn straight
+from the decoder's memory, without a copy.
+
+On Linux, building needs GStreamer's development headers, and playback needs the plugin sets:
 
 - Debian/Ubuntu: `apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev libudev-dev`
 - Fedora: `dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel systemd-devel`
 - Arch: `pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav libxkbcommon wayland systemd-libs`
 
 (`libudev` finds game controllers.)
+
+Releases play through GStreamer on macOS and Windows too, and carry the parts of it they use: it
+plays what Jellyfin libraries hold (AV1, VP9, Opus, DTS, TrueHD, Matroska, WebM...) without the
+server converting it, switches audio tracks within the file, and changes speed on Windows. To
+build the same locally, fetch the official GStreamer binaries and point the build at them:
+
+```sh
+python3 scripts/gstreamer.py fetch --dest ~/gstreamer
+GSTREAMER_ROOT=~/gstreamer mise run bundle   # macOS: dist/Jellocal.app
+```
+
+On Windows, `GSTREAMER_ROOT=C:/gstreamer bash scripts/package.sh x86_64-pc-windows-msvc` builds
+the release archive. A plain `cargo run --features gstreamer` plays through an installed
+GStreamer instead: `brew install gstreamer` on macOS; on Windows, the one `gstreamer.py fetch`
+installs (or the MSVC installer's *Complete* install), with the build and the app pointed at it
+as CI does, in Git Bash:
+
+```sh
+# Where it was installed. PATH takes Git Bash's /c/... form: a C: path's colon would split it.
+export PATH="/c/gstreamer/bin:$PATH"   # its DLLs, for the app and the tests
+root='C:/gstreamer'                    # pkg-config reads Windows paths
+export PKG_CONFIG_PATH="$root/lib/pkgconfig" PKG_CONFIG="$root/bin/pkg-config.exe"
+```
+
+(If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one.) Without the
+feature, macOS plays through AVFoundation and Windows through Media Foundation.
 
 Downloads keep the original file when this platform can open it; otherwise the server converts it
 (MP4 on macOS, MKV elsewhere). A converted download can't resume after an interruption and shows

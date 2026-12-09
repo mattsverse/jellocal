@@ -1,8 +1,13 @@
-//! One playback API over two engines: Rune's `Player` (`AVFoundation` on macOS, Media Foundation
-//! on Windows) and, on Linux where Rune has no player yet, `GStreamer` drawing into a Rune
-//! `NativeSurface`.
+//! One playback API over two engines: `GStreamer` drawing into a Rune `NativeSurface`, on Linux
+//! (where Rune has no player yet) and wherever the `gstreamer` feature is on; otherwise Rune's
+//! `Player` (`AVFoundation` on macOS, Media Foundation on Windows). `cfg(gst_player)`, set by
+//! build.rs, picks the first.
 
-#[cfg(target_os = "linux")]
+#[cfg(gst_player)]
+pub mod formats;
+#[cfg(all(gst_player, target_os = "macos"))]
+mod gpu_frame;
+#[cfg(gst_player)]
 mod gst;
 mod speed;
 
@@ -13,7 +18,26 @@ use rune::{El, SurfaceFit, Waker};
 /// Whether this platform's engine can change the playback speed. Rune's Windows backend plays
 /// sound only at 1× (its audio output stops whenever the clock runs at any other rate), so a
 /// faster or slower item would play silently there; the control is left out instead.
-pub const SPEED_SUPPORTED: bool = cfg!(not(windows));
+/// `GStreamer` changes speed everywhere.
+pub const SPEED_SUPPORTED: bool = cfg!(any(not(windows), gst_player));
+
+/// Whether HDR video can be shown at full brightness (`Settings::hdr_video`): `GStreamer` hands
+/// HDR frames to Rune as they are; Rune's own player gives SDR.
+pub const HDR_VIDEO: bool = cfg!(gst_player);
+
+static HDR_VIDEO_RUNNING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Records whether this run's window shows HDR video at full brightness; set once, at start,
+/// since the window's colour can't change while it's open.
+pub fn set_hdr_video_running(on: bool) {
+    // Set only once; a second call changes nothing.
+    let _ = HDR_VIDEO_RUNNING.set(on);
+}
+
+/// Whether this run's window shows HDR video at full brightness (see [`set_hdr_video_running`]).
+pub fn hdr_video_running() -> bool {
+    HDR_VIDEO_RUNNING.get().copied().unwrap_or(false)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -31,9 +55,9 @@ pub enum Status {
 }
 
 pub struct MediaPlayer {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(gst_player))]
     inner: rune::Player,
-    #[cfg(target_os = "linux")]
+    #[cfg(gst_player)]
     inner: gst::GstPlayer,
     audio_only: bool,
 }
@@ -41,7 +65,7 @@ pub struct MediaPlayer {
 impl MediaPlayer {
     /// Opens `source` and starts playing from `start` seconds.
     pub fn open(source: &Source, audio_only: bool, start: f64, waker: Option<Waker>) -> Self {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(gst_player))]
         {
             let media: rune::MediaSource = match source {
                 Source::File(p) => p.clone().into(),
@@ -63,7 +87,7 @@ impl MediaPlayer {
             inner.play();
             Self { inner, audio_only }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(gst_player)]
         {
             let inner = gst::GstPlayer::open(source, audio_only, start, waker);
             Self { inner, audio_only }
@@ -75,7 +99,7 @@ impl MediaPlayer {
     }
 
     pub fn status(&self) -> Status {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(gst_player))]
         {
             use rune::PlayerState;
             match self.inner.state() {
@@ -86,7 +110,7 @@ impl MediaPlayer {
                 _ => Status::Paused,
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(gst_player)]
         {
             self.inner.status()
         }
@@ -114,9 +138,9 @@ impl MediaPlayer {
     }
     /// A quick, keyframe-accurate seek for scrubbing; `seek` lands exactly on release.
     pub fn seek_fast(&self, seconds: f64) {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(gst_player))]
         self.inner.seek_fast(seconds.max(0.0));
-        #[cfg(target_os = "linux")]
+        #[cfg(gst_player)]
         self.inner.seek(seconds.max(0.0));
     }
     pub fn time(&self) -> f64 {
@@ -137,17 +161,17 @@ impl MediaPlayer {
     /// Plays at `speed` from now on, keeping the pitch: `AVFoundation` and `GStreamer`'s
     /// `scaletempo` stretch the sound rather than resample it. Positions and the duration stay in
     /// the media's own seconds. False, at the speed it had, where the speed can't change: where
-    /// [`SPEED_SUPPORTED`] is false, or on Linux a stream the server can't seek in.
+    /// [`SPEED_SUPPORTED`] is false, or with `GStreamer` a stream the server can't seek in.
     pub fn set_speed(&self, speed: Speed) -> bool {
         if !SPEED_SUPPORTED {
             return false;
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(gst_player))]
         {
             self.inner.set_rate(speed.factor());
             true
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(gst_player)]
         {
             self.inner.set_rate(speed.factor())
         }
@@ -161,24 +185,24 @@ impl MediaPlayer {
     /// Plays the file's `nth` audio track (0 for the first), where the player switches tracks
     /// within a file (see [`crate::jellyfin::profile::SWITCHES_AUDIO_IN_FILE`]); elsewhere the
     /// track is chosen by asking the server for a stream with it, and this does nothing.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(gst_player))]
     #[expect(
         clippy::unused_self,
         reason = "Rune's player plays the file's default track; the server picks the track"
     )]
     pub const fn select_audio(&self, _nth: usize) {}
-    #[cfg(target_os = "linux")]
+    #[cfg(gst_player)]
     pub fn select_audio(&self, nth: usize) {
         self.inner.select_audio(nth);
     }
 
     /// Draws the video into `el`.
     pub fn attach(&self, el: El, fit: SurfaceFit) -> El {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(gst_player))]
         {
             el.video(&self.inner, fit)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(gst_player)]
         {
             el.native_surface(self.inner.surface(), fit)
         }
