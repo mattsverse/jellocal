@@ -5,6 +5,8 @@
 
 #[cfg(gst_player)]
 pub mod formats;
+#[cfg(all(gst_player, target_os = "macos"))]
+mod gpu_frame;
 #[cfg(gst_player)]
 mod gst;
 mod speed;

@@ -182,11 +182,22 @@ fn music_for(formats: &Formats) -> Option<(&'static str, &'static str)> {
 }
 
 /// The video ranges (Jellyfin's `VideoRangeType`) this player shows as they are; `None` for any.
-/// Frames reach Rune as 8-bit BT.601/709, so HDR would show washed out: it's converted, which
-/// tone-maps it when the server has tone mapping on. A Dolby Vision file with an SDR base layer
-/// plays as SDR.
+/// With `GStreamer`, SDR and HDR alike: frames reach Rune with their colours (10-bit, PQ or HLG,
+/// BT.2020), which it tone-maps to the display. Dolby Vision plays from its base layer (HDR10,
+/// HLG or SDR); without one (profile 5, `DOVI`), its colours need Dolby's own processing, so it's
+/// converted, as an unreadable one is.
 pub const PLAYABLE_RANGES: Option<&[&str]> = if cfg!(gst_player) {
-    Some(&["SDR", "DOVIWithSDR"])
+    Some(&[
+        "SDR",
+        "HDR10",
+        "HDR10Plus",
+        "HLG",
+        "DOVIWithSDR",
+        "DOVIWithHDR10",
+        "DOVIWithHLG",
+        "DOVIWithHDR10Plus",
+        "DOVIWithELHDR10Plus",
+    ])
 } else {
     None
 };
@@ -470,13 +481,26 @@ mod tests {
 
     #[cfg(gst_player)]
     #[test]
-    fn gstreamer_asks_for_hdr_to_be_converted() {
+    fn gstreamer_plays_hdr_and_converts_dolby_vision_without_a_base_layer() {
         let p = gstreamer_profile(&formats(&["mkv"], &["hevc"]));
         let condition = &p["CodecProfiles"][0]["Conditions"][0];
         assert_eq!(p["CodecProfiles"][0]["Type"], "Video");
         assert_eq!(condition["Property"], "VideoRangeType");
         assert_eq!(condition["Condition"], "EqualsAny");
-        assert_eq!(condition["Value"], "SDR|DOVIWithSDR");
+        let ranges: Vec<&str> = condition["Value"].as_str().unwrap().split('|').collect();
+        for playable in [
+            "SDR",
+            "HDR10",
+            "HDR10Plus",
+            "HLG",
+            "DOVIWithHDR10",
+            "DOVIWithSDR",
+        ] {
+            assert!(ranges.contains(&playable), "{playable} plays: {ranges:?}");
+        }
+        for converted in ["DOVI", "DOVIInvalid", "DOVIWithEL"] {
+            assert!(!ranges.contains(&converted), "{converted} is converted");
+        }
     }
 
     #[cfg(gst_player)]

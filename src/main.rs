@@ -1,7 +1,8 @@
 //! Jellocal: a Jellyfin client that downloads media for offline use and plays the local copy
 //! first, with or without the server.
 
-#![forbid(unsafe_code)]
+// Only src/player/gpu_frame.rs may allow it (see Cargo.toml's lints).
+#![deny(unsafe_code)]
 
 mod app;
 mod artwork;

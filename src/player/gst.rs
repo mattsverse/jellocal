@@ -1,7 +1,10 @@
 //! Playback through `GStreamer` (Linux, and macOS or Windows with the `gstreamer` feature):
-//! `playbin` decodes and plays the sound; video frames arrive at an `appsink` as NV12, the layout
-//! decoders give, and are pushed into a Rune `NativeSurface`, which the view draws like any other
-//! video and turns into RGB on the GPU. A bus thread keeps the status current and wakes the UI.
+//! `playbin` decodes and plays the sound; video frames arrive at an `appsink` as NV12 or 10-bit
+//! P010, the layouts decoders give, and are pushed into a Rune `NativeSurface` with their colours
+//! (HDR's included), which the view draws like any other video, turning them into RGB on the GPU
+//! and tone-mapping HDR to the display. Where the hardware decoder's frame can be handed over as
+//! it is (`VideoToolbox`'s on macOS), it is, without a copy. A bus thread keeps the status current
+//! and wakes the UI.
 //!
 //! Needs `GStreamer` 1.x at runtime with the base, good, bad and libav plugin sets (most distros
 //! ship them as `gstreamer1.0-plugins-*` / `gst-plugins-*` and `gstreamer1.0-libav`).
@@ -13,7 +16,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::prelude::VideoFrameExt as _;
-use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
+use rune::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
 use rune::{NativeSurface, Waker};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +35,8 @@ struct Shared {
     want_playing: AtomicBool,
     stop: AtomicBool,
     waker: Mutex<Option<Waker>>,
+    /// Frames shown without a copy (`push_in_place`), for the tests.
+    in_place: AtomicU64,
 }
 
 impl Shared {
@@ -142,12 +147,67 @@ fn pack_plane(data: &[u8], stride: usize, row: usize, rows: usize) -> Option<Vec
     Some(packed)
 }
 
-/// An NV12 frame for Rune, which takes only even sizes: an odd last row or column is left out.
-/// `None` when the frame is too small or its planes are short.
-fn nv12_frame(
+/// How Rune is to read a frame's colours, from what its caps say: BT.601, BT.709 or BT.2020
+/// YCbCr, the SDR curve or HDR's PQ and HLG, and BT.709 (sRGB) or BT.2020 primaries.
+fn color_info(info: &gst_video::VideoInfo) -> ColorInfo {
+    use gst_video::{VideoColorMatrix as M, VideoColorPrimaries as P, VideoTransferFunction as T};
+    let colorimetry = info.colorimetry();
+    ColorInfo {
+        matrix: match colorimetry.matrix() {
+            // SD video is BT.601, as GStreamer guesses for a stream that doesn't say.
+            M::Bt601 => Matrix::Bt601,
+            M::Bt2020 => Matrix::Bt2020,
+            _ => Matrix::Bt709,
+        },
+        transfer: match colorimetry.transfer() {
+            T::Smpte2084 => Transfer::Pq,
+            T::AribStdB67 => Transfer::Hlg,
+            // BT.2020's 10- and 12-bit SDR curves are BT.709's.
+            _ => Transfer::Bt709,
+        },
+        gamut: if colorimetry.primaries() == P::Bt2020 {
+            ColorGamut::Bt2020
+        } else {
+            ColorGamut::Srgb
+        },
+    }
+}
+
+/// How bright an HDR stream's brightest pixel is meant to be, in nits, for Rune to tone-map it
+/// to the display: its content light level if the caps carry one, else its mastering display's
+/// peak.
+fn peak_nits(caps: &gst::CapsRef) -> Option<f32> {
+    let content = gst_video::VideoContentLightLevel::from_caps(caps)
+        .ok()
+        .map(|l| f32::from(l.max_content_light_level()));
+    // The mastering display's luminance is in 0.0001 cd/m².
+    let mastering = || {
+        gst_video::VideoMasteringDisplayInfo::from_caps(caps)
+            .ok()
+            .map(|m| m.max_display_mastering_luminance() as f32 / 10_000.0)
+    };
+    content
+        .filter(|n| *n > 0.0)
+        .or_else(mastering)
+        .filter(|n| *n > 0.0)
+}
+
+/// A frame's planes copied for Rune, NV12 or 10-bit P010, which it takes only in even sizes: an
+/// odd last row or column is left out. `None` when the frame is too small, its planes are short
+/// or it's in another format.
+fn byte_frame(
     frame: &gst_video::VideoFrameRef<&gst::BufferRef>,
     info: &gst_video::VideoInfo,
+    color: ColorInfo,
 ) -> Option<ByteFrame> {
+    let full_range = info.colorimetry().range() == gst_video::VideoColorRange::Range0_255;
+    let (format, bytes) = match (info.format(), full_range) {
+        (gst_video::VideoFormat::Nv12, false) => (Format::Nv12Video, 1),
+        (gst_video::VideoFormat::Nv12, true) => (Format::Nv12Full, 1),
+        (gst_video::VideoFormat::P01010le, false) => (Format::P010Video, 2),
+        (gst_video::VideoFormat::P01010le, true) => (Format::P010Full, 2),
+        _ => return None,
+    };
     let (w, h) = (info.width() & !1, info.height() & !1);
     if w == 0 || h == 0 {
         return None;
@@ -156,41 +216,112 @@ fn nv12_frame(
     // (VideoToolbox does), and says so in the buffer's video meta.
     let strides = frame.plane_stride();
     let stride = |i: usize| strides.get(i).and_then(|s| usize::try_from(*s).ok());
-    let luma = pack_plane(
-        frame.plane_data(0).ok()?,
-        stride(0)?,
-        w as usize,
-        h as usize,
-    )?;
-    let chroma = pack_plane(
-        frame.plane_data(1).ok()?,
-        stride(1)?,
-        w as usize,
-        h as usize / 2,
-    )?;
-    let colorimetry = info.colorimetry();
-    let full_range = colorimetry.range() == gst_video::VideoColorRange::Range0_255;
+    let row = w as usize * bytes;
+    let luma = pack_plane(frame.plane_data(0).ok()?, stride(0)?, row, h as usize)?;
+    let chroma = pack_plane(frame.plane_data(1).ok()?, stride(1)?, row, h as usize / 2)?;
     Some(ByteFrame {
         width: w,
         height: h,
-        format: if full_range {
-            Format::Nv12Full
-        } else {
-            Format::Nv12Video
-        },
-        color: ColorInfo {
-            // SD video is BT.601, as GStreamer guesses for a stream that doesn't say.
-            matrix: if colorimetry.matrix() == gst_video::VideoColorMatrix::Bt601 {
-                Matrix::Bt601
-            } else {
-                Matrix::Bt709
-            },
-            // As Rune's own video decoders give their frames.
-            transfer: Transfer::Bt709,
-            ..ColorInfo::default()
-        },
+        format,
+        color,
         planes: [luma, chroma],
     })
+}
+
+/// Shows `buffer` without copying it, where the hardware decoder's frame can be handed to Rune
+/// as it is: on macOS, `VideoToolbox`'s (see `gpu_frame`). False when it can't be, so it's copied.
+#[cfg(target_os = "macos")]
+fn push_in_place(
+    surface: &NativeSurface,
+    buffer: &gst::BufferRef,
+    color: ColorInfo,
+    peak: Option<f32>,
+    id: u64,
+) -> bool {
+    use rune::native_surface::macos::PixelBuffer;
+    use rune::native_surface::{GpuFrame, GpuFrameHandle};
+    let Some(pixels) = super::gpu_frame::pixel_buffer(buffer) else {
+        return false;
+    };
+    // An odd-sized frame, or one Rune can't read in place: copied instead.
+    let Ok(pixels) = PixelBuffer::new_with_color(pixels, color) else {
+        return false;
+    };
+    let mut frame = GpuFrame::new(GpuFrameHandle::from(pixels)).with_color(color);
+    if let Some(nits) = peak {
+        frame = frame.with_hdr_peak_nits(nits);
+    }
+    surface.push_gpu_frame(frame, id).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn push_in_place(
+    _surface: &NativeSurface,
+    _buffer: &gst::BufferRef,
+    _color: ColorInfo,
+    _peak: Option<f32>,
+    _id: u64,
+) -> bool {
+    false
+}
+
+/// What the `appsink` takes: NV12, or 10-bit P010 (HDR's), the layouts decoders give, so a
+/// hardware decoder's frames arrive as it made them and can be shown in place. Once the stream's
+/// depth is known (`ten_bit`), only the matching one: see [`prefer_the_streams_depth`].
+fn frame_caps(ten_bit: Option<bool>) -> gst::Caps {
+    let (nv12, p010) = (
+        gst_video::VideoFormat::Nv12,
+        gst_video::VideoFormat::P01010le,
+    );
+    let caps = gst_video::VideoCapsBuilder::new();
+    match ten_bit {
+        None => caps.format_list([nv12, p010]),
+        Some(true) => caps.format(p010),
+        Some(false) => caps.format(nv12),
+    }
+    .build()
+}
+
+/// Whether the coded video `caps` describe is deeper than 8 bits, as parsers say it; `None` when
+/// they don't say.
+fn is_ten_bit(caps: &gst::CapsRef) -> Option<bool> {
+    let s = caps.structure(0)?;
+    if let Ok(bits) = s.get::<u32>("bit-depth-luma") {
+        return Some(bits > 8);
+    }
+    s.get::<&str>("profile")
+        .ok()
+        .filter(|p| p.contains("10"))
+        .map(|_| true)
+}
+
+/// Has `sink` take only the format matching the depth of the video being decoded. A hardware
+/// decoder (`vtdec`, the D3D11 ones) picks from its own list of formats, NV12 first, whatever
+/// the stream: offered both, it would cut 10-bit HDR to 8 bits. So the moment a video decoder
+/// learns what it's decoding, before it chooses its output, `sink` is set to take only P010 for
+/// 10-bit video and only NV12 for 8-bit (both when the stream doesn't say, as software decoders
+/// choose by depth themselves); the `videoconvert` `playbin` puts before it converts whatever
+/// else a decoder gives.
+fn prefer_the_streams_depth(playbin: &gst::Element, sink: &gst_app::AppSink) {
+    let sink = sink.downgrade();
+    playbin.connect("element-setup", false, move |args| {
+        let element = args.get(1).and_then(|a| a.get::<gst::Element>().ok())?;
+        let decodes_video = element.factory().is_some_and(|f| {
+            f.has_type(gst::ElementFactoryType::DECODER | gst::ElementFactoryType::MEDIA_VIDEO)
+        });
+        let pad = element.static_pad("sink").filter(|_| decodes_video)?;
+        let sink = sink.clone();
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(event)) = &info.data
+                && let gst::EventView::Caps(caps) = event.view()
+                && let Some(sink) = sink.upgrade()
+            {
+                sink.set_caps(Some(&frame_caps(is_ten_bit(caps.caps()))));
+            }
+            gst::PadProbeReturn::Ok
+        });
+        None
+    });
 }
 
 /// Seeks `pipeline` to `seconds`, playing on at `rate`. `accurate` lands on that exact time;
@@ -238,6 +369,7 @@ impl GstPlayer {
             want_playing: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             waker: Mutex::new(waker),
+            in_place: AtomicU64::new(0),
         });
         let mut player = Self {
             playbin: None,
@@ -284,13 +416,8 @@ impl GstPlayer {
                 .map_err(|e| e.to_string())?;
             playbin.set_property("video-sink", &fake);
         } else {
-            // NV12 in BT.709 or BT.601, the colours Rune reads: anything else (BT.2020) is
-            // converted by the `videoconvert` `playbin` puts before the sink.
-            let caps: gst::Caps = "video/x-raw, format=NV12, colorimetry={ bt709, bt601 }"
-                .parse()
-                .map_err(|_| "Couldn't describe the video frames".to_owned())?;
             let sink = gst_app::AppSink::builder()
-                .caps(&caps)
+                .caps(&frame_caps(None))
                 .max_buffers(2)
                 .drop(true)
                 .build();
@@ -306,16 +433,24 @@ impl GstPlayer {
                         };
                         let info = gst_video::VideoInfo::from_caps(caps)
                             .map_err(|_| gst::FlowError::Error)?;
-                        let frame =
-                            gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
-                                .map_err(|_| gst::FlowError::Error)?;
                         let (w, h) = (info.width(), info.height());
-                        let pushed = nv12_frame(&frame, &info).ok_or(gst::FlowError::Error)?;
+                        let color = color_info(&info);
+                        let peak = peak_nits(caps);
                         let id = frame_id.fetch_add(1, Ordering::Relaxed);
-                        crate::util::best_effort(
-                            "showing a video frame",
-                            surface.push_bytes(pushed, id),
-                        );
+                        if push_in_place(&surface, buffer, color, peak, id) {
+                            shared.in_place.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let frame =
+                                gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+                                    .map_err(|_| gst::FlowError::Error)?;
+                            let bytes =
+                                byte_frame(&frame, &info, color).ok_or(gst::FlowError::Error)?;
+                            let pushed = match peak {
+                                Some(nits) => surface.push_bytes_with_peak_nits(bytes, id, nits),
+                                None => surface.push_bytes(bytes, id),
+                            };
+                            crate::util::best_effort("showing a video frame", pushed);
+                        }
                         let mut size = lock(&shared.size);
                         if *size != Some((w, h)) {
                             *size = Some((w, h));
@@ -327,6 +462,7 @@ impl GstPlayer {
                     .build(),
             );
             playbin.set_property("video-sink", &sink);
+            prefer_the_streams_depth(&playbin, &sink);
         }
 
         let bus = playbin.bus().ok_or("GStreamer pipeline has no bus")?;
@@ -544,7 +680,8 @@ fn bus_loop(bus: &gst::Bus, playbin: &gst::glib::WeakRef<gst::Element>, shared: 
 #[cfg(test)]
 mod tests {
     use super::{
-        Format, GstPlayer, Playback, Source, Status, gst, gst_video, nv12_frame, pack_plane,
+        ColorGamut, ColorInfo, Format, GstPlayer, Matrix, Playback, Source, Status, Transfer,
+        byte_frame, color_info, frame_caps, gst, gst_video, is_ten_bit, pack_plane, peak_nits,
     };
     use gstreamer::prelude::*;
     use std::time::{Duration, Instant};
@@ -706,7 +843,7 @@ mod tests {
         )
         .unwrap();
         let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(&buffer, &info).unwrap();
-        let packed = nv12_frame(&frame, &info).unwrap();
+        let packed = byte_frame(&frame, &info, ColorInfo::default()).unwrap();
         assert_eq!(
             packed.planes[0],
             [1, 1, 1, 1, 2, 2, 2, 2],
@@ -753,6 +890,11 @@ mod tests {
     /// is set as a property, not written into the description, where Windows' `\` would be read
     /// as escapes.
     fn write(description: &str, path: &std::path::Path) {
+        assert!(try_write(description, path), "ran {description}");
+    }
+
+    /// [`write`], saying whether it worked, for media not every machine can encode.
+    fn try_write(description: &str, path: &std::path::Path) -> bool {
         let description = format!("{description} ! filesink name=out");
         let pipeline = gst::parse::launch(&description)
             .unwrap()
@@ -762,17 +904,17 @@ mod tests {
             .by_name("out")
             .unwrap()
             .set_property("location", path.to_str().unwrap());
-        pipeline.set_state(gst::State::Playing).unwrap();
+        if pipeline.set_state(gst::State::Playing).is_err() {
+            crate::util::best_effort("stopping", pipeline.set_state(gst::State::Null));
+            return false;
+        }
         let bus = pipeline.bus().unwrap();
         let done = bus.timed_pop_filtered(
             gst::ClockTime::from_seconds(30),
             &[gst::MessageType::Eos, gst::MessageType::Error],
         );
         pipeline.set_state(gst::State::Null).unwrap();
-        assert!(
-            done.is_some_and(|m| m.type_() == gst::MessageType::Eos),
-            "ran {description}"
-        );
+        done.is_some_and(|m| m.type_() == gst::MessageType::Eos)
     }
 
     fn wait_for(player: &GstPlayer, status: &Status) {
@@ -852,8 +994,9 @@ mod tests {
         );
     }
 
-    /// Plays a video of an odd size: its frames reach the surface as NV12, a row and a column
-    /// short, as Rune takes only even sizes. Needs `GStreamer`'s base and good plugins; skipped
+    /// Plays 8-bit video of an odd size: its frames reach the surface as NV12 (not 10-bit P010,
+    /// which would double what's copied for nothing), a row and a column short, as Rune takes
+    /// only even sizes. Needs `GStreamer`'s base and good plugins; skipped
     /// without them.
     #[test]
     fn video_frames_reach_the_surface_as_nv12() {
@@ -863,7 +1006,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("odd.mkv");
         write(
-            "videotestsrc num-buffers=5 ! video/x-raw,width=321,height=241,framerate=30/1 \
+            "videotestsrc num-buffers=5 ! video/x-raw,format=I420,width=321,height=241,framerate=30/1 \
              ! matroskamux",
             &file,
         );
@@ -883,6 +1026,187 @@ mod tests {
             matches!(frame.format, Format::Nv12Video | Format::Nv12Full),
             "NV12, not {:?}",
             frame.format
+        );
+    }
+
+    fn info(caps: &str) -> gst_video::VideoInfo {
+        gst::init().unwrap();
+        gst_video::VideoInfo::from_caps(&caps.parse::<gst::Caps>().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn colours_come_from_the_caps() {
+        let caps = "video/x-raw,format=P010_10LE,width=64,height=64,framerate=30/1";
+        let pq = color_info(&info(&format!("{caps},colorimetry=bt2100-pq")));
+        assert_eq!(
+            (pq.matrix, pq.transfer, pq.gamut),
+            (Matrix::Bt2020, Transfer::Pq, ColorGamut::Bt2020),
+            "HDR10"
+        );
+        let hlg = color_info(&info(&format!("{caps},colorimetry=bt2100-hlg")));
+        assert_eq!(hlg.transfer, Transfer::Hlg, "HLG");
+        let hd = color_info(&info(&format!("{caps},colorimetry=bt709")));
+        assert_eq!(
+            (hd.matrix, hd.transfer, hd.gamut),
+            (Matrix::Bt709, Transfer::Bt709, ColorGamut::Srgb),
+            "SDR HD"
+        );
+        let sd = color_info(&info(&format!("{caps},colorimetry=bt601")));
+        assert_eq!(sd.matrix, Matrix::Bt601, "SD");
+    }
+
+    #[test]
+    fn the_peak_is_the_content_light_level_else_the_mastering_displays() {
+        gst::init().unwrap();
+        let caps = |extra: &str| format!("video/x-raw{extra}").parse::<gst::Caps>().unwrap();
+        // Primaries and white point, then the peak and floor in 0.0001 cd/m².
+        let mastering = ",mastering-display-info=(string)35400:14600:8500:39850:6550:2300:15635:16450:40000000:50";
+        assert_eq!(
+            peak_nits(&caps(&format!(
+                ",content-light-level=(string)1000:400{mastering}"
+            ))),
+            Some(1000.0),
+            "MaxCLL first"
+        );
+        assert_eq!(peak_nits(&caps(mastering)), Some(4000.0), "the display's");
+        assert_eq!(peak_nits(&caps("")), None, "SDR says nothing");
+    }
+
+    #[test]
+    fn the_sink_takes_the_streams_depth_once_known() {
+        gst::init().unwrap();
+        let caps = |c: &str| c.parse::<gst::Caps>().unwrap();
+        assert_eq!(
+            is_ten_bit(&caps("video/x-h265,bit-depth-luma=(uint)10")),
+            Some(true)
+        );
+        assert_eq!(
+            is_ten_bit(&caps("video/x-h264,profile=high-10")),
+            Some(true)
+        );
+        assert_eq!(
+            is_ten_bit(&caps("video/x-h264,bit-depth-luma=(uint)8,profile=high")),
+            Some(false)
+        );
+        assert_eq!(is_ten_bit(&caps("video/x-ffv")), None, "unsaid");
+        let formats = |ten_bit| {
+            let caps = frame_caps(ten_bit);
+            let s = caps.structure(0).unwrap();
+            s.get::<gst::List>("format").map_or_else(
+                |_| vec![s.get::<String>("format").unwrap()],
+                |l| l.iter().map(|v| v.get::<String>().unwrap()).collect(),
+            )
+        };
+        assert_eq!(formats(None), ["NV12", "P010_10LE"], "either, at first");
+        assert_eq!(formats(Some(true)), ["P010_10LE"]);
+        assert_eq!(formats(Some(false)), ["NV12"]);
+    }
+
+    /// Plays 10-bit HDR10 video: its frames reach the surface as P010, read as PQ and BT.2020.
+    /// Needs `FFmpeg`'s FFV1 codec (gst-libav) besides the base and good plugins; skipped without.
+    #[test]
+    fn hdr_reaches_the_surface_as_10_bit_with_its_colours() {
+        if !have(&[
+            "playbin",
+            "videotestsrc",
+            "matroskamux",
+            "avenc_ffv1",
+            "avdec_ffv1",
+        ]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hdr10.mkv");
+        write(
+            "videotestsrc num-buffers=5 ! video/x-raw,width=320,height=240,framerate=30/1 \
+             ! videoconvert ! video/x-raw,format=I420_10LE,colorimetry=bt2100-pq \
+             ! avenc_ffv1 ! matroskamux",
+            &file,
+        );
+        let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
+        wait_until("a frame", || player.surface().latest().is_some());
+        let frame = player.surface().latest().unwrap();
+        assert!(
+            matches!(frame.format, Format::P010Video | Format::P010Full),
+            "P010, not {:?}",
+            frame.format
+        );
+        assert_eq!(
+            (frame.color.matrix, frame.color.transfer, frame.color.gamut),
+            (Matrix::Bt2020, Transfer::Pq, ColorGamut::Bt2020)
+        );
+    }
+
+    /// Plays H.264 decoded by `VideoToolbox`: its frames reach the surface as the decoder made
+    /// them, without a copy. Needs `vtdec` (gst-plugins-bad's applemedia) and an H.264 encoder;
+    /// skipped without.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hardware_decoded_frames_are_shown_without_a_copy() {
+        if !have(&["playbin", "videotestsrc", "matroskamux", "x264enc", "vtdec"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("h264.mkv");
+        write(
+            "videotestsrc num-buffers=10 ! video/x-raw,width=320,height=240,framerate=30/1 \
+             ! x264enc ! h264parse ! matroskamux",
+            &file,
+        );
+        let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
+        wait_until("a frame", || player.surface().latest().is_some());
+        let in_place = player
+            .shared
+            .in_place
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(in_place > 0, "no frame was shown in place");
+        let frame = player.surface().latest().unwrap();
+        assert_eq!(frame.size, [320, 240]);
+    }
+
+    /// Plays HDR10 HEVC decoded by `VideoToolbox`: 10-bit frames, read as PQ and BT.2020, shown
+    /// without a copy. Needs `vtdec` and `vtenc_h265`; skipped without them, or where
+    /// `VideoToolbox` can't encode 10-bit HEVC.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hardware_decoded_hdr_is_shown_without_a_copy() {
+        if !have(&[
+            "playbin",
+            "videotestsrc",
+            "matroskamux",
+            "vtenc_h265",
+            "vtdec",
+        ]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hdr10.mkv");
+        let encoded = try_write(
+            "videotestsrc num-buffers=10 ! video/x-raw,width=320,height=240,framerate=30/1 \
+             ! videoconvert ! video/x-raw,format=P010_10LE,colorimetry=bt2100-pq \
+             ! vtenc_h265 ! video/x-h265,profile=main-10 ! h265parse ! matroskamux",
+            &file,
+        );
+        if !encoded {
+            eprintln!("skipped: VideoToolbox can't encode 10-bit HEVC here");
+            return;
+        }
+        let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
+        wait_until("a frame", || player.surface().latest().is_some());
+        let in_place = player
+            .shared
+            .in_place
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(in_place > 0, "no frame was shown in place");
+        let frame = player.surface().latest().unwrap();
+        assert!(
+            matches!(frame.format, Format::P010Video | Format::P010Full),
+            "10-bit, not {:?}",
+            frame.format
+        );
+        assert_eq!(
+            (frame.color.matrix, frame.color.transfer, frame.color.gamut),
+            (Matrix::Bt2020, Transfer::Pq, ColorGamut::Bt2020)
         );
     }
 

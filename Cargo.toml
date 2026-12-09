@@ -20,10 +20,10 @@ gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 
 [dependencies]
 # `native-file-dialog`: the folder picker for where downloads go.
-rune = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126", features = ["native-file-dialog"] }
 # The window titlebar band (`shell::WindowTitlebar`), clear of the window's own controls, and
 # `markdown` for release notes.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a", default-features = false, features = ["markdown"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126", default-features = false, features = ["markdown"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
@@ -43,7 +43,8 @@ rusqlite_migration = "2.9.0"
 # Optional off Linux: the `gstreamer` feature. Linux always has them (below).
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
-gstreamer-video = { version = "0.25", optional = true }
+# v1_18: HDR video's PQ and HLG curves and its light-level caps (GStreamer 1.18, from 2020).
+gstreamer-video = { version = "0.25", optional = true, features = ["v1_18"] }
 
 # Rune's player has no Linux backend, so Linux decodes with GStreamer and pushes frames into a
 # Rune `NativeSurface` (see src/player/gst.rs).
@@ -53,7 +54,13 @@ tar = { version = "0.4", default-features = false }
 flate2 = "1"
 gstreamer = "0.25"
 gstreamer-app = "0.25"
-gstreamer-video = "0.25"
+gstreamer-video = { version = "0.25", features = ["v1_18"] }
+
+# The CoreVideo pixel buffers VideoToolbox decodes into, handed to Rune without a copy
+# (src/player/gpu_frame.rs); the versions Rune uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 
 [target.'cfg(windows)'.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -64,21 +71,23 @@ tempfile = "3"
 # Cargo does not inherit Rune's patches, so they are repeated here at the same rev.
 # When bumping the rev, re-read Rune's root Cargo.toml for the current list.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "45973e8f30e7179e34e07ff9629707abcf543126" }
 
 # Lints are strict: every Clippy group meant for general use is an error, plus the `restriction`
 # lints that fit this app. (Clippy advises against enabling `restriction` wholesale; several of its
 # lints contradict each other.) Allows below say why each is off.
 [lints.rust]
-unsafe_code = "forbid"
+# Denied, not forbidden, so that one module can allow it: src/player/gpu_frame.rs, which hands
+# hardware-decoded frames from GStreamer to Rune without copying them. Nothing else may.
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unused_qualifications = "warn"
 rust_2018_idioms = { level = "deny", priority = -1 }
