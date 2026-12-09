@@ -1,10 +1,11 @@
 //! Replacing every file of a Windows install, the app and the `GStreamer` it carries, with a
 //! release's. Windows won't overwrite a file that's in use, such as a loaded DLL or the running
 //! executable, but will rename it: each old file is moved aside, under a name ending in [`OLD`],
-//! and the new one put in its place. Files the release no longer has in the folders it owns
-//! (`lib`, `libexec`: `GStreamer`'s plugins and helpers) are moved aside too, so a plugin it
-//! dropped isn't loaded by the new `GStreamer`. The aside files go once nothing uses them, at the
-//! next start ([`clean_up`]).
+//! and the new one put in its place. Each release lists the files it puts there ([`MANIFEST`]);
+//! the ones the installed release listed and the new one doesn't are moved aside too, so a
+//! plugin it dropped isn't loaded by the new `GStreamer`. Nothing else is touched: the folder
+//! may hold other things. The aside files go once nothing uses them, at the next start
+//! ([`clean_up`]).
 
 use std::path::{Path, PathBuf};
 
@@ -15,15 +16,21 @@ pub const OLD: &str = ".jellocal-old";
 /// What a new file, written but not yet in place, ends in.
 const NEW: &str = ".jellocal-new";
 
-/// The folders below the app's that the release fills and owns entirely: where it keeps the
-/// `GStreamer` plugins, GIO modules and plugin scanner. [`clean_up`] looks in them too.
+/// The folders below the app's that the release fills: where it keeps the `GStreamer` plugins,
+/// GIO modules and plugin scanner. [`clean_up`] looks in them too.
 const KEPT_IN: &[&str] = &["lib", "libexec"];
+
+/// The list of the files a release puts in the app's folder, one path per line relative to it,
+/// shipped in its archive (scripts/package.sh writes it).
+pub const MANIFEST: &str = "jellocal-files.txt";
 
 /// Puts `files` (paths relative to `dir`, the folder holding the running executable, with their
 /// contents) in place. `exe`, among them, replaces `running`, the running executable (whatever
 /// it's called), last. Every file is written before any is replaced, and the replaced ones are
 /// put back if one can't be.
 pub fn install(dir: &Path, files: &[(PathBuf, Vec<u8>)], exe: &Path, running: &Path) -> Result<()> {
+    // Read before the new release's list replaces it.
+    let previous = previous_files(dir);
     let mut staged = Vec::new();
     let written = files.iter().try_for_each(|(rel, data)| {
         let new = with_suffix(&dir.join(rel), NEW);
@@ -63,8 +70,8 @@ pub fn install(dir: &Path, files: &[(PathBuf, Vec<u8>)], exe: &Path, running: &P
             exe.display()
         )));
     };
-    let shipped: Vec<PathBuf> = files.iter().map(|(rel, _)| dir.join(rel)).collect();
-    if let Err(e) = retire(dir, &shipped, &mut swapped) {
+    let shipped: Vec<&Path> = files.iter().map(|(rel, _)| rel.as_path()).collect();
+    if let Err(e) = retire(dir, &previous, &shipped, &mut swapped) {
         undo(&swapped);
         remove_all(std::iter::once(new_exe));
         return Err(e);
@@ -83,36 +90,43 @@ pub fn install(dir: &Path, files: &[(PathBuf, Vec<u8>)], exe: &Path, running: &P
     Ok(())
 }
 
-/// Moves aside the files in the folders the release owns ([`KEPT_IN`]) that it no longer ships,
-/// recording each in `swapped` so they can be put back.
-fn retire(
-    dir: &Path,
-    shipped: &[PathBuf],
-    swapped: &mut Vec<(PathBuf, Option<PathBuf>)>,
-) -> Result<()> {
-    let mut folders: Vec<PathBuf> = KEPT_IN.iter().map(|f| dir.join(f)).collect();
-    while let Some(folder) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                folders.push(path);
-            } else if !shipped.contains(&path) && !is_aside(&path) && !is_staged(&path) {
-                let aside = free_aside(&path);
-                std::fs::rename(&path, &aside).map_err(|e| Error::not_writable(&path, e))?;
-                swapped.push((path, Some(aside)));
-            }
-        }
-    }
-    Ok(())
+/// The files the installed release listed in its [`MANIFEST`], as paths below the app's folder;
+/// none without one (a release from before it, or a folder it never filled), so nothing is
+/// retired. Paths that would leave the folder are ignored.
+fn previous_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(listed) = std::fs::read_to_string(dir.join(MANIFEST)) else {
+        return Vec::new();
+    };
+    listed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| {
+            p.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
+        .collect()
 }
 
-fn is_staged(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(NEW))
+/// Moves aside the files the installed release listed (`previous`) that the new one doesn't
+/// ship, recording each in `swapped` so they can be put back.
+fn retire(
+    dir: &Path,
+    previous: &[PathBuf],
+    shipped: &[&Path],
+    swapped: &mut Vec<(PathBuf, Option<PathBuf>)>,
+) -> Result<()> {
+    for rel in previous {
+        let path = dir.join(rel);
+        if shipped.contains(&rel.as_path()) || !path.is_file() {
+            continue;
+        }
+        let aside = free_aside(&path);
+        std::fs::rename(&path, &aside).map_err(|e| Error::not_writable(&path, e))?;
+        swapped.push((path, Some(aside)));
+    }
+    Ok(())
 }
 
 /// Moves `target` aside, if it's there, and `new` into its place. The aside file, if any.
@@ -267,17 +281,25 @@ mod tests {
     }
 
     #[test]
-    fn plugins_a_release_dropped_are_retired_and_put_back_on_failure() {
+    fn files_the_last_release_listed_are_retired_and_put_back_on_failure() {
         let dir = temp("folder-retire");
         let plugins = dir.join("lib/gstreamer-1.0");
+        let other = dir.join("lib/other-app");
         std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
         std::fs::write(dir.join("app.exe"), "old app").unwrap();
         std::fs::write(plugins.join("kept.dll"), "old").unwrap();
         std::fs::write(plugins.join("dropped.dll"), "old").unwrap();
-        std::fs::write(dir.join("mine.dll"), "the user's").unwrap();
+        std::fs::write(other.join("config.toml"), "another app's").unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            "app.exe\nlib/gstreamer-1.0/kept.dll\nlib/gstreamer-1.0/dropped.dll\n../outside\n",
+        )
+        .unwrap();
         let new = files(&[
             ("app.exe", "new app"),
             ("lib/gstreamer-1.0/kept.dll", "new"),
+            (MANIFEST, "app.exe\nlib/gstreamer-1.0/kept.dll\n"),
         ]);
         let failed = install(&dir, &new, Path::new("app.exe"), &dir.join("gone/app.exe"));
         assert!(failed.is_err());
@@ -288,12 +310,32 @@ mod tests {
         );
         install(&dir, &new, Path::new("app.exe"), &dir.join("app.exe")).unwrap();
         assert_eq!(read(&dir, "lib/gstreamer-1.0/kept.dll"), "new");
-        assert!(!plugins.join("dropped.dll").exists(), "retired");
-        assert_eq!(
-            read(&dir, "mine.dll"),
-            "the user's",
-            "outside lib, left alone"
+        assert!(
+            !plugins.join("dropped.dll").exists(),
+            "listed last time: retired"
         );
+        assert_eq!(
+            read(&dir, "lib/other-app/config.toml"),
+            "another app's",
+            "never listed: left alone"
+        );
+        assert_eq!(
+            read(&dir, MANIFEST),
+            "app.exe\nlib/gstreamer-1.0/kept.dll\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_a_list_nothing_is_retired() {
+        let dir = temp("folder-nolist");
+        let plugins = dir.join("lib/gstreamer-1.0");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(dir.join("app.exe"), "old app").unwrap();
+        std::fs::write(plugins.join("unknown.dll"), "old").unwrap();
+        let new = files(&[("app.exe", "new app")]);
+        install(&dir, &new, Path::new("app.exe"), &dir.join("app.exe")).unwrap();
+        assert_eq!(read(&dir, "lib/gstreamer-1.0/unknown.dll"), "old");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

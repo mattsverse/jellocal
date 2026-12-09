@@ -32,6 +32,11 @@ case "$target" in
       python scripts/gstreamer.py bundle --root "$GSTREAMER_ROOT" --dest "$staging" \
         --binary "$staging/jellocal.exe"
     fi
+    # The files this release puts in the app's folder, so the next update retires only what it
+    # dropped (src/updates/install/folder.rs). Not the docs, which updates leave alone.
+    (cd "$staging" && find . -type f ! -path ./README.md ! -path ./LICENSE | sed 's|^\./||' |
+      LC_ALL=C sort > "$staging.files")
+    mv "$staging.files" "$staging/jellocal-files.txt"
     rm -f "dist/$name.zip"
     (cd "$staging/.." && pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '../../dist/$name.zip'")
     echo "Ready: dist/$name.zip"
