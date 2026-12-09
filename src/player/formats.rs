@@ -64,6 +64,15 @@ const VIDEO: &[(&str, &str)] = &[
         "video/x-wmv, wmvversion=(int)3, format=(string)WMV3",
     ),
     ("theora", "video/x-theora"),
+    ("mjpeg", "image/jpeg"),
+];
+
+/// Video codecs with a 10-bit variant some decoders refuse (`openh264dec` takes no High 10), with
+/// the caps of that variant. A codec whose decoders all refuse it is listed 8-bit only.
+const TEN_BIT: &[(&str, &str)] = &[
+    ("h264", "video/x-h264, profile=(string)high-10"),
+    ("hevc", "video/x-h265, profile=(string)main-10"),
+    ("vp9", "video/x-vp9, profile=(string)2"),
 ];
 
 /// Audio codecs, with the caps a decoder for them takes.
@@ -97,6 +106,8 @@ pub struct Formats {
     pub containers: Vec<&'static str>,
     pub video: Vec<&'static str>,
     pub audio: Vec<&'static str>,
+    /// Of `video`, the codecs no installed decoder takes in 10 bits.
+    pub eight_bit_only: Vec<&'static str>,
 }
 
 /// What this machine's plugins play, looked up once. Empty when `GStreamer` isn't available.
@@ -142,10 +153,17 @@ fn detect(opens: impl Fn(&str) -> bool, decodes: impl Fn(&str) -> bool) -> Forma
     };
     let mut audio = pick(AUDIO, &decodes);
     audio.extend_from_slice(PCM);
+    let video = pick(VIDEO, &decodes);
+    let eight_bit_only = TEN_BIT
+        .iter()
+        .filter(|(name, caps)| video.contains(name) && !decodes(caps))
+        .map(|(name, _)| *name)
+        .collect();
     Formats {
         containers: pick(CONTAINERS, &opens),
-        video: pick(VIDEO, &decodes),
+        video,
         audio,
+        eight_bit_only,
     }
 }
 
@@ -164,6 +182,14 @@ mod tests {
         assert_eq!(formats.audio.first(), Some(&"opus"), "Opus decodes");
         assert!(formats.audio.contains(&"pcm_s16le"), "PCM needs no decoder");
         assert!(!formats.audio.contains(&"aac"), "no AAC decoder");
+        assert_eq!(formats.eight_bit_only, ["h264"], "no High 10 decoder");
+    }
+
+    #[test]
+    fn a_decoder_taking_10_bit_lifts_the_8_bit_limit() {
+        let formats = detect(|_| true, |caps| caps.starts_with("video/x-h264"));
+        assert!(formats.video.contains(&"h264"));
+        assert!(formats.eight_bit_only.is_empty(), "{formats:?}");
     }
 
     #[test]

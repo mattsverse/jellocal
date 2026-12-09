@@ -12,21 +12,33 @@
 //! tracks itself.
 
 #[cfg(gst_player)]
-use crate::player::formats::{self, Formats};
+use crate::player::formats::Formats;
 use serde_json::{Value, json};
 
-/// Containers this platform's player opens from a local file or a progressive HTTP stream.
+/// What the installed `GStreamer` plugins play.
 #[cfg(all(gst_player, not(test)))]
-pub fn local_containers() -> &'static [&'static str] {
-    &formats::installed().containers
+fn installed() -> &'static Formats {
+    crate::player::formats::installed()
 }
 
-/// Tests get the same containers whatever plugins the machine has (CI's Linux job has none).
+/// Tests get the same formats whatever plugins the machine has (CI's Linux job has none).
 #[cfg(all(gst_player, test))]
-pub const fn local_containers() -> &'static [&'static str] {
-    &[
-        "mkv", "webm", "mp4", "m4v", "mov", "m4a", "mp3", "aac", "flac", "ogg", "wav",
-    ]
+fn installed() -> &'static Formats {
+    static FORMATS: std::sync::OnceLock<Formats> = std::sync::OnceLock::new();
+    FORMATS.get_or_init(|| Formats {
+        containers: vec![
+            "mkv", "webm", "mp4", "m4v", "mov", "m4a", "mp3", "aac", "flac", "ogg", "wav",
+        ],
+        video: vec!["h264", "hevc", "vp9", "av1"],
+        audio: vec!["aac", "mp3", "flac", "opus", "vorbis", "ac3", "eac3"],
+        eight_bit_only: vec![],
+    })
+}
+
+/// Containers this platform's player opens from a local file or a progressive HTTP stream.
+#[cfg(gst_player)]
+pub fn local_containers() -> &'static [&'static str] {
+    &installed().containers
 }
 
 /// Containers this platform's player opens from a local file or a progressive HTTP stream.
@@ -44,14 +56,103 @@ pub const fn local_containers() -> &'static [&'static str] {
     }
 }
 
-/// The container a transcoded *file* (an offline download Jellyfin has to convert) is written in.
-pub const fn download_transcode_container() -> &'static str {
-    if cfg!(target_os = "macos") && !cfg!(gst_player) {
-        "mp4"
-    } else {
-        "mkv"
+/// What the server converts a file into when this player can't open it as it is (a stream or a
+/// download): formats the server writes and this player reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversion {
+    /// The container of a converted video.
+    pub container: &'static str,
+    /// The codecs a converted video may have, the preferred first; the server copies the
+    /// original's when it's one of them.
+    pub video: Vec<&'static str>,
+    /// The codec of a converted video's sound.
+    pub audio: &'static str,
+    /// The container and codec of converted music, if there's one this player reads.
+    pub music: Option<(&'static str, &'static str)>,
+}
+
+/// Containers the server writes a progressive stream in, the preferred first.
+#[cfg(gst_player)]
+const CONVERTED_CONTAINERS: &[&str] = &["mkv", "mp4", "ts"];
+/// Video codecs the server encodes, the most widely decoded first.
+#[cfg(gst_player)]
+const CONVERTED_VIDEO: &[&str] = &["h264", "hevc", "av1"];
+/// Audio codecs the server encodes for video, the preferred first.
+#[cfg(gst_player)]
+const CONVERTED_AUDIO: &[&str] = &["aac", "opus", "ac3", "mp3", "flac"];
+/// Music conversions the server makes, as (container, codec), the preferred first.
+#[cfg(gst_player)]
+const CONVERTED_MUSIC: &[(&str, &str)] = &[
+    ("mp3", "mp3"),
+    ("aac", "aac"),
+    ("flac", "flac"),
+    ("ogg", "opus"),
+];
+
+/// What the server converts to, for this player; `None` when nothing it writes can be played
+/// here (with `GStreamer`, no plugin for any of it), so a file that can't play as it is doesn't.
+#[cfg_attr(
+    not(gst_player),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Rune's player always plays a conversion; GStreamer's may play none"
+    )
+)]
+pub fn conversion() -> Option<Conversion> {
+    #[cfg(gst_player)]
+    {
+        conversion_for(installed())
+    }
+    #[cfg(not(gst_player))]
+    {
+        Some(Conversion {
+            container: if cfg!(target_os = "macos") {
+                "mp4"
+            } else {
+                "mkv"
+            },
+            video: vec!["h264", "hevc"],
+            audio: "aac",
+            music: Some(("mp3", "mp3")),
+        })
     }
 }
+
+/// The conversion the installed `formats` play: the first container, codecs and music format
+/// of the server's that a plugin reads.
+#[cfg(gst_player)]
+fn conversion_for(formats: &Formats) -> Option<Conversion> {
+    let has = |list: &[&str], name: &str| list.contains(&name);
+    let container = *CONVERTED_CONTAINERS
+        .iter()
+        .find(|c| has(&formats.containers, c))?;
+    let video: Vec<&'static str> = CONVERTED_VIDEO
+        .iter()
+        .copied()
+        .filter(|v| has(&formats.video, v))
+        .collect();
+    let audio = *CONVERTED_AUDIO.iter().find(|a| has(&formats.audio, a))?;
+    let music = CONVERTED_MUSIC
+        .iter()
+        .copied()
+        .find(|(c, a)| has(&formats.containers, c) && has(&formats.audio, a));
+    (!video.is_empty()).then_some(Conversion {
+        container,
+        video,
+        audio,
+        music,
+    })
+}
+
+/// The video ranges (Jellyfin's `VideoRangeType`) this player shows as they are; `None` for any.
+/// Frames reach Rune as 8-bit BT.601/709, so HDR would show washed out: it's converted, which
+/// tone-maps it when the server has tone mapping on. A Dolby Vision file with an SDR base layer
+/// plays as SDR.
+pub const PLAYABLE_RANGES: Option<&[&str]> = if cfg!(gst_player) {
+    Some(&["SDR", "DOVIWithSDR"])
+} else {
+    None
+};
 
 /// The extension to use for a source in `container` (which may list several): the first of this
 /// platform's containers it names, so `"mov,mp4,m4a"` saves as `.mp4`.
@@ -80,18 +181,31 @@ fn container_is_local_in(ours: &[&str], container: &str) -> bool {
         .any(|c| ours.contains(&c.to_ascii_lowercase().as_str()))
 }
 
-/// A progressive H.264/AAC Matroska stream of up to `channels` audio channels, for players that
-/// open MKV over HTTP.
-fn mkv_transcode(channels: u8) -> Value {
+/// A progressive stream converted as `conversion` says, with up to `channels` audio channels, for
+/// players that open it over HTTP.
+fn progressive_transcode(conversion: &Conversion, channels: u8) -> Value {
     json!({
-        "Container": "mkv",
+        "Container": conversion.container,
         "Type": "Video",
         "Protocol": "http",
-        "VideoCodec": "h264",
-        "AudioCodec": "aac",
+        "VideoCodec": conversion.video.join(","),
+        "AudioCodec": conversion.audio,
         "Context": "Streaming",
         "MaxAudioChannels": channels.to_string(),
     })
+}
+
+/// Converted music, if this player reads any the server makes.
+fn music_transcode(conversion: Option<&Conversion>) -> Option<Value> {
+    let (container, codec) = conversion?.music?;
+    Some(json!({
+        "Container": container,
+        "Type": "Audio",
+        "Protocol": "http",
+        "AudioCodec": codec,
+        "Context": "Streaming",
+        "MaxAudioChannels": "2",
+    }))
 }
 
 /// Whether this platform's player switches between the audio tracks within a file.
@@ -117,7 +231,7 @@ fn subtitle_profiles() -> Value {
 pub fn device_profile() -> Value {
     #[cfg(gst_player)]
     {
-        gstreamer_profile(formats::installed())
+        gstreamer_profile(installed())
     }
     #[cfg(not(gst_player))]
     {
@@ -125,33 +239,22 @@ pub fn device_profile() -> Value {
     }
 }
 
-/// The profile around this player's direct play, video transcode and codec conditions.
-fn profile(direct: &[Value], transcode: &Value, codecs: &[Value]) -> Value {
+/// The profile around this player's direct play, conversions and codec conditions.
+fn profile(direct: &[Value], transcodes: &[Value], codecs: &[Value]) -> Value {
     json!({
         "Name": "Jellocal",
         "MaxStreamingBitrate": 120_000_000,
         "MaxStaticBitrate": 120_000_000,
         "DirectPlayProfiles": direct,
-        "TranscodingProfiles": [
-            transcode,
-            {
-                "Container": "mp3",
-                "Type": "Audio",
-                "Protocol": "http",
-                "AudioCodec": "mp3",
-                "Context": "Streaming",
-                "MaxAudioChannels": "2",
-            },
-        ],
+        "TranscodingProfiles": transcodes,
         "ContainerProfiles": [],
         "CodecProfiles": codecs,
         "SubtitleProfiles": subtitle_profiles(),
     })
 }
 
-/// `GStreamer`: what its plugins handle, and only SDR video, since frames reach Rune as 8-bit
-/// BT.601/709 and HDR would show washed out. HDR is converted, which tone-maps it when the
-/// server has tone mapping on. A Dolby Vision file with an SDR base layer plays as SDR.
+/// `GStreamer`: what its plugins handle (and only the ranges in [`PLAYABLE_RANGES`]), converted
+/// into what they handle otherwise.
 #[cfg(gst_player)]
 fn gstreamer_profile(formats: &Formats) -> Value {
     let containers = formats.containers.join(",");
@@ -169,18 +272,37 @@ fn gstreamer_profile(formats: &Formats) -> Value {
     if !formats.containers.is_empty() {
         direct.push(json!({"Container": containers, "Type": "Audio", "AudioCodec": audio}));
     }
-    let sdr_only = json!({
+    let mut codecs = vec![json!({
         "Type": "Video",
         "Conditions": [{
             "Condition": "EqualsAny",
             "Property": "VideoRangeType",
-            "Value": "SDR|DOVIWithSDR",
+            "Value": PLAYABLE_RANGES.unwrap_or_default().join("|"),
             // A server too old to know the range lets the video play as it is.
             "IsRequired": false,
         }],
-    });
+    })];
+    // A codec whose installed decoders take only 8 bits: a 10-bit file of it is converted.
+    codecs.extend(formats.eight_bit_only.iter().map(|codec| {
+        json!({
+            "Type": "Video",
+            "Codec": codec,
+            "Conditions": [{
+                "Condition": "LessThanEqual",
+                "Property": "VideoBitDepth",
+                "Value": "8",
+                "IsRequired": false,
+            }],
+        })
+    }));
+    let conversion = conversion_for(formats);
     // GStreamer downmixes to the output device itself, so a conversion keeps 5.1.
-    profile(&direct, &mkv_transcode(6), &[sdr_only])
+    let transcodes: Vec<Value> = conversion
+        .iter()
+        .map(|c| progressive_transcode(c, 6))
+        .chain(music_transcode(conversion.as_ref()))
+        .collect();
+    profile(&direct, &transcodes, &codecs)
 }
 
 /// Rune's `Player`: what `AVFoundation` or Media Foundation plays.
@@ -216,7 +338,7 @@ fn rune_profile() -> Value {
                 "AudioCodec": "aac,ac3,eac3,mp3,flac",
             }),
             "aac,mp3,flac,wma",
-            mkv_transcode(2),
+            conversion().map_or(Value::Null, |c| progressive_transcode(&c, 2)),
         )
     };
     let audio_direct = json!({
@@ -224,7 +346,15 @@ fn rune_profile() -> Value {
         "Type": "Audio",
         "AudioCodec": audio_codecs,
     });
-    profile(&[video_direct, audio_direct], &transcode, &[])
+    let music = music_transcode(conversion().as_ref());
+    profile(
+        &[video_direct, audio_direct],
+        &[Some(transcode), music]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        &[],
+    )
 }
 
 #[cfg(test)]
@@ -252,6 +382,7 @@ mod tests {
         let p = device_profile();
         assert_eq!(p["TranscodingProfiles"][0]["Type"], "Video");
         assert_eq!(p["TranscodingProfiles"][1]["Type"], "Audio");
+        assert!(conversion().is_some());
     }
 
     #[cfg(not(gst_player))]
@@ -268,6 +399,7 @@ mod tests {
             containers: containers.to_vec(),
             video: video.to_vec(),
             audio: vec!["opus", "pcm_s16le"],
+            eight_bit_only: vec![],
         }
     }
 
@@ -308,6 +440,45 @@ mod tests {
         assert_eq!(condition["Property"], "VideoRangeType");
         assert_eq!(condition["Condition"], "EqualsAny");
         assert_eq!(condition["Value"], "SDR|DOVIWithSDR");
+    }
+
+    #[cfg(gst_player)]
+    #[test]
+    fn gstreamer_converts_only_into_what_it_plays() {
+        // VP9 and Opus in WebM, as the good plugins alone play: nothing the server writes.
+        let good_only = formats(&["mkv", "webm"], &["vp9"]);
+        assert_eq!(
+            conversion_for(&good_only),
+            None,
+            "no H.264, HEVC or AV1 decoder"
+        );
+        let p = gstreamer_profile(&good_only);
+        assert_eq!(p["TranscodingProfiles"], json!([]), "no conversion offered");
+        // With libav: H.264 and AAC, written in Matroska.
+        let mut libav = formats(&["mkv", "mp4", "mp3"], &["h264", "hevc", "vp9"]);
+        libav.audio = vec!["aac", "mp3"];
+        let conversion = conversion_for(&libav).unwrap();
+        assert_eq!(conversion.container, "mkv");
+        assert_eq!(conversion.video, ["h264", "hevc"]);
+        assert_eq!(conversion.audio, "aac");
+        assert_eq!(conversion.music, Some(("mp3", "mp3")));
+        let p = gstreamer_profile(&libav);
+        assert_eq!(p["TranscodingProfiles"][0]["VideoCodec"], "h264,hevc");
+        assert_eq!(p["TranscodingProfiles"][0]["MaxAudioChannels"], "6");
+        assert_eq!(p["TranscodingProfiles"][1]["Container"], "mp3");
+    }
+
+    #[cfg(gst_player)]
+    #[test]
+    fn gstreamer_converts_10_bit_its_decoders_refuse() {
+        let mut openh264 = formats(&["mkv"], &["h264"]);
+        openh264.eight_bit_only = vec!["h264"];
+        let p = gstreamer_profile(&openh264);
+        let limit = &p["CodecProfiles"][1];
+        assert_eq!(limit["Codec"], "h264");
+        assert_eq!(limit["Conditions"][0]["Property"], "VideoBitDepth");
+        assert_eq!(limit["Conditions"][0]["Condition"], "LessThanEqual");
+        assert_eq!(limit["Conditions"][0]["Value"], "8");
     }
 
     #[test]
