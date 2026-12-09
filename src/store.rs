@@ -201,6 +201,12 @@ impl Store {
 
     // --- Settings ------------------------------------------------------------------------------
 
+    /// The saved settings, read before the app starts (for what the window is made with); the
+    /// defaults when the database can't be opened.
+    pub fn startup_settings(paths: &Paths) -> Settings {
+        Self::open(paths).map_or_else(|_| Settings::default(), |store| store.settings())
+    }
+
     /// The saved settings; the defaults when there are none or they can't be read.
     pub fn settings(&self) -> Settings {
         self.conn
@@ -595,6 +601,11 @@ pub struct Settings {
     /// Whether the next episode (or track) starts by itself when one ends. On unless turned off.
     #[serde(default = "on")]
     pub autoplay: bool,
+    /// Whether HDR video shows at the display's full brightness, where it can (the window then
+    /// renders in extended-range linear colour); otherwise it's tone-mapped to SDR. Read when
+    /// the app starts. Off unless turned on.
+    #[serde(default)]
+    pub hdr_video: bool,
 }
 
 const fn on() -> bool {
@@ -613,6 +624,7 @@ impl Default for Settings {
             subtitles: crate::subtitles::Preference::default(),
             skip: crate::chapters::SkipSettings::default(),
             autoplay: true,
+            hdr_video: false,
         }
     }
 }
@@ -1284,6 +1296,22 @@ mod tests {
         let settings: Settings =
             serde_json::from_str(r#"{"stream_quality":"original","download_dir":"/x"}"#).unwrap();
         assert_eq!(settings.skip, crate::chapters::SkipSettings::default());
+    }
+
+    #[test]
+    fn hdr_video_is_off_unless_turned_on() {
+        assert!(!Settings::default().hdr_video);
+        let older: Settings = serde_json::from_str(r#"{"stream_quality":"original"}"#).unwrap();
+        assert!(
+            !older.hdr_video,
+            "settings saved before the option had it off"
+        );
+        let on = Settings {
+            hdr_video: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(serde_json::from_str::<Settings>(&json).unwrap().hdr_video);
     }
 
     #[test]

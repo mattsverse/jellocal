@@ -2553,6 +2553,23 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
                 .build(k)
                 .key("autoplay"),
         );
+    let playback = if crate::player::HDR_VIDEO {
+        let restart = s.settings.hdr_video != crate::player::hdr_video_running();
+        playback.child(
+            Switch::new(s.settings.hdr_video)
+                .label("Show HDR at full brightness")
+                .description(if restart {
+                    HDR_VIDEO_RESTART_BLURB
+                } else {
+                    HDR_VIDEO_BLURB
+                })
+                .on_toggle(|s: &mut App| s.set_hdr_video(!s.settings.hdr_video))
+                .build(k)
+                .key("hdr-video"),
+        )
+    } else {
+        playback
+    };
     scroll_page(
         s,
         content
@@ -2674,6 +2691,10 @@ const SKIPPING_BLURB: &str = "On servers that mark them (Jellyfin 10.10 and late
      by itself.";
 const AUTOPLAY_BLURB: &str = "Near the end of an episode, the next one is shown with a countdown, \
      then plays; at the end of a song, the album's next track plays.";
+const HDR_VIDEO_BLURB: &str = "On a display that can show HDR, its highlights shine brighter than \
+     the rest of the screen; otherwise HDR is toned down to fit. Translucent parts of the app \
+     blend a little differently, and it uses a bit more power.";
+const HDR_VIDEO_RESTART_BLURB: &str = "Takes effect the next time Jellocal starts.";
 const STABLE_BLURB: &str = "Tested releases.";
 const NIGHTLY_BLURB: &str =
     "Built every night from the latest changes, on top of releases. May break.";

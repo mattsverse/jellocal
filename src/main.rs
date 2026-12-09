@@ -87,12 +87,19 @@ fn main() {
         on_key: Some(ui::on_key),
         ..AppSpec::new("Jellocal", (1100.0, 720.0), replaced_by_init, ui::view)
     };
+    let paths = store::Paths::from_env();
     // The app draws its own titlebar (ui::TITLEBAR_HEIGHT tall): Rune keeps the window's
     // controls over it, the traffic lights on macOS and caption buttons on Windows and GNOME.
-    let app = rune::App::new(spec).titlebar(rune::Titlebar::new(ui::TITLEBAR_HEIGHT));
+    // With HDR video on, the window renders in extended-range linear colour, so HDR's highlights
+    // go past the UI's white on a display that can show them; Rune only does that in linear
+    // light, which blends translucent things a little differently.
+    let hdr_video = player::HDR_VIDEO && store::Store::startup_settings(&paths).hdr_video;
+    player::set_hdr_video_running(hdr_video);
+    let app = rune::App::new(spec)
+        .titlebar(rune::Titlebar::new(ui::TITLEBAR_HEIGHT))
+        .wide_color(hdr_video);
     let handle = app.handle();
     jellyfin::warm_hostname();
-    let paths = store::Paths::from_env();
     let ready = handle.clone();
     app.media_keys()
         // Tab visits buttons too, whatever macOS's Keyboard navigation setting says: the app is

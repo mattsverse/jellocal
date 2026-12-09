@@ -21,6 +21,24 @@ use rune::{El, SurfaceFit, Waker};
 /// `GStreamer` changes speed everywhere.
 pub const SPEED_SUPPORTED: bool = cfg!(any(not(windows), gst_player));
 
+/// Whether HDR video can be shown at full brightness (`Settings::hdr_video`): `GStreamer` hands
+/// HDR frames to Rune as they are; Rune's own player gives SDR.
+pub const HDR_VIDEO: bool = cfg!(gst_player);
+
+static HDR_VIDEO_RUNNING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Records whether this run's window shows HDR video at full brightness; set once, at start,
+/// since the window's colour can't change while it's open.
+pub fn set_hdr_video_running(on: bool) {
+    // Set only once; a second call changes nothing.
+    let _ = HDR_VIDEO_RUNNING.set(on);
+}
+
+/// Whether this run's window shows HDR video at full brightness (see [`set_hdr_video_running`]).
+pub fn hdr_video_running() -> bool {
+    HDR_VIDEO_RUNNING.get().copied().unwrap_or(false)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     File(std::path::PathBuf),

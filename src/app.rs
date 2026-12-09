@@ -2370,6 +2370,12 @@ impl App {
         }
     }
 
+    /// Shows HDR video at full brightness from the next start on (see `Settings::hdr_video`).
+    pub fn set_hdr_video(&mut self, on: bool) {
+        self.settings.hdr_video = on;
+        self.save_settings();
+    }
+
     pub fn set_autoplay(&mut self, on: bool) {
         self.settings.autoplay = on;
         self.save_settings();
