@@ -46,7 +46,11 @@ included) plays as it is and is tone-mapped to the display; only Dolby Vision pr
 has no such base layer, is converted by the server. On macOS, video decoded by the hardware (VideoToolbox) is drawn straight
 from the decoder's memory, without a copy.
 
-On Linux, building needs GStreamer's development headers, and playback needs the plugin sets:
+Jellocal plays through GStreamer everywhere: it plays what Jellyfin libraries hold (AV1, VP9,
+Opus, DTS, TrueHD, Matroska, WebM...) without the server converting it, and switches audio tracks
+within the file. Building needs GStreamer's development files on every platform.
+
+On Linux, install the development headers and the plugin sets:
 
 - Debian/Ubuntu: `apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev libudev-dev`
 - Fedora: `dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel systemd-devel`
@@ -54,10 +58,8 @@ On Linux, building needs GStreamer's development headers, and playback needs the
 
 (`libudev` finds game controllers.)
 
-Releases play through GStreamer on macOS and Windows too, and carry the parts of it they use: it
-plays what Jellyfin libraries hold (AV1, VP9, Opus, DTS, TrueHD, Matroska, WebM...) without the
-server converting it, switches audio tracks within the file, and changes speed on Windows. To
-build the same locally, fetch the official GStreamer binaries and point the build at them:
+macOS and Windows releases carry the parts of GStreamer they use, from the official binaries.
+To build one locally, fetch those and point the build at them:
 
 ```sh
 python3 scripts/gstreamer.py fetch --dest ~/gstreamer
@@ -65,10 +67,9 @@ GSTREAMER_ROOT=~/gstreamer mise run bundle   # macOS: dist/Jellocal.app
 ```
 
 On Windows, `GSTREAMER_ROOT=C:/gstreamer bash scripts/package.sh x86_64-pc-windows-msvc` builds
-the release archive. A plain `cargo run --features gstreamer` plays through an installed
-GStreamer instead: `brew install gstreamer` on macOS; on Windows, the one `gstreamer.py fetch`
-installs (or the MSVC installer's *Complete* install), with the build and the app pointed at it
-as CI does, in Git Bash:
+the release archive. A plain `cargo run` plays through an installed GStreamer instead:
+`brew install gstreamer` on macOS; on Windows, the one `gstreamer.py fetch` installs (or the MSVC
+installer's *Complete* install), with the build and the app pointed at it as CI does, in Git Bash:
 
 ```sh
 # Where it was installed. PATH takes Git Bash's /c/... form: a C: path's colon would split it.
@@ -77,12 +78,13 @@ root='C:/gstreamer'                    # pkg-config reads Windows paths
 export PKG_CONFIG_PATH="$root/lib/pkgconfig" PKG_CONFIG="$root/bin/pkg-config.exe"
 ```
 
-(If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one.) Without the
-feature, macOS plays through AVFoundation and Windows through Media Foundation.
+(If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one: point
+`PKG_CONFIG` at `C:/ProgramData/chocolatey/bin/pkg-config.exe` instead.)
 
 Downloads keep the original file when this platform can open it; otherwise the server converts it
-(MP4 on macOS, MKV elsewhere). A converted download can't resume after an interruption and shows
-no total size, since the server doesn't know the size ahead of time.
+into a format the installed plugins read (usually MKV for video, MP3 for music). A converted
+download can't resume after an interruption and shows no total size, since the server doesn't
+know the size ahead of time.
 
 Quick Connect must be enabled on the server (Dashboard → General). Downloading respects the
 account's "Allow media downloading" permission.
@@ -124,25 +126,13 @@ pages load as before, and a page still on its way from before a change is droppe
 library's choice is remembered per server. Series, seasons, albums and playlists keep their own
 order. Random draws one order when it's picked and pages through it, so nothing repeats.
 
-### Original downloads on macOS
-
-macOS's player can't open Matroska, so an *Original* download of an `.mkv` is repackaged by the
-server into MP4: H.264 or HEVC video is copied as it is (no quality lost), and only what must
-change (Opus or DTS audio, say) is converted, at a generous bitrate. HEVC copied this way is
-tagged `hev1`, which Apple's players show no picture for, so the app renames that one tag to
-`hvc1` when the download finishes (as `ffmpeg -tag:v hvc1` would). A server's *Internet streaming
-bitrate limit* still applies to these conversions when you reach it remotely; on Windows and
-Linux, Matroska plays directly and the file is downloaded as it is.
-
 ### Speed
 
 Speed, in the player's options menu (the gear), or < / >, plays from 0.5× to 2× in quarter steps,
-keeping the pitch: `AVFoundation` stretches the sound on macOS, and `GStreamer`'s `scaletempo` (in
-the good plugins) on Linux. Audio keeps its speed from one item to the next, and across restarts,
+keeping the pitch: `GStreamer`'s `scaletempo` (in the good plugins) stretches the sound. Audio keeps its speed from one item to the next, and across restarts,
 since audiobooks and podcasts are usually all heard at one speed; video starts at 1× each time, as a
 speed picked for one lecture rarely suits the next film. The position, the scrub bar and the
-progress the server sees stay in the media's own time. Windows has no speed control: Rune's Media
-Foundation player plays sound only at 1×, so anything faster or slower would be silent.
+progress the server sees stay in the media's own time.
 
 ### Chapters, intros and credits
 
@@ -180,9 +170,7 @@ converted. Jellyfin sizes transcodes by width, so the cap is sent as a 16:9 widt
 
 When an item has more than one audio track, Audio, in the player's options menu (the gear), lists
 them (language, codec, channels, and a title such as "Commentary"), and switching keeps the
-position. GStreamer switches between a file's tracks itself. Rune's player only plays a file's
-default track, so on macOS and Windows another track is streamed by the server (copying the video
-where it can). The language last chosen is remembered and played first in later items, falling back
+position. GStreamer switches between a file's tracks itself. The language last chosen is remembered and played first in later items, falling back
 to the server's choice.
 
 The audio button beside Download picks the track a download keeps, defaulting the same way.
@@ -211,6 +199,9 @@ mise run bundle -- --universal   # dist/Jellocal.app for Apple silicon and Intel
 mise run package -- x86_64-unknown-linux-gnu   # dist/jellocal-<v>-<target>.tar.gz, and on Linux .deb/.rpm
 mise run icons                   # re-render assets/icons/icon.svg into the .icns and Linux PNGs
 ```
+
+The macOS bundle and the Windows archive need `GSTREAMER_ROOT` set to the GStreamer they carry
+(see [Platform notes](#platform-notes)).
 
 The Info.plist comes from `assets/macos/Info.plist`. It lets media and local-network requests
 through App Transport Security, since Jellyfin servers are often plain `http://` on the LAN.
@@ -267,7 +258,7 @@ Repository secrets, the same as Postden's:
   native HTTP image loader).
 - `src/details.rs`: what an item's page says (facts, credits, its file, progress); the view is
   `ui::detail`.
-- `src/player/`: one playback API over Rune's `Player` and the Linux GStreamer backend.
+- `src/player/`: playback through GStreamer, drawn into a Rune `NativeSurface`.
 - `src/subtitles.rs`: subtitle tracks, the remembered language, and reading WebVTT/SRT cues.
 - `src/jellyfin/browse.rs`: a library's sorts and filters as `/Items` parameters; `src/folders.rs`:
   folders' pages as they arrive, dropping stale ones.
@@ -317,8 +308,6 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 lefthook install   # run both before each commit
 ```
 
-The GStreamer backend only compiles on Linux, so lint it there too.
-
 ## Testing
 
 ```sh
@@ -338,7 +327,3 @@ Rune debug builds can be driven headlessly, which is how the UI flows were check
 ```sh
 JELLOCAL_DATA_DIR=/tmp/jl ./target/debug/jellocal --realtime --script flow.json --snap out.png --at 10
 ```
-
-Headless runs decode video frames with a still-image generator, which can't open HLS, so a
-transcoded stream only shows in a real window. `cargo run --example play_url -- <url>` plays a
-single URL in a window for that.

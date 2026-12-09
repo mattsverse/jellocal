@@ -1,5 +1,4 @@
-//! Playback through `GStreamer` (Linux, and macOS or Windows with the `gstreamer` feature):
-//! `playbin` decodes and plays the sound; video frames arrive at an `appsink` as NV12 or 10-bit
+//! Playback through `GStreamer`: `playbin` decodes and plays the sound; video frames arrive at an `appsink` as NV12 or 10-bit
 //! P010, the layouts decoders give, and are pushed into a Rune `NativeSurface` with their colours
 //! (HDR's included), which the view draws like any other video, turning them into RGB on the GPU
 //! and tone-mapping HDR to the display. Where the hardware decoder's frame can be handed over as

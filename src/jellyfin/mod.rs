@@ -597,16 +597,12 @@ impl Client {
         item_id: &str,
         quality: Quality,
     ) -> ApiResult<PlaybackInfoResponse> {
-        self.post_playback_info(item_id, quality, None, true)
+        self.post_playback_info(item_id, quality, None)
     }
 
     /// [`Client::playback_info`] for `source` (from an earlier answer) with the chosen tracks
-    /// instead of the server's. Jellyfin only takes a track along with the source it's in.
-    ///
-    /// Where the player only plays a file's default audio track, another can't direct play; the
-    /// server would offer it anyway (12.4 ignores a profile's `IsSecondaryAudio`), so direct
-    /// play is turned off and a stream with just that track comes back. A bitmap subtitle track
-    /// is burned in, which makes it a transcode too.
+    /// instead of the server's. Jellyfin only takes a track along with the source it's in. A
+    /// bitmap subtitle track is burned in, which makes it a transcode.
     pub fn playback_info_with_tracks(
         &self,
         item_id: &str,
@@ -614,11 +610,7 @@ impl Client {
         source: &MediaSourceInfo,
         tracks: Tracks,
     ) -> ApiResult<PlaybackInfoResponse> {
-        let direct = profile::SWITCHES_AUDIO_IN_FILE
-            || tracks
-                .audio
-                .is_none_or(|a| Some(a) == source.file_default_audio());
-        self.post_playback_info(item_id, quality, Some((&source.id, tracks)), direct)
+        self.post_playback_info(item_id, quality, Some((&source.id, tracks)))
     }
 
     fn post_playback_info(
@@ -626,15 +618,14 @@ impl Client {
         item_id: &str,
         quality: Quality,
         picks: Option<(&str, Tracks)>,
-        direct: bool,
     ) -> ApiResult<PlaybackInfoResponse> {
         let user = self.user_id()?.to_owned();
         let body = json!({
             "UserId": user,
             "DeviceProfile": profile::device_profile(),
             "MaxStreamingBitrate": quality.max_bitrate(),
-            "EnableDirectPlay": direct,
-            "EnableDirectStream": direct,
+            "EnableDirectPlay": true,
+            "EnableDirectStream": true,
             "EnableTranscoding": true,
             "AutoOpenLiveStream": true,
         });
@@ -853,10 +844,11 @@ impl Client {
             params.push(("AllowAudioStreamCopy", "true".to_owned()));
             // Copied only in a range this player shows, as the profile says for direct play:
             // otherwise re-encoded, which tone-maps HDR on a server set up to.
-            if let Some(ranges) = profile::PLAYABLE_RANGES {
-                for codec in &conversion.video {
-                    options.push((codec_option(codec, "rangetype"), ranges.join(",")));
-                }
+            for codec in &conversion.video {
+                options.push((
+                    codec_option(codec, "rangetype"),
+                    profile::PLAYABLE_RANGES.join(","),
+                ));
             }
             // Nor copied deeper than this player's decoders of the codec take, as the profile
             // says for direct play (`openh264dec` takes no High 10).
@@ -1318,11 +1310,9 @@ mod tests {
         assert!(dl.contains("videoCodec=h264%2Chevc"), "{dl}");
         assert!(dl.contains("videoBitRate=120000000"), "{dl}");
         assert!(dl.contains("AllowVideoStreamCopy=true"), "{dl}");
-        if let Some(ranges) = profile::PLAYABLE_RANGES {
-            // Copied only in a range this player shows.
-            let ranges = ranges.join("%2C");
-            assert!(dl.contains(&format!("hevc-rangetype={ranges}")), "{dl}");
-        }
+        // Copied only in a range this player shows.
+        let ranges = profile::PLAYABLE_RANGES.join("%2C");
+        assert!(dl.contains(&format!("hevc-rangetype={ranges}")), "{dl}");
         for codec in profile::eight_bit_only() {
             // Not copied deeper than this player's decoders take: 10-bit H.264 is re-encoded.
             assert!(dl.contains(&format!("{codec}-videobitdepth=8")), "{dl}");

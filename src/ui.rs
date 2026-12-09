@@ -11,7 +11,7 @@ use crate::jellyfin::Quality;
 use crate::jellyfin::audio::AudioTrack;
 use crate::jellyfin::browse::{FilterOptions, Filters, Library, View};
 use crate::nav::{self, Nav, leave_on_arrows};
-use crate::player::{SPEED_SUPPORTED, Speed, Status, format_time};
+use crate::player::{Speed, Status, format_time};
 use crate::updater::{Phase as UpdatePhase, Updater};
 use crate::updates::{self, Track};
 use crate::util::best_effort;
@@ -297,12 +297,9 @@ fn audio_select(
 }
 
 /// Whether the player's options button shows: not while a stream with another track or quality
-/// is on its way, nor when there's nothing to choose (one audio track, no subtitles, no speed,
-/// and a local file, so no quality).
+/// is on its way. There's always the speed to choose.
 fn has_player_options(s: &App, np: &crate::app::NowPlaying) -> bool {
-    let reopening = s.opening.as_deref() == Some(np.item.id.as_str());
-    let subtitles = !np.subtitles.tracks.is_empty() && !np.player.is_audio();
-    !reopening && (np.audio.switchable(np.local) || subtitles || SPEED_SUPPORTED || !np.local)
+    s.opening.as_deref() != Some(np.item.id.as_str())
 }
 
 /// The player's options button: one menu with a row per option (audio track, subtitles, speed,
@@ -396,27 +393,25 @@ fn player_options(s: &App, np: &crate::app::NowPlaying, k: &Kit, button: El) -> 
             entries,
         ));
     }
-    if SPEED_SUPPORTED {
-        let current = np.player.speed();
-        let speeds = Speed::ALL
-            .into_iter()
-            .map(|speed| {
-                let label = speed.label();
-                MenuEntry::item(
-                    MenuItem::new(&label)
-                        .key(format!("player/speed/{label}"))
-                        .checked(current == speed)
-                        .on_select(move |s: &mut App| s.set_speed(speed)),
-                )
-            })
-            .collect();
-        menu = menu.item(section(
-            "Speed",
-            &current.label(),
-            PlayerSection::Speed,
-            speeds,
-        ));
-    }
+    let current = np.player.speed();
+    let speeds = Speed::ALL
+        .into_iter()
+        .map(|speed| {
+            let label = speed.label();
+            MenuEntry::item(
+                MenuItem::new(&label)
+                    .key(format!("player/speed/{label}"))
+                    .checked(current == speed)
+                    .on_select(move |s: &mut App| s.set_speed(speed)),
+            )
+        })
+        .collect();
+    menu = menu.item(section(
+        "Speed",
+        &current.label(),
+        PlayerSection::Speed,
+        speeds,
+    ));
     if !np.local {
         let current = s.settings.stream_quality;
         let qualities = Quality::ALL
@@ -2553,23 +2548,19 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
                 .build(k)
                 .key("autoplay"),
         );
-    let playback = if crate::player::HDR_VIDEO {
-        let restart = s.settings.hdr_video != crate::player::hdr_video_running();
-        playback.child(
-            Switch::new(s.settings.hdr_video)
-                .label("Show HDR at full brightness")
-                .description(if restart {
-                    HDR_VIDEO_RESTART_BLURB
-                } else {
-                    HDR_VIDEO_BLURB
-                })
-                .on_toggle(|s: &mut App| s.set_hdr_video(!s.settings.hdr_video))
-                .build(k)
-                .key("hdr-video"),
-        )
-    } else {
-        playback
-    };
+    let restart = s.settings.hdr_video != crate::player::hdr_video_running();
+    let playback = playback.child(
+        Switch::new(s.settings.hdr_video)
+            .label("Show HDR at full brightness")
+            .description(if restart {
+                HDR_VIDEO_RESTART_BLURB
+            } else {
+                HDR_VIDEO_BLURB
+            })
+            .on_toggle(|s: &mut App| s.set_hdr_video(!s.settings.hdr_video))
+            .build(k)
+            .key("hdr-video"),
+    );
     scroll_page(
         s,
         content

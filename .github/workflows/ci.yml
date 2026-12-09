@@ -50,9 +50,9 @@ jobs:
       # It saves only after a push to main; PRs and the merge queue restore without saving.
       # mise.toml's mr_boxington option sends plain `cargo` through mbx.
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
-      # GStreamer for the `gstreamer` feature, which the lint, the player tests and the macOS
-      # bundle below build: on macOS and Windows the official binaries releases ship
-      # (scripts/gstreamer.py), cached until the script changes; Linux has the system's.
+      # GStreamer, which the app plays with everywhere: on macOS and Windows the official binaries
+      # releases ship (scripts/gstreamer.py), cached until the script changes; Linux has the
+      # system's.
       - name: Locate GStreamer
         if: runner.os != 'Linux'
         run: |
@@ -87,21 +87,17 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Test
-        run: cargo test --locked
-      # Linux's plain test run covers these already.
-      - name: Test the GStreamer player
-        if: runner.os != 'Linux'
         env:
           # GStreamer's own warnings and errors, which it writes straight to stderr.
           GST_DEBUG: "2"
           # The test binaries' rpath points nowhere (the app's points into its bundle).
           DYLD_FALLBACK_LIBRARY_PATH: ${{ runner.os == 'macOS' && format('{0}/lib', env.GSTREAMER_ROOT) || '' }}
-        run: 'cargo test --locked --features gstreamer player::'
+        run: cargo test --locked
       # The app with the GStreamer it carries, as releases package it, and nothing else in reach.
       - name: Check the packaged GStreamer (Windows)
         if: runner.os == 'Windows'
         run: |
-          cargo build --locked --features gstreamer
+          cargo build --locked
           staged=target/gstreamer-package
           rm -rf "$staged" && mkdir -p "$staged"
           cp target/debug/jellocal.exe "$staged/"
