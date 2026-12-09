@@ -325,7 +325,3 @@ Rune debug builds can be driven headlessly, which is how the UI flows were check
 ```sh
 JELLOCAL_DATA_DIR=/tmp/jl ./target/debug/jellocal --realtime --script flow.json --snap out.png --at 10
 ```
-
-Headless runs decode video frames with a still-image generator, which can't open HLS, so a
-transcoded stream only shows in a real window. `cargo run --example play_url -- <url>` plays a
-single URL in a window for that.
