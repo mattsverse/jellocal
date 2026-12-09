@@ -12,6 +12,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use gstreamer_video::prelude::VideoFrameExt as _;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
 use rune::{NativeSurface, Waker};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -151,7 +152,9 @@ fn nv12_frame(
     if w == 0 || h == 0 {
         return None;
     }
-    let strides = info.stride();
+    // The mapped frame's strides: a decoder may lay its planes out wider than the caps say
+    // (VideoToolbox does), and says so in the buffer's video meta.
+    let strides = frame.plane_stride();
     let stride = |i: usize| strides.get(i).and_then(|s| usize::try_from(*s).ok());
     let luma = pack_plane(
         frame.plane_data(0).ok()?,
@@ -281,9 +284,11 @@ impl GstPlayer {
                 .map_err(|e| e.to_string())?;
             playbin.set_property("video-sink", &fake);
         } else {
-            let caps = gst_video::VideoCapsBuilder::new()
-                .format(gst_video::VideoFormat::Nv12)
-                .build();
+            // NV12 in BT.709 or BT.601, the colours Rune reads: anything else (BT.2020) is
+            // converted by the `videoconvert` `playbin` puts before the sink.
+            let caps: gst::Caps = "video/x-raw, format=NV12, colorimetry={ bt709, bt601 }"
+                .parse()
+                .map_err(|_| "Couldn't describe the video frames".to_owned())?;
             let sink = gst_app::AppSink::builder()
                 .caps(&caps)
                 .max_buffers(2)
@@ -538,7 +543,9 @@ fn bus_loop(bus: &gst::Bus, playbin: &gst::glib::WeakRef<gst::Element>, shared: 
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, GstPlayer, Playback, Source, Status, gst, pack_plane};
+    use super::{
+        Format, GstPlayer, Playback, Source, Status, gst, gst_video, nv12_frame, pack_plane,
+    };
     use gstreamer::prelude::*;
     use std::time::{Duration, Instant};
 
@@ -672,6 +679,40 @@ mod tests {
         assert_eq!(pipe.seeks, [(5.0, 1.0)], "it lands after");
         let mut plain = Playback::new(None);
         plain.finish_preroll(|_, _| panic!("nothing owed"));
+    }
+
+    /// A decoder's buffer whose rows are wider than the caps say (its video meta gives the
+    /// strides) is packed by those strides, not the caps'.
+    #[test]
+    fn frames_are_packed_by_their_own_strides() {
+        gst::init().unwrap();
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, 4, 2)
+            .build()
+            .unwrap();
+        // 8-byte rows: each row's first 4 bytes are the picture, the rest padding (0xff).
+        let mut data = vec![0xff_u8; 8 * 2 + 8];
+        for (row, start) in [(0_u8, 0), (1, 8), (2, 16)] {
+            data[start..start + 4].fill(row + 1);
+        }
+        let mut buffer = gst::Buffer::from_mut_slice(data);
+        gst_video::VideoMeta::add_full(
+            buffer.get_mut().unwrap(),
+            gst_video::VideoFrameFlags::empty(),
+            gst_video::VideoFormat::Nv12,
+            4,
+            2,
+            &[0, 16],
+            &[8, 8],
+        )
+        .unwrap();
+        let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(&buffer, &info).unwrap();
+        let packed = nv12_frame(&frame, &info).unwrap();
+        assert_eq!(
+            packed.planes[0],
+            [1, 1, 1, 1, 2, 2, 2, 2],
+            "luma without padding"
+        );
+        assert_eq!(packed.planes[1], [3, 3, 3, 3], "chroma without padding");
     }
 
     #[test]

@@ -54,9 +54,19 @@ To play through GStreamer on macOS or Windows too, build with the `gstreamer` fe
 (`cargo run --release --features gstreamer`). It plays what the installed plugins decode
 (AV1, VP9, Opus, DTS, TrueHD, Matroska, WebM...) without the server converting it, switches
 audio tracks within the file, and changes speed on Windows. GStreamer has to be installed:
-`brew install gstreamer` on macOS, or the MSVC runtime and development installers from
-[gstreamer.freedesktop.org](https://gstreamer.freedesktop.org/download/) on Windows. Release
-builds don't use it yet.
+`brew install gstreamer` on macOS. On Windows, the MSVC installer from
+[gstreamer.freedesktop.org](https://gstreamer.freedesktop.org/download/), with its development
+files (the *Complete* install, or `/TYPE=devel` silently), then point the build and the app at it
+as CI does, in Git Bash:
+
+```sh
+root='C:\gstreamer\1.0\msvc_x86_64'   # where it was installed
+export PATH="$root\bin:$PATH"          # its DLLs, for the app and the tests
+export PKG_CONFIG_PATH="$root\lib\pkgconfig" PKG_CONFIG="$root\bin\pkg-config.exe"
+```
+
+(If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one.) Release builds
+don't use it yet.
 
 Downloads keep the original file when this platform can open it; otherwise the server converts it
 (MP4 on macOS, MKV elsewhere). A converted download can't resume after an interruption and shows
