@@ -552,7 +552,7 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
         .focus_ring_radius(12.0)
         .w(width)
         .gap(6.0)
-        .on_press_tx({
+        .on_press({
             let item = item.clone();
             move |s: &mut App, tx: &mut Tx| {
                 // A click focuses the card too: it's the one to come back to.
@@ -832,7 +832,7 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                 row()
                     .w_full()
                     .gap(10.0)
-                    .child(button("qc-copy", "Copy code", t, false, dark).on_press_tx(
+                    .child(button("qc-copy", "Copy code", t, false, dark).on_press(
                         |s: &mut App, tx: &mut Tx| {
                             copy_code(s, tx);
                         },
@@ -980,7 +980,7 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
         right = right.child(control);
     }
     if s.page() != &Page::Search {
-        right = right.child(button("search", "Search", t, false, dark).on_press_tx(
+        right = right.child(button("search", "Search", t, false, dark).on_press(
             |s: &mut App, tx: &mut Tx| {
                 s.nav.note_focus(tx);
                 s.open_search(tx);
@@ -993,13 +993,13 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
     } else {
         format!("Downloads ({})", s.downloads.items.len())
     };
-    right = right.child(button("downloads", &dl_label, t, false, dark).on_press_tx(
+    right = right.child(button("downloads", &dl_label, t, false, dark).on_press(
         |s: &mut App, tx: &mut Tx| {
             s.nav.note_focus(tx);
             s.open_downloads();
         },
     ));
-    right = right.child(button("settings", "Settings", t, false, dark).on_press_tx(
+    right = right.child(button("settings", "Settings", t, false, dark).on_press(
         |s: &mut App, tx: &mut Tx| {
             s.nav.note_focus(tx);
             s.open_settings();
@@ -1104,7 +1104,7 @@ fn update_control(s: &App, t: &Theme, dark: bool) -> Option<El> {
                 true,
                 dark,
             )
-            .on_press_tx(|s: &mut App, tx: &mut Tx| s.restart_for_update(tx)),
+            .on_press(|s: &mut App, tx: &mut Tx| s.restart_for_update(tx)),
         ),
         _ => None,
     }
@@ -1191,14 +1191,12 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .items_center()
                     .child(section("Downloaded", t))
                     .child(spacer())
-                    .child(
-                        button("see-downloads", "See all", t, false, dark).on_press_tx(
-                            |s: &mut App, tx: &mut Tx| {
-                                s.nav.note_focus(tx);
-                                s.open_downloads();
-                            },
-                        ),
-                    ),
+                    .child(button("see-downloads", "See all", t, false, dark).on_press(
+                        |s: &mut App, tx: &mut Tx| {
+                            s.nav.note_focus(tx);
+                            s.open_downloads();
+                        },
+                    )),
             )
             .child(grid(
                 recent
@@ -1331,7 +1329,7 @@ const TAGLINE: TextStyle = TextStyle::new(15.0, 500.0).italic();
 
 fn clear_filters_button(key: &str, library: &BaseItem, t: &Theme, dark: bool) -> El {
     let library = library.clone();
-    button(key, "Clear filters", t, false, dark).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+    button(key, "Clear filters", t, false, dark).on_press(move |s: &mut App, tx: &mut Tx| {
         s.menu = None;
         // Gone once the filters are: focus goes on to the Filter button.
         tx.focus("folder/filter", tx.focus_visible());
@@ -1395,7 +1393,7 @@ fn sort_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Kit)
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/sort")
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             s.nav.note_focus(tx);
             s.toggle_menu(Menu::Sort);
         });
@@ -1451,7 +1449,7 @@ fn filter_menu(s: &App, parent: &BaseItem, library: Library, view: &View, k: &Ki
         .variant(ButtonVariant::Neutral)
         .build(k)
         .key("folder/filter")
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             s.nav.note_focus(tx);
             s.toggle_filter_menu(&target);
         });
@@ -1637,7 +1635,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         actions = actions.child(waiting("Starting…", t, dark));
     } else if available {
         let it = item.clone();
-        actions = actions.child(play_button("play", &play_label, dark).on_press_tx(
+        actions = actions.child(play_button("play", &play_label, dark).on_press(
             move |s: &mut App, tx: &mut Tx| {
                 s.nav.note_focus(tx);
                 s.play(&it);
@@ -1646,7 +1644,7 @@ fn detail(s: &App, item: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
         if resume.is_some() {
             let it = item.clone();
             actions = actions.child(
-                button("play-start", "Play from start", t, false, dark).on_press_tx(
+                button("play-start", "Play from start", t, false, dark).on_press(
                     // Nothing is saved until it plays: where it gets to is, when it stops.
                     move |s: &mut App, tx: &mut Tx| {
                         s.nav.note_focus(tx);
@@ -2373,14 +2371,12 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                     .hover_fill(t.hover)
                     .child(poster(s, &rec.item, thumb_w, thumb_w * ph / pw, scale, t))
                     .child(info)
-                    .child(
-                        play_button(format!("dl/{id}/play"), "Play", dark).on_press_tx(
-                            move |s: &mut App, tx: &mut Tx| {
-                                s.nav.note_focus(tx);
-                                s.play(&it);
-                            },
-                        ),
-                    )
+                    .child(play_button(format!("dl/{id}/play"), "Play", dark).on_press(
+                        move |s: &mut App, tx: &mut Tx| {
+                            s.nav.note_focus(tx);
+                            s.play(&it);
+                        },
+                    ))
                     .child(
                         button(format!("dl/{id}/delete"), "Remove", t, false, dark)
                             .on_press(move |s: &mut App| s.delete_download(&key)),
@@ -2615,11 +2611,11 @@ fn storage_section(s: &App, t: &Theme, dark: bool) -> El {
     let custom = s.settings.download_dir.is_some();
     let mut actions = row().gap(8.0).items_center().child(
         button("download-dir/change", "Change…", t, false, dark)
-            .on_press_tx(|s: &mut App, tx: &mut Tx| s.choose_download_dir(tx)),
+            .on_press(|s: &mut App, tx: &mut Tx| s.choose_download_dir(tx)),
     );
     let open = dir.clone();
     actions = actions.child(
-        button("download-dir/open", "Open folder", t, false, dark).on_press_tx(
+        button("download-dir/open", "Open folder", t, false, dark).on_press(
             move |s: &mut App, tx: &mut Tx| {
                 if let Err(e) = std::fs::create_dir_all(&open)
                     .map_err(|e| e.to_string())
@@ -2728,7 +2724,7 @@ fn update_status(s: &App, t: &Theme, dark: bool) -> El {
                     )
                     .child(
                         button("update-page", "Open the release page", t, false, dark)
-                            .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_release_page(tx)),
+                            .on_press(|s: &mut App, tx: &mut Tx| s.open_release_page(tx)),
                     ),
             );
         }
@@ -2822,7 +2818,7 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                 .child(
                     Button::new("Restart now")
                         .variant(ButtonVariant::Submit)
-                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.restart_for_update(tx))
+                        .on_press(|s: &mut App, tx: &mut Tx| s.restart_for_update(tx))
                         .build(k)
                         .key("update-dialog-restart"),
                 );
@@ -2881,7 +2877,7 @@ fn update_dialog(s: &App, t: &Theme, dark: bool) {
                 actions.child(
                     Button::new("Open the release page")
                         .variant(ButtonVariant::Submit)
-                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_release_page(tx))
+                        .on_press(|s: &mut App, tx: &mut Tx| s.open_release_page(tx))
                         .build(k)
                         .key("update-dialog-page"),
                 )
@@ -2935,7 +2931,7 @@ fn player_view(
         .center()
         // A click pauses or resumes; a double click toggles full screen. Rune runs `on_press` for
         // both clicks of a double click, so playback pauses and resumes and ends where it was.
-        .on_double_press_tx(|_: &mut App, tx: &mut Tx| tx.toggle_full_screen())
+        .on_double_press(|_: &mut App, tx: &mut Tx| tx.toggle_full_screen())
         .on_press(|s: &mut App| {
             if let Some(np) = &s.playing {
                 np.player.toggle();
@@ -3070,7 +3066,7 @@ fn player_view(
         .fill(CHROME)
         .transition(Transition::opacity())
         .child(
-            ctl("player/close", &rune_kit::glyphs::CLOSE, "Close player").on_press_tx(
+            ctl("player/close", &rune_kit::glyphs::CLOSE, "Close player").on_press(
                 |s: &mut App, tx: &mut Tx| {
                     tx.set_full_screen(false);
                     s.stop_playback();
@@ -3137,7 +3133,7 @@ fn player_view(
                     "Full screen"
                 },
             )
-            .on_press_tx(|_: &mut App, tx: &mut Tx| tx.toggle_full_screen()),
+            .on_press(|_: &mut App, tx: &mut Tx| tx.toggle_full_screen()),
         )
         .child(if np.local {
             text("Local copy")

@@ -712,6 +712,8 @@ impl Session {
     pub fn delete_token(server_id: &str) -> Result<(), String> {
         rune::credentials::Credentials::system()
             .delete(&Self::credential_service(server_id))
+            // Whether there was a token to remove doesn't matter: either way there's none now.
+            .map(drop)
             .map_err(|e| e.to_string())
     }
 }

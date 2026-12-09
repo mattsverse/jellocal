@@ -20,10 +20,10 @@ gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 
 [dependencies]
 # `native-file-dialog`: the folder picker for where downloads go.
-rune = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a", features = ["native-file-dialog"] }
 # The window titlebar band (`shell::WindowTitlebar`), clear of the window's own controls, and
 # `markdown` for release notes.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989", default-features = false, features = ["markdown"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a", default-features = false, features = ["markdown"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
@@ -66,15 +66,15 @@ tempfile = "3"
 # Cargo does not inherit Rune's patches, so they are repeated here at the same rev.
 # When bumping the rev, re-read Rune's root Cargo.toml for the current list.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "f22ab04cad8ea08f2fd7641c376a8e48e7aa1989" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "8685adc030dc54270ea07d1bd82df7daf16fd15a" }
 
 # Lints are strict: every Clippy group meant for general use is an error, plus the `restriction`
 # lints that fit this app. (Clippy advises against enabling `restriction` wholesale; several of its
