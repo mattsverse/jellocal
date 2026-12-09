@@ -19,6 +19,9 @@ concurrency:
 env:
   # Toolchains come from mise.toml; fail if mise.lock doesn't pin them.
   MISE_LOCKED: "1"
+  # mise's cargo wrapper would otherwise install every mise.toml tool missing from install_args on
+  # the first cargo command; on Windows that built cargo-nextest from source (~6 min).
+  MISE_AUTO_INSTALL: "false"
   CARGO_TERM_COLOR: always
 
 defaults:
