@@ -12,11 +12,6 @@ categories = ["multimedia::video", "gui"]
 [features]
 # Rune's headless CLI (--snap, --script, --tree) in release builds; debug builds always have it.
 tooling = ["rune/tooling"]
-# Plays through GStreamer on macOS and Windows too, as Linux always does, instead of Rune's
-# `Player` (AVFoundation, Media Foundation): every codec and container its plugins decode, audio
-# tracks switched within the file, and speed changes on Windows. Needs GStreamer's development
-# files to build and its base, good, bad and libav plugins at runtime (see README).
-gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 
 [dependencies]
 # `native-file-dialog`: the folder picker for where downloads go.
@@ -40,21 +35,19 @@ rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 gilrs = "0.11"
 # The schema's numbered migrations (migrations/*.sql), tracked with SQLite's user_version.
 rusqlite_migration = "2.9.0"
-# Optional off Linux: the `gstreamer` feature. Linux always has them (below).
-gstreamer = { version = "0.25", optional = true }
-gstreamer-app = { version = "0.25", optional = true }
+# Playback, on every platform: GStreamer decodes and the frames are pushed into a Rune
+# `NativeSurface` (see src/player/gst.rs). Building needs GStreamer's development files; macOS and
+# Windows releases carry the parts of it the app uses (scripts/gstreamer.py), Linux uses the
+# system's.
+gstreamer = "0.25"
+gstreamer-app = "0.25"
 # v1_18: HDR video's PQ and HLG curves and its light-level caps (GStreamer 1.18, from 2020).
-gstreamer-video = { version = "0.25", optional = true, features = ["v1_18"] }
+gstreamer-video = { version = "0.25", features = ["v1_18"] }
 
-# Rune's player has no Linux backend, so Linux decodes with GStreamer and pushes frames into a
-# Rune `NativeSurface` (see src/player/gst.rs).
 # Update archives: a .tar.gz on Linux, a .zip on Windows (see src/updates/install/archive.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
-gstreamer = "0.25"
-gstreamer-app = "0.25"
-gstreamer-video = { version = "0.25", features = ["v1_18"] }
 
 # The CoreVideo pixel buffers VideoToolbox decodes into, handed to Rune without a copy
 # (src/player/gpu_frame.rs); the versions Rune uses.

@@ -66,7 +66,6 @@ fn replaced_by_init() -> App {
 
 /// What this build's `GStreamer` plays, in Jellyfin's names, for `jellocal --formats`: CI checks
 /// a packaged app's with it.
-#[cfg(gst_player)]
 #[expect(clippy::print_stdout, reason = "a command-line report")]
 fn print_formats() {
     let formats = player::formats::installed();
@@ -76,7 +75,6 @@ fn print_formats() {
 }
 
 fn main() {
-    #[cfg(gst_player)]
     if std::env::args().nth(1).as_deref() == Some("--formats") {
         print_formats();
         return;
@@ -93,7 +91,7 @@ fn main() {
     // With HDR video on, the window renders in extended-range linear colour, so HDR's highlights
     // go past the UI's white on a display that can show them; Rune only does that in linear
     // light, which blends translucent things a little differently.
-    let hdr_video = player::HDR_VIDEO && store::Store::startup_settings(&paths).hdr_video;
+    let hdr_video = store::Store::startup_settings(&paths).hdr_video;
     player::set_hdr_video_running(hdr_video);
     let app = rune::App::new(spec)
         .titlebar(rune::Titlebar::new(ui::TITLEBAR_HEIGHT))

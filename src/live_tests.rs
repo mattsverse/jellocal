@@ -280,7 +280,7 @@ fn capped_quality_transcodes_streams_and_downloads() {
 /// Skipped unless the test server is configured (see the top of this file).
 #[test]
 fn audio_tracks_stream_and_download() {
-    use crate::jellyfin::{audio, profile};
+    use crate::jellyfin::audio;
     let Some((server, admin)) = env() else {
         eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
         return;
@@ -332,22 +332,10 @@ fn audio_tracks_stream_and_download() {
         choice.method,
         choice.url.split("ApiKey").next().unwrap_or_default()
     );
-    if profile::SWITCHES_AUDIO_IN_FILE {
-        assert_eq!(
-            choice.method, "DirectPlay",
-            "GStreamer switches in the file"
-        );
-    } else {
-        assert_eq!(
-            choice.method, "Transcode",
-            "a player that only plays the default track gets a stream of the French one"
-        );
-        assert!(
-            choice.url.contains(&format!("AudioStreamIndex={french}")),
-            "{}",
-            choice.url
-        );
-    }
+    assert_eq!(
+        choice.method, "DirectPlay",
+        "GStreamer switches in the file"
+    );
     let resp = ureq::get(&choice.url).call().expect("the stream answers");
     assert!(resp.status().is_success());
     client.report_start(&movie.id, &choice, 0.0).unwrap();

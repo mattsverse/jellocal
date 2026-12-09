@@ -11,10 +11,10 @@ use crate::jellyfin::audio::{self, AudioTrack};
 use crate::jellyfin::browse::{FilterOptions, Library, Sort, View};
 use crate::jellyfin::{
     ApiError, BaseItem, Client, ItemsResult, Markers, MediaSegment, MediaSourceInfo, Quality,
-    SegmentKind, StreamChoice, Tracks, normalize_server_url, profile,
+    SegmentKind, StreamChoice, Tracks, normalize_server_url,
 };
 use crate::nav::Nav;
-use crate::player::{MediaPlayer, SPEED_SUPPORTED, Source, Speed, Status};
+use crate::player::{MediaPlayer, Source, Speed, Status};
 use crate::queue;
 use crate::store::{
     self, DownloadIndex, DownloadKey, DownloadRecord, Paths, PendingDownload, Session, Settings,
@@ -149,9 +149,9 @@ pub struct Audio {
 
 impl Audio {
     /// Whether there's another track to switch to: the server can always send a stream with
-    /// it, but a downloaded file only has what it holds and needs a player that switches.
+    /// it, but a downloaded file only has what it holds.
     pub const fn switchable(&self, local: bool) -> bool {
-        self.tracks.len() > 1 && (!local || (self.in_file && profile::SWITCHES_AUDIO_IN_FILE))
+        self.tracks.len() > 1 && (!local || self.in_file)
     }
 
     /// The track playing, or the one a restart still opening will play.
@@ -702,7 +702,7 @@ impl App {
         }
         // A stream still opening (for another pick) is replaced by one with this track too.
         let restarting = self.opening.as_deref() == Some(np.item.id.as_str());
-        if np.audio.in_file && profile::SWITCHES_AUDIO_IN_FILE && !restarting {
+        if np.audio.in_file && !restarting {
             np.player.select_audio(nth);
             np.audio.current = Some(index);
             if let Some(choice) = np.choice.as_mut() {
@@ -1869,13 +1869,8 @@ impl App {
                 .cloned()
                 .unwrap_or_default();
             let player = MediaPlayer::open(&Source::File(path), item.is_audio(), start, waker);
-            let current = if profile::SWITCHES_AUDIO_IN_FILE {
-                let pick = audio::pick(&kept, self.settings.audio_language.as_deref());
-                select_in_file(&player, &kept, pick);
-                pick
-            } else {
-                kept.file_default_audio()
-            };
+            let current = audio::pick(&kept, self.settings.audio_language.as_deref());
+            select_in_file(&player, &kept, current);
             // Reported to the server when it's the one in use and reachable.
             let choice = self.client_for(&item).map(|_| StreamChoice {
                 url: String::new(),
@@ -1911,11 +1906,7 @@ impl App {
 
     /// The speed `item` starts at (see `Settings::starting_speed`).
     fn starting_speed(&self, item: &BaseItem) -> Speed {
-        if SPEED_SUPPORTED {
-            self.settings.starting_speed(item.is_audio())
-        } else {
-            Speed::NORMAL
-        }
+        self.settings.starting_speed(item.is_audio())
     }
 
     /// Streams `item` at the chosen quality and `speed` from `start` (or where the server says
@@ -2004,7 +1995,7 @@ impl App {
                         // A direct stream is the whole file; a transcode holds only the track
                         // asked for.
                         let in_file = choice.method == "DirectPlay";
-                        if in_file && profile::SWITCHES_AUDIO_IN_FILE {
+                        if in_file {
                             select_in_file(&player, &source, choice.audio);
                         }
                         let audio = Audio {
@@ -2404,7 +2395,7 @@ impl App {
     /// Plays at `speed`. For audio it's kept for later items too (see `starting_speed`).
     pub fn set_speed(&mut self, speed: Speed) {
         self.menu = None;
-        let Some(np) = self.playing.as_mut().filter(|_| SPEED_SUPPORTED) else {
+        let Some(np) = self.playing.as_mut() else {
             return;
         };
         if speed == np.player.speed() {
