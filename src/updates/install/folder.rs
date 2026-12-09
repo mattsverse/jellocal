@@ -46,11 +46,30 @@ pub fn install(dir: &Path, files: &[(PathBuf, Vec<u8>)], exe: &Path, running: &P
         return Err(e);
     }
 
+    let Some(new_exe) = staged
+        .iter()
+        .find(|(rel, _)| rel == exe)
+        .map(|(_, new)| new)
+    else {
+        remove_all(staged.iter().map(|(_, new)| new));
+        return Err(Error::Install(format!(
+            "the download doesn't hold {}",
+            exe.display()
+        )));
+    };
+
     let mut swapped = Vec::new();
-    let mut new_exe = None;
+    // Retired first, under the names the last release listed, before the new files arrive: a
+    // release that renamed `Example.dll` to `example.dll` retires the one and adds the other,
+    // whether the folder tells case apart or not.
+    let shipped: Vec<&Path> = files.iter().map(|(rel, _)| rel.as_path()).collect();
+    if let Err(e) = retire(dir, &previous, &shipped, &mut swapped) {
+        undo(&swapped);
+        remove_all(staged.iter().map(|(_, new)| new));
+        return Err(e);
+    }
     for (rel, new) in &staged {
         if rel == exe {
-            new_exe = Some(new);
             continue;
         }
         match swap(new, &dir.join(rel)) {
@@ -61,20 +80,6 @@ pub fn install(dir: &Path, files: &[(PathBuf, Vec<u8>)], exe: &Path, running: &P
                 return Err(e);
             }
         }
-    }
-    let Some(new_exe) = new_exe else {
-        undo(&swapped);
-        remove_all(staged.iter().map(|(_, new)| new));
-        return Err(Error::Install(format!(
-            "the download doesn't hold {}",
-            exe.display()
-        )));
-    };
-    let shipped: Vec<&Path> = files.iter().map(|(rel, _)| rel.as_path()).collect();
-    if let Err(e) = retire(dir, &previous, &shipped, &mut swapped) {
-        undo(&swapped);
-        remove_all(std::iter::once(new_exe));
-        return Err(e);
     }
     // The running executable can't be overwritten either, but can be renamed like the rest.
     match swap(new_exe, running) {
@@ -109,23 +114,6 @@ fn previous_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether `a` and `b`, relative paths, name the same file on Windows: the same components,
-/// whatever their case.
-fn same_name(a: &Path, b: &Path) -> bool {
-    let mut a = a.components();
-    let mut b = b.components();
-    loop {
-        match (a.next(), b.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y))
-                if x.as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy()) => {}
-            _ => return false,
-        }
-    }
-}
-
 /// Moves aside the files the installed release listed (`previous`) that the new one doesn't
 /// ship, recording each in `swapped` so they can be put back.
 fn retire(
@@ -136,9 +124,7 @@ fn retire(
 ) -> Result<()> {
     for rel in previous {
         let path = dir.join(rel);
-        // Windows file names ignore case: a release that renamed `Example.dll` to `example.dll`
-        // has just put the latter where the former was, and still ships it.
-        if shipped.iter().any(|s| same_name(s, rel)) || !path.is_file() {
+        if shipped.contains(&rel.as_path()) || !path.is_file() {
             continue;
         }
         let aside = free_aside(&path);
@@ -358,6 +344,16 @@ mod tests {
             read(&dir, "lib/example.dll"),
             "new",
             "not retired as the old name"
+        );
+        // Listed, not `exists`: a folder that ignores case finds either name.
+        let names: Vec<_> = std::fs::read_dir(dir.join("lib"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["example.dll"],
+            "the old spelling is gone, in either kind of folder"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
