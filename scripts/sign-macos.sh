@@ -21,6 +21,11 @@ app="$PWD/dist/Jellocal.app"
 }
 # A nightly's bundle shows the release it leads up to: its version without -nightly.N.
 [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" == "${version%%-*}" ]]
+# Releases play with GStreamer, which they carry (scripts/bundle-macos.sh with GSTREAMER_ROOT).
+[[ -d "$app/Contents/Frameworks/GStreamer.framework/Versions/1.0/lib/gstreamer-1.0" ]] || {
+  echo 'Releases carry GStreamer; build with GSTREAMER_ROOT set.' >&2
+  exit 1
+}
 lipo "$app/Contents/MacOS/jellocal" -verify_arch arm64 x86_64 || {
   echo 'Releases must be universal; build with scripts/bundle-macos.sh --universal.' >&2
   exit 1
@@ -73,8 +78,11 @@ print(matches[0])
 ')"
 xcrun notarytool store-credentials jellocal --keychain "$keychain" \
   --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD"
+# GStreamer's libraries and plugins first: the app's signature covers them only once they're signed.
+source scripts/sign-frameworks.sh
+sign_frameworks "$app" --sign "$identity" --keychain "$keychain" --options runtime --timestamp
 codesign --force --sign "$identity" --keychain "$keychain" \
-  --options runtime --timestamp "$app"
+  --options runtime --timestamp --entitlements assets/macos/entitlements.plist "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 notarize() {

@@ -63,7 +63,23 @@ fn replaced_by_init() -> App {
     unreachable!("the state is built by App::init")
 }
 
+/// What this build's `GStreamer` plays, in Jellyfin's names, for `jellocal --formats`: CI checks
+/// a packaged app's with it.
+#[cfg(gst_player)]
+#[expect(clippy::print_stdout, reason = "a command-line report")]
+fn print_formats() {
+    let formats = player::formats::installed();
+    println!("containers: {}", formats.containers.join(" "));
+    println!("video: {}", formats.video.join(" "));
+    println!("audio: {}", formats.audio.join(" "));
+}
+
 fn main() {
+    #[cfg(gst_player)]
+    if std::env::args().nth(1).as_deref() == Some("--formats") {
+        print_formats();
+        return;
+    }
     let spec = AppSpec {
         setup: Some(setup),
         poll: Some(poll),
@@ -88,6 +104,7 @@ fn main() {
             ready.update(|s, _| {
                 s.resume_session();
                 s.clean_up_partials();
+                s.clean_up_after_update();
                 s.schedule_update_check(Duration::from_secs(5));
             });
         })

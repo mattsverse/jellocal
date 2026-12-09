@@ -39,53 +39,48 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/install-system-deps
-      # GStreamer for the `gstreamer` feature, which the lint and the player tests below build
-      # (Linux has it already). Homebrew's formula has the plugins too.
-      - name: Install GStreamer (macOS)
-        if: runner.os == 'macOS'
-        run: brew install gstreamer
-      # On Windows the official MSVC installer (runtime, plugins and development files), cached:
-      # it's over 500 MB. Bump the version in both the key and the URL.
-      - name: Restore GStreamer (Windows)
-        if: runner.os == 'Windows'
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.6
+          # Only what this job runs: rust, mbx and python (the release helpers on Linux, the bundle's
+          # Info.plist on macOS, and scripts/gstreamer.py on macOS and Windows). The hooks' tools
+          # and the website's bun stay local.
+          install_args: rust mr-boxington python
+      # Uses the mbx that mise installed (no `version`), and keeps the cache in the GitHub cache.
+      # It saves only after a push to main; PRs and the merge queue restore without saving.
+      # mise.toml's mr_boxington option sends plain `cargo` through mbx.
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+      # GStreamer for the `gstreamer` feature, which the lint, the player tests and the macOS
+      # bundle below build: on macOS and Windows the official binaries releases ship
+      # (scripts/gstreamer.py), cached until the script changes; Linux has the system's.
+      - name: Locate GStreamer
+        if: runner.os != 'Linux'
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then root='C:/gstreamer'; else root="$HOME/gstreamer"; fi
+          echo "GSTREAMER_ROOT=$root" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$root/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Restore GStreamer
+        if: runner.os != 'Linux'
         id: gstreamer-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: C:\gstreamer
-          key: gstreamer-msvc-x86_64-1.28.9
-      - name: Install GStreamer (Windows)
-        if: runner.os == 'Windows' && steps.gstreamer-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          $installer = "$env:RUNNER_TEMP\gstreamer.exe"
-          Invoke-WebRequest -Uri https://gstreamer.freedesktop.org/data/pkg/windows/1.28.9/msvc/gstreamer-1.0-msvc-x86_64-1.28.9.exe -OutFile $installer
-          $p = Start-Process $installer -Wait -PassThru -ArgumentList '/VERYSILENT', '/NORESTART', '/ALLUSERS', '/TYPE=devel', '/DIR=C:\gstreamer\1.0\msvc_x86_64'
-          if ($p.ExitCode -ne 0) { throw "GStreamer's installer exited with $($p.ExitCode)" }
+          path: ${{ env.GSTREAMER_ROOT }}
+          key: gstreamer-${{ runner.os }}-${{ hashFiles('scripts/gstreamer.py') }}
+      - name: Fetch GStreamer
+        if: runner.os != 'Linux' && steps.gstreamer-cache.outputs.cache-hit != 'true'
+        run: python scripts/gstreamer.py fetch --dest "$GSTREAMER_ROOT"
       # The DLLs on PATH for the tests, and a real pkg-config (the runner's Strawberry Perl one
       # can't read GStreamer's .pc files): GStreamer's own if it ships one, else pkgconfiglite.
       - name: Point the build at GStreamer (Windows)
         if: runner.os == 'Windows'
         run: |
-          root='C:\gstreamer\1.0\msvc_x86_64'
-          printf '%s\n' "$root\bin" >> "$GITHUB_PATH"
-          printf '%s\n' "PKG_CONFIG_PATH=$root\lib\pkgconfig" >> "$GITHUB_ENV"
-          if [ -e "/c/gstreamer/1.0/msvc_x86_64/bin/pkg-config.exe" ]; then
-            printf '%s\n' "PKG_CONFIG=$root\bin\pkg-config.exe" >> "$GITHUB_ENV"
+          printf '%s\n' "$GSTREAMER_ROOT/bin" >> "$GITHUB_PATH"
+          if [ -e "$GSTREAMER_ROOT/bin/pkg-config.exe" ]; then
+            printf '%s\n' "PKG_CONFIG=$GSTREAMER_ROOT/bin/pkg-config.exe" >> "$GITHUB_ENV"
           else
             choco install -y --no-progress pkgconfiglite
-            echo 'PKG_CONFIG=C:\ProgramData\chocolatey\bin\pkg-config.exe' >> "$GITHUB_ENV"
+            echo 'PKG_CONFIG=C:/ProgramData/chocolatey/bin/pkg-config.exe' >> "$GITHUB_ENV"
           fi
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.6
-          # Only what this job runs: rust and mbx everywhere, plus python for the release helpers
-          # (Linux) and the bundle's Info.plist (macOS). The hooks' tools and the website's bun stay
-          # local.
-          install_args: ${{ runner.os == 'Windows' && 'rust mr-boxington' || 'rust mr-boxington python' }}
-      # Uses the mbx that mise installed (no `version`), and keeps the cache in the GitHub cache.
-      # It saves only after a push to main; PRs and the merge queue restore without saving.
-      # mise.toml's mr_boxington option sends plain `cargo` through mbx.
-      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --check
@@ -96,10 +91,22 @@ jobs:
       # Linux's plain test run covers these already.
       - name: Test the GStreamer player
         if: runner.os != 'Linux'
-        # GStreamer's own warnings and errors, which it writes straight to stderr.
         env:
+          # GStreamer's own warnings and errors, which it writes straight to stderr.
           GST_DEBUG: "2"
+          # The test binaries' rpath points nowhere (the app's points into its bundle).
+          DYLD_FALLBACK_LIBRARY_PATH: ${{ runner.os == 'macOS' && format('{0}/lib', env.GSTREAMER_ROOT) || '' }}
         run: 'cargo test --locked --features gstreamer player::'
+      # The app with the GStreamer it carries, as releases package it, and nothing else in reach.
+      - name: Check the packaged GStreamer (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --features gstreamer
+          staged=target/gstreamer-package
+          rm -rf "$staged" && mkdir -p "$staged"
+          cp target/debug/jellocal.exe "$staged/"
+          python scripts/gstreamer.py bundle --root "$GSTREAMER_ROOT" --dest "$staged" --binary "$staged/jellocal.exe"
+          python scripts/gstreamer.py check --exe "$staged/jellocal.exe"
       - name: Check release helpers
         if: runner.os == 'Linux'
         run: |
@@ -107,13 +114,15 @@ jobs:
           python3 scripts/release.py check-config
           bash -n scripts/*.sh
       # An unoptimized bundle: it reuses the test build, while still checking the script, the
-      # Info.plist and the signing. The release-profile build runs on main (bundle job) and in
-      # the release workflow.
+      # Info.plist, the GStreamer it carries (GSTREAMER_ROOT is set) and the signing. The
+      # release-profile build runs on main (bundle job) and in the release workflow.
       - name: Build app bundle
         if: runner.os == 'macOS'
         run: |
-          plutil -lint assets/macos/Info.plist
+          plutil -lint assets/macos/Info.plist assets/macos/entitlements.plist
           bash scripts/bundle-macos.sh --dev
+          codesign --verify --deep --strict --verbose=2 dist/Jellocal.app
+          python scripts/gstreamer.py check --exe dist/Jellocal.app/Contents/MacOS/jellocal
 
   bundle:
     name: bundle (release, macos-15)
@@ -136,5 +145,19 @@ jobs:
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
         with:
           cache-key-suffix: bundle
+      # As releases build it, with the GStreamer it carries (the check job's cached copy).
+      - name: Restore GStreamer
+        id: gstreamer-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/gstreamer
+          key: gstreamer-${{ runner.os }}-${{ hashFiles('scripts/gstreamer.py') }}
+      - name: Fetch GStreamer
+        if: steps.gstreamer-cache.outputs.cache-hit != 'true'
+        run: python scripts/gstreamer.py fetch --dest "$HOME/gstreamer"
       - name: Build app bundle
-        run: bash scripts/bundle-macos.sh
+        env:
+          GSTREAMER_ROOT: /Users/runner/gstreamer
+        run: |
+          bash scripts/bundle-macos.sh
+          python scripts/gstreamer.py check --exe dist/Jellocal.app/Contents/MacOS/jellocal

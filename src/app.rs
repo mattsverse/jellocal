@@ -2758,6 +2758,13 @@ impl App {
         });
     }
 
+    /// Removes what the last update replaced but couldn't remove while the app ran (on Windows,
+    /// its DLLs), off the UI thread.
+    pub fn clean_up_after_update(&self) {
+        let install = self.updater.install.clone();
+        spawn("clean-update", move || updates::clean_up(&install));
+    }
+
     /// Brings watched positions in step with the server: local changes it hasn't heard about
     /// (an offline watch) are pushed, and newer ones from elsewhere are taken, whichever side
     /// changed last (see `sync`). Only the server in use's downloads: another's sync when it's

@@ -6,6 +6,8 @@
 
 #[cfg(any(target_os = "linux", windows))]
 mod archive;
+#[cfg(any(windows, test))]
+mod folder;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -163,6 +165,21 @@ pub fn sha256(data: &[u8]) -> String {
         .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
         .collect()
 }
+
+/// Removes what an earlier update left behind once the app restarted: the files it replaced that
+/// were still in use. Blocking.
+#[cfg(windows)]
+pub fn clean_up(install: &Install) {
+    if let Install::Binary { exe } = install
+        && let Some(dir) = exe.parent()
+    {
+        folder::clean_up(dir);
+    }
+}
+
+/// Nothing to clean up: on macOS and Linux a file in use can be replaced.
+#[cfg(not(windows))]
+pub const fn clean_up(_install: &Install) {}
 
 /// Puts the downloaded, verified release `archive` in place of `install`. Blocking.
 pub fn replace(install: &Install, archive: &[u8]) -> Result<()> {

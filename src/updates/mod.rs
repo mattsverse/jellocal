@@ -20,7 +20,7 @@ mod version;
 use std::io::Read as _;
 use std::time::Duration;
 
-pub use install::Install;
+pub use install::{Install, clean_up};
 pub use release::{Available, Track};
 pub use version::Version;
 

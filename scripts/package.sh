@@ -7,7 +7,18 @@ cd "$(dirname "$0")/.."
 target="${1:?Usage: $0 <rust target triple>}"
 # CI passes the validated version; locally, read it from Cargo.toml.
 version="${VERSION:-$(python3 scripts/release.py version)}"
-cargo build --release --locked --target "$target" --target-dir "$PWD/target"
+# On Windows, with GSTREAMER_ROOT (from `scripts/gstreamer.py fetch`, as releases do), the app
+# plays with GStreamer and the archive carries the parts of it that it uses. Without it, it plays
+# with Media Foundation. Linux always uses the system's GStreamer.
+features=()
+if [[ "$target" == *-windows-* && -n "${GSTREAMER_ROOT:-}" ]]; then
+  features=(--features gstreamer)
+  export PKG_CONFIG_PATH="$GSTREAMER_ROOT/lib/pkgconfig"
+  if [[ -e "$GSTREAMER_ROOT/bin/pkg-config.exe" ]]; then
+    export PKG_CONFIG="$GSTREAMER_ROOT/bin/pkg-config.exe"
+  fi
+fi
+cargo build --release --locked ${features[@]+"${features[@]}"} --target "$target" --target-dir "$PWD/target"
 
 name="jellocal-$version-$target"
 staging="$PWD/target/package/$name"
@@ -17,6 +28,10 @@ cp README.md LICENSE "$staging/"
 case "$target" in
   *-windows-*)
     cp "target/$target/release/jellocal.exe" "$staging/"
+    if [[ "${#features[@]}" -gt 0 ]]; then
+      python scripts/gstreamer.py bundle --root "$GSTREAMER_ROOT" --dest "$staging" \
+        --binary "$staging/jellocal.exe"
+    fi
     rm -f "dist/$name.zip"
     (cd "$staging/.." && pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '../../dist/$name.zip'")
     echo "Ready: dist/$name.zip"
