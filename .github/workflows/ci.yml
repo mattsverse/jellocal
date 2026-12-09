@@ -23,6 +23,9 @@ env:
   # the first cargo command; on Windows that built cargo-nextest from source (~6 min).
   MISE_AUTO_INSTALL: "false"
   CARGO_TERM_COLOR: always
+  # Backtraces keep their line numbers, and the cached target tree is ~40% smaller than with full
+  # debug info (the GitHub cache holds 10 GB for every OS together).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 defaults:
   run:
@@ -52,7 +55,11 @@ jobs:
       # Uses the mbx that mise installed (no `version`), and keeps the cache in the GitHub cache.
       # It saves only after a push to main; PRs and the merge queue restore without saving.
       # mise.toml's mr_boxington option sends plain `cargo` through mbx.
+      # v2: the build changed (no separate clippy tree, less debug info), and v1's Windows tree had
+      # grown to 24 GB on disk from artifacts no build uses any more.
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        with:
+          cache-generation: v2
       # GStreamer, which the app plays with everywhere: on macOS and Windows the official binaries
       # releases ship (scripts/gstreamer.py), cached until the script changes; Linux has the
       # system's.
@@ -87,15 +94,28 @@ jobs:
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      # Clippy as the compiler of this crate's own targets, so a single build both lints and
+      # compiles: dependencies build once, rather than once checked for clippy and again for the
+      # tests. Set after the mbx action so it can't touch the cache key. `build --all-targets`
+      # covers the binary and its test harness (`cargo test` alone builds only the harness, which
+      # skips #[cfg(not(test))] code), as `clippy --all-targets` does. No --all-features: the only
+      # feature, `tooling`, switches on Rune's tooling, which debug builds have anyway, and no
+      # code in this crate depends on it.
+      - name: Lint with every build
+        run: |
+          driver="$(rustc --print sysroot)/bin/clippy-driver"
+          [[ "$RUNNER_OS" == Windows ]] && driver+=.exe
+          echo "RUSTC_WORKSPACE_WRAPPER=$driver" >> "$GITHUB_ENV"
+          echo 'CLIPPY_ARGS=-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__' >> "$GITHUB_ENV"
+      - name: Build and lint
+        run: cargo build --all-targets --locked
       - name: Test
         env:
           # GStreamer's own warnings and errors, which it writes straight to stderr.
           GST_DEBUG: "2"
           # The test binaries' rpath points nowhere (the app's points into its bundle).
           DYLD_FALLBACK_LIBRARY_PATH: ${{ runner.os == 'macOS' && format('{0}/lib', env.GSTREAMER_ROOT) || '' }}
-        run: cargo test --locked
+        run: cargo test --all-targets --locked
       # The app with the GStreamer it carries, as releases package it, and nothing else in reach.
       - name: Check the packaged GStreamer (Windows)
         if: runner.os == 'Windows'
@@ -114,7 +134,7 @@ jobs:
           bash -n scripts/*.sh
       # An unoptimized bundle: it reuses the test build, while still checking the script, the
       # Info.plist, the GStreamer it carries (GSTREAMER_ROOT is set) and the signing. The
-      # release-profile build runs on main (bundle job) and in the release workflow.
+      # release-profile universal build runs in the release workflow, nightly from main.
       - name: Build app bundle
         if: runner.os == 'macOS'
         run: |
@@ -123,40 +143,3 @@ jobs:
           codesign --verify --deep --strict --verbose=2 dist/Jellocal.app
           python scripts/gstreamer.py check --exe dist/Jellocal.app/Contents/MacOS/jellocal
 
-  bundle:
-    name: bundle (release, macos-15)
-    # Post-merge only, not in PRs or the merge queue: a release-only build failure is rare, and
-    # the release workflow builds the same thing before publishing. Its own job keeps release
-    # artifacts out of the PR caches.
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.6
-          install_args: rust mr-boxington python
-      # Its own key: the cache key covers the OS and rustc, not the job, so it would otherwise
-      # share an entry with check (macos-15).
-      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
-        with:
-          cache-key-suffix: bundle
-      # As releases build it, with the GStreamer it carries (the check job's cached copy).
-      - name: Restore GStreamer
-        id: gstreamer-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/gstreamer
-          key: gstreamer-${{ runner.os }}-${{ hashFiles('scripts/gstreamer.py') }}
-      - name: Fetch GStreamer
-        if: steps.gstreamer-cache.outputs.cache-hit != 'true'
-        run: python scripts/gstreamer.py fetch --dest "$HOME/gstreamer"
-      - name: Build app bundle
-        env:
-          GSTREAMER_ROOT: /Users/runner/gstreamer
-        run: |
-          bash scripts/bundle-macos.sh
-          python scripts/gstreamer.py check --exe dist/Jellocal.app/Contents/MacOS/jellocal
