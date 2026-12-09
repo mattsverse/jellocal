@@ -202,9 +202,10 @@ mod tests {
         ]);
         let mut files = unpack_all(&archive).unwrap();
         files.sort();
+        // Sorted like `files`.
         let expected: Vec<(std::path::PathBuf, Vec<u8>)> = vec![
-            (BINARY.into(), b"exe".to_vec()),
             ("gstreamer-1.0-0.dll".into(), b"dll".to_vec()),
+            (BINARY.into(), b"exe".to_vec()),
             (
                 Path::new("lib/gstreamer-1.0/gstplayback.dll").to_owned(),
                 b"plugin".to_vec(),
