@@ -109,6 +109,23 @@ fn previous_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether `a` and `b`, relative paths, name the same file on Windows: the same components,
+/// whatever their case.
+fn same_name(a: &Path, b: &Path) -> bool {
+    let mut a = a.components();
+    let mut b = b.components();
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y))
+                if x.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy()) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Moves aside the files the installed release listed (`previous`) that the new one doesn't
 /// ship, recording each in `swapped` so they can be put back.
 fn retire(
@@ -119,7 +136,9 @@ fn retire(
 ) -> Result<()> {
     for rel in previous {
         let path = dir.join(rel);
-        if shipped.contains(&rel.as_path()) || !path.is_file() {
+        // Windows file names ignore case: a release that renamed `Example.dll` to `example.dll`
+        // has just put the latter where the former was, and still ships it.
+        if shipped.iter().any(|s| same_name(s, rel)) || !path.is_file() {
             continue;
         }
         let aside = free_aside(&path);
@@ -322,6 +341,23 @@ mod tests {
         assert_eq!(
             read(&dir, MANIFEST),
             "app.exe\nlib/gstreamer-1.0/kept.dll\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_renamed_only_in_case_is_kept() {
+        let dir = temp("folder-case");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("app.exe"), "old app").unwrap();
+        std::fs::write(dir.join("lib/Example.dll"), "old").unwrap();
+        std::fs::write(dir.join(MANIFEST), "app.exe\nlib/Example.dll\n").unwrap();
+        let new = files(&[("app.exe", "new app"), ("lib/example.dll", "new")]);
+        install(&dir, &new, Path::new("app.exe"), &dir.join("app.exe")).unwrap();
+        assert_eq!(
+            read(&dir, "lib/example.dll"),
+            "new",
+            "not retired as the old name"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
