@@ -41,9 +41,9 @@ access token is kept in the OS credential store (Keychain, Credential Manager, S
 | Windows | GStreamer carried in the app, as on macOS | As on macOS | Server transcodes to MKV |
 | Linux | The system's GStreamer, as on macOS | Whatever the installed plugins decode | Server transcodes to MKV |
 
-HDR (HDR10, HDR10+, HLG, and Dolby Vision with an HDR10, HLG or SDR base layer) plays as it is
-and is tone-mapped to the display; only Dolby Vision profile 5, which has no such base layer, is
-converted by the server. On macOS, video decoded by the hardware (VideoToolbox) is drawn straight
+HDR (HDR10, HDR10+, HLG, and Dolby Vision with an HDR10, HLG or SDR base layer, profile 7's
+included) plays as it is and is tone-mapped to the display; only Dolby Vision profile 5, which
+has no such base layer, is converted by the server. On macOS, video decoded by the hardware (VideoToolbox) is drawn straight
 from the decoder's memory, without a copy.
 
 On Linux, building needs GStreamer's development headers, and playback needs the plugin sets:

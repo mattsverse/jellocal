@@ -196,6 +196,8 @@ pub const PLAYABLE_RANGES: Option<&[&str]> = if cfg!(gst_player) {
         "DOVIWithHDR10",
         "DOVIWithHLG",
         "DOVIWithHDR10Plus",
+        // Profile 7: an HDR10 base layer and an enhancement layer, which decoders skip.
+        "DOVIWithEL",
         "DOVIWithELHDR10Plus",
     ])
 } else {
@@ -498,7 +500,13 @@ mod tests {
         ] {
             assert!(ranges.contains(&playable), "{playable} plays: {ranges:?}");
         }
-        for converted in ["DOVI", "DOVIInvalid", "DOVIWithEL"] {
+        for playable in ["DOVIWithEL", "DOVIWithELHDR10Plus"] {
+            assert!(
+                ranges.contains(&playable),
+                "{playable} plays its base layer"
+            );
+        }
+        for converted in ["DOVI", "DOVIInvalid"] {
             assert!(!ranges.contains(&converted), "{converted} is converted");
         }
     }

@@ -1154,12 +1154,14 @@ mod tests {
             &file,
         );
         let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
-        wait_until("a frame", || player.surface().latest().is_some());
-        let in_place = player
-            .shared
-            .in_place
-            .load(std::sync::atomic::Ordering::Relaxed);
-        assert!(in_place > 0, "no frame was shown in place");
+        // Counted just after Rune has the frame: waiting for the count waits for both.
+        wait_until("a frame shown in place", || {
+            player
+                .shared
+                .in_place
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        });
         let frame = player.surface().latest().unwrap();
         assert_eq!(frame.size, [320, 240]);
     }
@@ -1192,12 +1194,14 @@ mod tests {
             return;
         }
         let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
-        wait_until("a frame", || player.surface().latest().is_some());
-        let in_place = player
-            .shared
-            .in_place
-            .load(std::sync::atomic::Ordering::Relaxed);
-        assert!(in_place > 0, "no frame was shown in place");
+        // Counted just after Rune has the frame: waiting for the count waits for both.
+        wait_until("a frame shown in place", || {
+            player
+                .shared
+                .in_place
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        });
         let frame = player.surface().latest().unwrap();
         assert!(
             matches!(frame.format, Format::P010Video | Format::P010Full),
