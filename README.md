@@ -78,11 +78,13 @@ root='C:/gstreamer'                    # pkg-config reads Windows paths
 export PKG_CONFIG_PATH="$root/lib/pkgconfig" PKG_CONFIG="$root/bin/pkg-config.exe"
 ```
 
-(If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one.)
+(If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one: point
+`PKG_CONFIG` at `C:/ProgramData/chocolatey/bin/pkg-config.exe` instead.)
 
 Downloads keep the original file when this platform can open it; otherwise the server converts it
-(into MKV). A converted download can't resume after an interruption and shows
-no total size, since the server doesn't know the size ahead of time.
+into a format the installed plugins read (usually MKV for video, MP3 for music). A converted
+download can't resume after an interruption and shows no total size, since the server doesn't
+know the size ahead of time.
 
 Quick Connect must be enabled on the server (Dashboard → General). Downloading respects the
 account's "Allow media downloading" permission.
