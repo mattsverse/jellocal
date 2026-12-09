@@ -27,15 +27,10 @@ pub enum ApiError {
     Other(String),
 }
 
-/// Jellyfin's stream option for the video ranges it may copy `codec` in (`{codec}-rangetype`).
-fn range_option(codec: &str) -> &'static str {
-    match codec {
-        "h264" => "h264-rangetype",
-        "hevc" => "hevc-rangetype",
-        "av1" => "av1-rangetype",
-        "vp9" => "vp9-rangetype",
-        _ => "rangetype",
-    }
+/// Jellyfin's stream option `{codec}-{option}`, such as `hevc-rangetype`: a limit on what it may
+/// copy of that codec rather than re-encode.
+fn codec_option(codec: &str, option: &str) -> String {
+    format!("{codec}-{option}")
 }
 
 impl std::fmt::Display for ApiError {
@@ -803,9 +798,8 @@ impl Client {
                     .into(),
             )
         };
-        let conversion = profile::conversion().ok_or_else(unplayable)?;
         if item.is_audio() {
-            let (ext, codec) = conversion.music.ok_or_else(unplayable)?;
+            let (ext, codec) = profile::music_conversion().ok_or_else(unplayable)?;
             let query = query_string(&[
                 ("static", "false"),
                 ("mediaSourceId", &source.id),
@@ -821,6 +815,7 @@ impl Client {
             );
             return Ok((url, ext.into(), None));
         }
+        let conversion = profile::conversion().ok_or_else(unplayable)?;
         let ext = conversion.container;
         let session = uuid::Uuid::new_v4().simple().to_string();
         let mut params = vec![
@@ -834,6 +829,8 @@ impl Client {
         if let Some(index) = audio {
             params.push(("audioStreamIndex", index.to_string()));
         }
+        // Per-codec limits on what may be copied (`{codec}-{option}`).
+        let mut options: Vec<(String, String)> = Vec::new();
         if let (Some((_, height)), Some(width), Some(video)) =
             (quality.cap(), quality.max_width(), quality.video_bitrate())
         {
@@ -858,11 +855,22 @@ impl Client {
             // otherwise re-encoded, which tone-maps HDR on a server set up to.
             if let Some(ranges) = profile::PLAYABLE_RANGES {
                 for codec in &conversion.video {
-                    params.push((range_option(codec), ranges.join(",")));
+                    options.push((codec_option(codec, "rangetype"), ranges.join(",")));
+                }
+            }
+            // Nor copied deeper than this player's decoders of the codec take, as the profile
+            // says for direct play (`openh264dec` takes no High 10).
+            for codec in profile::eight_bit_only() {
+                if conversion.video.contains(codec) {
+                    options.push((codec_option(codec, "videobitdepth"), "8".to_owned()));
                 }
             }
         }
-        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let pairs: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .chain(options.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .collect();
         let query = query_string(&pairs);
         let url = format!(
             "{}/Videos/{}/stream.{ext}?{query}&{}",
@@ -1314,6 +1322,10 @@ mod tests {
             // Copied only in a range this player shows.
             let ranges = ranges.join("%2C");
             assert!(dl.contains(&format!("hevc-rangetype={ranges}")), "{dl}");
+        }
+        for codec in profile::eight_bit_only() {
+            // Not copied deeper than this player's decoders take: 10-bit H.264 is re-encoded.
+            assert!(dl.contains(&format!("{codec}-videobitdepth=8")), "{dl}");
         }
         assert!(
             !dl.contains("maxWidth") && !dl.contains("maxAudioChannels"),

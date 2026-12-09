@@ -31,7 +31,8 @@ fn installed() -> &'static Formats {
         ],
         video: vec!["h264", "hevc", "vp9", "av1"],
         audio: vec!["aac", "mp3", "flac", "opus", "vorbis", "ac3", "eac3"],
-        eight_bit_only: vec![],
+        // As with `openh264dec` the only H.264 decoder.
+        eight_bit_only: vec!["h264"],
     })
 }
 
@@ -67,8 +68,6 @@ pub struct Conversion {
     pub video: Vec<&'static str>,
     /// The codec of a converted video's sound.
     pub audio: &'static str,
-    /// The container and codec of converted music, if there's one this player reads.
-    pub music: Option<(&'static str, &'static str)>,
 }
 
 /// Containers the server writes a progressive stream in, the preferred first.
@@ -113,9 +112,43 @@ pub fn conversion() -> Option<Conversion> {
             },
             video: vec!["h264", "hevc"],
             audio: "aac",
-            music: Some(("mp3", "mp3")),
         })
     }
+}
+
+/// The container and codec the server converts music into, for this player; `None` when it
+/// reads none of them. Separate from [`conversion`]: a machine can play MP3 without any video
+/// decoder the server writes for.
+#[cfg_attr(
+    not(gst_player),
+    expect(
+        clippy::unnecessary_wraps,
+        clippy::missing_const_for_fn,
+        reason = "Rune's player always plays MP3; GStreamer may play none of the server's music"
+    )
+)]
+pub fn music_conversion() -> Option<(&'static str, &'static str)> {
+    #[cfg(gst_player)]
+    {
+        music_for(installed())
+    }
+    #[cfg(not(gst_player))]
+    {
+        Some(("mp3", "mp3"))
+    }
+}
+
+/// The video codecs this player's decoders take only in 8 bits (see `Formats::eight_bit_only`):
+/// a 10-bit file of one is converted, never copied.
+#[cfg(gst_player)]
+pub fn eight_bit_only() -> &'static [&'static str] {
+    &installed().eight_bit_only
+}
+
+/// Rune's player gives no such limit.
+#[cfg(not(gst_player))]
+pub const fn eight_bit_only() -> &'static [&'static str] {
+    &[]
 }
 
 /// The conversion the installed `formats` play: the first container, codecs and music format
@@ -132,16 +165,20 @@ fn conversion_for(formats: &Formats) -> Option<Conversion> {
         .filter(|v| has(&formats.video, v))
         .collect();
     let audio = *CONVERTED_AUDIO.iter().find(|a| has(&formats.audio, a))?;
-    let music = CONVERTED_MUSIC
-        .iter()
-        .copied()
-        .find(|(c, a)| has(&formats.containers, c) && has(&formats.audio, a));
     (!video.is_empty()).then_some(Conversion {
         container,
         video,
         audio,
-        music,
     })
+}
+
+/// The first music conversion of the server's that the installed `formats` play.
+#[cfg(gst_player)]
+fn music_for(formats: &Formats) -> Option<(&'static str, &'static str)> {
+    CONVERTED_MUSIC
+        .iter()
+        .copied()
+        .find(|(c, a)| formats.containers.contains(c) && formats.audio.contains(a))
 }
 
 /// The video ranges (Jellyfin's `VideoRangeType`) this player shows as they are; `None` for any.
@@ -195,9 +232,9 @@ fn progressive_transcode(conversion: &Conversion, channels: u8) -> Value {
     })
 }
 
-/// Converted music, if this player reads any the server makes.
-fn music_transcode(conversion: Option<&Conversion>) -> Option<Value> {
-    let (container, codec) = conversion?.music?;
+/// Converted music in `music`'s container and codec, if this player reads any the server makes.
+fn music_transcode(music: Option<(&str, &str)>) -> Option<Value> {
+    let (container, codec) = music?;
     Some(json!({
         "Container": container,
         "Type": "Audio",
@@ -300,7 +337,7 @@ fn gstreamer_profile(formats: &Formats) -> Value {
     let transcodes: Vec<Value> = conversion
         .iter()
         .map(|c| progressive_transcode(c, 6))
-        .chain(music_transcode(conversion.as_ref()))
+        .chain(music_transcode(music_for(formats)))
         .collect();
     profile(&direct, &transcodes, &codecs)
 }
@@ -346,7 +383,7 @@ fn rune_profile() -> Value {
         "Type": "Audio",
         "AudioCodec": audio_codecs,
     });
-    let music = music_transcode(conversion().as_ref());
+    let music = music_transcode(music_conversion());
     profile(
         &[video_direct, audio_direct],
         &[Some(transcode), music]
@@ -461,11 +498,26 @@ mod tests {
         assert_eq!(conversion.container, "mkv");
         assert_eq!(conversion.video, ["h264", "hevc"]);
         assert_eq!(conversion.audio, "aac");
-        assert_eq!(conversion.music, Some(("mp3", "mp3")));
+        assert_eq!(music_for(&libav), Some(("mp3", "mp3")));
         let p = gstreamer_profile(&libav);
         assert_eq!(p["TranscodingProfiles"][0]["VideoCodec"], "h264,hevc");
         assert_eq!(p["TranscodingProfiles"][0]["MaxAudioChannels"], "6");
         assert_eq!(p["TranscodingProfiles"][1]["Container"], "mp3");
+    }
+
+    /// The good plugins alone: MP3 plays, no video the server writes does. Music still converts.
+    #[cfg(gst_player)]
+    #[test]
+    fn music_converts_without_any_video_decoder() {
+        let mut good_only = formats(&["mkv", "webm", "mp3"], &["vp9"]);
+        good_only.audio = vec!["mp3", "opus"];
+        assert_eq!(conversion_for(&good_only), None);
+        assert_eq!(music_for(&good_only), Some(("mp3", "mp3")));
+        let p = gstreamer_profile(&good_only);
+        let transcodes = p["TranscodingProfiles"].as_array().unwrap();
+        assert_eq!(transcodes.len(), 1, "music only");
+        assert_eq!(transcodes[0]["Type"], "Audio");
+        assert_eq!(transcodes[0]["Container"], "mp3");
     }
 
     #[cfg(gst_player)]
