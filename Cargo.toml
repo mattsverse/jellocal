@@ -57,8 +57,6 @@ gstreamer-video = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-# Windows won't overwrite a running .exe; this moves it aside and deletes it later.
-self-replace = "1.5"
 
 [dev-dependencies]
 tempfile = "3"

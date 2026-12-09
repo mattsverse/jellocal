@@ -1,7 +1,10 @@
 //! Replacing every file of a Windows install, the app and the `GStreamer` it carries, with a
-//! release's. Windows won't overwrite a file that's in use, such as a loaded DLL, but will rename
-//! it: each old file is moved aside, under a name ending in [`OLD`], and the new one put in its
-//! place. The aside files go once nothing uses them, at the next start ([`clean_up`]).
+//! release's. Windows won't overwrite a file that's in use, such as a loaded DLL or the running
+//! executable, but will rename it: each old file is moved aside, under a name ending in [`OLD`],
+//! and the new one put in its place. Files the release no longer has in the folders it owns
+//! (`lib`, `libexec`: `GStreamer`'s plugins and helpers) are moved aside too, so a plugin it
+//! dropped isn't loaded by the new `GStreamer`. The aside files go once nothing uses them, at the
+//! next start ([`clean_up`]).
 
 use std::path::{Path, PathBuf};
 
@@ -12,20 +15,15 @@ pub const OLD: &str = ".jellocal-old";
 /// What a new file, written but not yet in place, ends in.
 const NEW: &str = ".jellocal-new";
 
-/// The folders [`clean_up`] looks in, besides the app's own: where the release keeps the
-/// `GStreamer` plugins, its GIO modules and its plugin scanner.
+/// The folders below the app's that the release fills and owns entirely: where it keeps the
+/// `GStreamer` plugins, GIO modules and plugin scanner. [`clean_up`] looks in them too.
 const KEPT_IN: &[&str] = &["lib", "libexec"];
 
 /// Puts `files` (paths relative to `dir`, the folder holding the running executable, with their
-/// contents) in place. `exe`, among them, is put in place with `replace_exe`, last, given the new
-/// executable's path once written. Every file is written before any is replaced, and the replaced
-/// ones are put back if one can't be.
-pub fn install(
-    dir: &Path,
-    files: &[(PathBuf, Vec<u8>)],
-    exe: &Path,
-    replace_exe: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+/// contents) in place. `exe`, among them, replaces `running`, the running executable (whatever
+/// it's called), last. Every file is written before any is replaced, and the replaced ones are
+/// put back if one can't be.
+pub fn install(dir: &Path, files: &[(PathBuf, Vec<u8>)], exe: &Path, running: &Path) -> Result<()> {
     let mut staged = Vec::new();
     let written = files.iter().try_for_each(|(rel, data)| {
         let new = with_suffix(&dir.join(rel), NEW);
@@ -65,15 +63,56 @@ pub fn install(
             exe.display()
         )));
     };
-    if let Err(e) = replace_exe(new_exe) {
+    let shipped: Vec<PathBuf> = files.iter().map(|(rel, _)| dir.join(rel)).collect();
+    if let Err(e) = retire(dir, &shipped, &mut swapped) {
         undo(&swapped);
         remove_all(std::iter::once(new_exe));
         return Err(e);
     }
-    drop(std::fs::remove_file(new_exe));
+    // The running executable can't be overwritten either, but can be renamed like the rest.
+    match swap(new_exe, running) {
+        Ok(aside) => swapped.push((running.to_owned(), aside)),
+        Err(e) => {
+            undo(&swapped);
+            remove_all(std::iter::once(new_exe));
+            return Err(e);
+        }
+    }
     // Whatever isn't in use goes now; the rest at the next start.
     remove_all(swapped.iter().filter_map(|(_, aside)| aside.as_ref()));
     Ok(())
+}
+
+/// Moves aside the files in the folders the release owns ([`KEPT_IN`]) that it no longer ships,
+/// recording each in `swapped` so they can be put back.
+fn retire(
+    dir: &Path,
+    shipped: &[PathBuf],
+    swapped: &mut Vec<(PathBuf, Option<PathBuf>)>,
+) -> Result<()> {
+    let mut folders: Vec<PathBuf> = KEPT_IN.iter().map(|f| dir.join(f)).collect();
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(path);
+            } else if !shipped.contains(&path) && !is_aside(&path) && !is_staged(&path) {
+                let aside = free_aside(&path);
+                std::fs::rename(&path, &aside).map_err(|e| Error::not_writable(&path, e))?;
+                swapped.push((path, Some(aside)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_staged(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(NEW))
 }
 
 /// Moves `target` aside, if it's there, and `new` into its place. The aside file, if any.
@@ -193,10 +232,7 @@ mod tests {
             ("gst.dll", "new dll"),
             ("lib/gstreamer-1.0/plugin.dll", "new plugin"),
         ]);
-        install(&dir, &new, Path::new("app.exe"), |staged| {
-            std::fs::rename(staged, dir.join("app.exe")).map_err(Error::Io)
-        })
-        .unwrap();
+        install(&dir, &new, Path::new("app.exe"), &dir.join("app.exe")).unwrap();
         assert_eq!(read(&dir, "app.exe"), "new app");
         assert_eq!(read(&dir, "gst.dll"), "new dll");
         assert_eq!(read(&dir, "lib/gstreamer-1.0/plugin.dll"), "new plugin");
@@ -215,6 +251,64 @@ mod tests {
     }
 
     #[test]
+    fn the_running_executable_is_replaced_whatever_its_name() {
+        let dir = temp("folder-renamed");
+        std::fs::write(dir.join("Jellocal (1).exe"), "old app").unwrap();
+        let new = files(&[("app.exe", "new app")]);
+        install(
+            &dir,
+            &new,
+            Path::new("app.exe"),
+            &dir.join("Jellocal (1).exe"),
+        )
+        .unwrap();
+        assert_eq!(read(&dir, "Jellocal (1).exe"), "new app");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plugins_a_release_dropped_are_retired_and_put_back_on_failure() {
+        let dir = temp("folder-retire");
+        let plugins = dir.join("lib/gstreamer-1.0");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(dir.join("app.exe"), "old app").unwrap();
+        std::fs::write(plugins.join("kept.dll"), "old").unwrap();
+        std::fs::write(plugins.join("dropped.dll"), "old").unwrap();
+        std::fs::write(dir.join("mine.dll"), "the user's").unwrap();
+        let new = files(&[
+            ("app.exe", "new app"),
+            ("lib/gstreamer-1.0/kept.dll", "new"),
+        ]);
+        let failed = install(&dir, &new, Path::new("app.exe"), &dir.join("gone/app.exe"));
+        assert!(failed.is_err());
+        assert_eq!(
+            read(&dir, "lib/gstreamer-1.0/dropped.dll"),
+            "old",
+            "put back"
+        );
+        install(&dir, &new, Path::new("app.exe"), &dir.join("app.exe")).unwrap();
+        assert_eq!(read(&dir, "lib/gstreamer-1.0/kept.dll"), "new");
+        assert!(!plugins.join("dropped.dll").exists(), "retired");
+        assert_eq!(
+            read(&dir, "mine.dll"),
+            "the user's",
+            "outside lib, left alone"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows lets the running executable be renamed (not overwritten or deleted), which
+    /// replacing it relies on: this test's own executable is moved aside and back.
+    #[cfg(windows)]
+    #[test]
+    fn the_running_executable_can_be_moved_aside() {
+        let exe = std::env::current_exe().unwrap();
+        let aside = with_suffix(&exe, OLD);
+        std::fs::rename(&exe, &aside).unwrap();
+        std::fs::rename(&aside, &exe).unwrap();
+    }
+
+    #[test]
     fn a_failed_executable_puts_everything_back() {
         let dir = temp("folder-undo");
         std::fs::write(dir.join("app.exe"), "old app").unwrap();
@@ -224,9 +318,13 @@ mod tests {
             ("gst.dll", "new dll"),
             ("new.dll", "x"),
         ]);
-        let failed = install(&dir, &new, Path::new("app.exe"), |_| {
-            Err(Error::Install("refused".into()))
-        });
+        // The running executable is somewhere it can't be moved from: a folder that isn't there.
+        let failed = install(
+            &dir,
+            &new,
+            Path::new("app.exe"),
+            &dir.join("gone").join("app.exe"),
+        );
         assert!(failed.is_err());
         assert_eq!(read(&dir, "app.exe"), "old app");
         assert_eq!(read(&dir, "gst.dll"), "old dll");
@@ -244,7 +342,7 @@ mod tests {
         let dir = temp("folder-noexe");
         std::fs::write(dir.join("gst.dll"), "old dll").unwrap();
         let new = files(&[("gst.dll", "new dll")]);
-        assert!(install(&dir, &new, Path::new("app.exe"), |_| Ok(())).is_err());
+        assert!(install(&dir, &new, Path::new("app.exe"), &dir.join("app.exe")).is_err());
         assert_eq!(read(&dir, "gst.dll"), "old dll");
         std::fs::remove_dir_all(&dir).unwrap();
     }

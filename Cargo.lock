@@ -1897,7 +1897,6 @@ dependencies = [
  "rune-kit",
  "rusqlite",
  "rusqlite_migration",
- "self-replace",
  "serde",
  "serde_json",
  "tar",
@@ -3855,17 +3854,6 @@ dependencies = [
  "memmap2",
  "smithay-client-toolkit",
  "tiny-skia 0.11.4",
-]
-
-[[package]]
-name = "self-replace"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
-dependencies = [
- "fastrand",
- "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

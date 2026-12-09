@@ -15,16 +15,17 @@ const BINARY: &str = if cfg!(windows) {
     "jellocal"
 };
 
+/// Files at the top of a Windows archive that aren't the app's to put in place.
+#[cfg(windows)]
+const DOCS: &[&str] = &["README.md", "LICENSE"];
+
 /// Puts every file in `archive` in place in the folder holding `exe`, the running executable,
 /// which the archive's own executable replaces whatever its name.
 #[cfg(windows)]
 pub(super) fn replace_binary(exe: &Path, archive: &[u8]) -> Result<()> {
     let files = unpack_all(archive)?;
     let dir = exe.parent().ok_or(Error::CantInstall)?;
-    super::folder::install(dir, &files, Path::new(BINARY), |staged| {
-        // Windows won't overwrite a running .exe; self-replace moves it aside and deletes it later.
-        self_replace::self_replace(staged).map_err(|e| Error::not_writable(exe, e))
-    })
+    super::folder::install(dir, &files, Path::new(BINARY), exe)
 }
 
 /// Takes the binary out of `archive` and puts it in place of `exe`, the running executable.
@@ -82,7 +83,8 @@ fn unpack_all(archive: &[u8]) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
         let (Some(std::path::Component::Normal(_)), rest) = (parts.next(), parts.as_path()) else {
             continue;
         };
-        if rest.as_os_str().is_empty() {
+        // Not the docs: the folder may be one, like a tools folder, holding its own README.
+        if rest.as_os_str().is_empty() || DOCS.iter().any(|d| rest == Path::new(d)) {
             continue;
         }
         let mut data = Vec::new();
@@ -199,6 +201,7 @@ mod tests {
                 b"plugin",
             ),
             ("stray.txt", b"outside the top directory"),
+            (&format!("{dir}/README.md"), b"docs"),
         ]);
         let mut files = unpack_all(&archive).unwrap();
         files.sort();
