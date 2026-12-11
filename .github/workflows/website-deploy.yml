@@ -1,10 +1,13 @@
 name: Deploy website
 
 # Deploys website/ to jellocal.com on Cloudflare Workers:
-# - When a stable GitHub release is published (so the version and changelog go live only once the
-#   release assets are published, never while the release is still a draft).
+# - When a stable GitHub release is published, so its version and changelog go live.
 # - When website/ changes are pushed to main.
 # - Manually via workflow_dispatch.
+# The site is always main's (or the dispatched ref's), and the version and changelog always come
+# from the latest published release. A release PR merging bumps main's manifest while the release
+# is still a draft, and offering that version would link to installers nobody can download yet;
+# building the release's own tag instead would undo website changes made since.
 on:
   release:
     types: [published]
@@ -63,11 +66,23 @@ jobs:
         with:
           ref: >-
             ${{
-              github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) ||
+              github.event_name == 'release' && github.event.repository.default_branch ||
               github.event_name == 'workflow_dispatch' && inputs.ref ||
               github.sha
             }}
           persist-credentials: false
+
+      # The site reads CHANGELOG.md and .release-please-manifest.json from the repository root;
+      # take both from the latest published release ("latest" skips drafts and pre-releases).
+      - name: Offer the latest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          git fetch --no-tags --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          git show "$tag:CHANGELOG.md" > CHANGELOG.md
+          git show "$tag:.release-please-manifest.json" > .release-please-manifest.json
+          echo "OFFERED_TAG=$tag" >> "$GITHUB_ENV"
 
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
@@ -101,7 +116,7 @@ jobs:
           VERSION_ID: ${{ steps.deploy.outputs.version_id }}
           DEPLOY_REF: >-
             ${{
-              github.event_name == 'release' && github.event.release.tag_name ||
+              github.event_name == 'release' && github.event.repository.default_branch ||
               github.event_name == 'workflow_dispatch' && inputs.ref ||
               github.ref_name
             }}
@@ -114,6 +129,7 @@ jobs:
             echo "| --- | --- |"
             echo "| Production URL | https://jellocal.com |"
             echo "| Ref | \`$DEPLOY_REF\` (\`$sha\`) |"
+            echo "| Offers | \`$OFFERED_TAG\` |"
             if [[ -n "$VERSION_ID" ]]; then
               echo "| Cloudflare Version | \`$VERSION_ID\` |"
             fi
