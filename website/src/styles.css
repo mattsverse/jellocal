@@ -1,0 +1,315 @@
+@import 'tailwindcss';
+/* Self-hosted, latin subset only on most pages (the CSS splits by unicode-range). */
+@import '@fontsource-variable/archivo/wght';
+@import '@fontsource-variable/big-shoulders-display/wght';
+
+@theme {
+  --font-sans: 'Archivo Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-display: 'Big Shoulders Display Variable', 'Arial Narrow', sans-serif;
+  --font-mono: 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+}
+
+/* A cinema's colours: a red house curtain for the poster bands, paper-white or the dark of a
+   screening room for the page, and cream ticket stock for the one button that matters. */
+:root {
+  color-scheme: light dark;
+  --bg: oklch(0.985 0.003 60);
+  --bg-subtle: oklch(0.96 0.005 60);
+  --surface: oklch(1 0 0);
+  --border: oklch(0.2 0.01 40 / 0.13);
+  --border-strong: oklch(0.2 0.01 40);
+  --fg: oklch(0.19 0.015 30);
+  --fg-muted: oklch(0.42 0.015 30);
+  --fg-faint: oklch(0.49 0.015 30);
+  --accent: oklch(0.5 0.19 25);
+  --accent-fg: #ffffff;
+  /* Filled buttons: dark enough behind white text for 4.5:1 in both themes. */
+  --accent-solid: oklch(0.5 0.19 25);
+  --accent-soft: oklch(0.5 0.19 25 / 0.12);
+  --accent-border: oklch(0.5 0.19 25 / 0.35);
+  --code-bg: oklch(0.18 0.01 40);
+  --code-fg: oklch(0.96 0.015 80);
+  --poster: oklch(0.46 0.18 25);
+  --poster-fg: oklch(0.97 0.02 85);
+  --stock: oklch(0.95 0.035 85);
+  --stock-ink: oklch(0.2 0.03 30);
+  --letterbox: oklch(0.07 0 0);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: oklch(0.15 0.008 30);
+    --bg-subtle: oklch(0.18 0.01 30);
+    --surface: oklch(0.2 0.01 30);
+    --border: oklch(0.96 0.015 80 / 0.12);
+    --border-strong: oklch(0.96 0.015 80);
+    --fg: oklch(0.96 0.015 80);
+    --fg-muted: oklch(0.79 0.015 70);
+    --fg-faint: oklch(0.69 0.015 70);
+    --accent: oklch(0.74 0.15 30);
+    --accent-solid: oklch(0.5 0.19 25);
+    --accent-soft: oklch(0.74 0.15 30 / 0.15);
+    --accent-border: oklch(0.74 0.15 30 / 0.4);
+    --code-bg: oklch(0.1 0.006 30);
+    --poster: oklch(0.37 0.14 25);
+  }
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background-color: var(--bg);
+  color: var(--fg);
+}
+
+::selection {
+  background-color: var(--accent-soft);
+  color: var(--fg);
+}
+
+a:focus-visible,
+button:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* Compiled Markdown from content-collections */
+.prose-copy {
+  color: var(--fg-muted);
+  line-height: 1.65;
+}
+
+.prose-copy p {
+  margin: 0 0 0.85rem;
+}
+
+.prose-copy p:last-child {
+  margin-bottom: 0;
+}
+
+.prose-copy a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-border);
+  text-underline-offset: 3px;
+}
+
+.prose-copy a:hover {
+  text-decoration-color: var(--accent);
+}
+
+.prose-copy code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  padding: 0.1rem 0.36rem;
+  border-radius: 0.35rem;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--fg);
+}
+
+.prose-copy h3 {
+  margin: 1.35rem 0 0.6rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+}
+
+.prose-copy h3:first-child {
+  margin-top: 0;
+}
+
+.prose-copy ul {
+  margin: 0 0 1rem;
+  padding-left: 1.25rem;
+  list-style: disc;
+}
+
+.prose-copy li {
+  margin-bottom: 0.35rem;
+}
+
+.prose-copy strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+/* Long-form pages (guides): section headings and command blocks. */
+.prose-copy h2 {
+  margin: 2.25rem 0 0.6rem;
+  font-family: var(--font-display);
+  font-size: 1.6rem;
+  font-weight: 800;
+  line-height: 1.1;
+  text-transform: uppercase;
+  color: var(--fg);
+}
+
+.prose-copy pre {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--bg-subtle);
+}
+
+.prose-copy pre code {
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--fg);
+}
+
+/*
+ * The page's look. These rules are unlayered, so they beat Tailwind's utilities.
+ */
+
+/* Headlines: tall condensed capitals, like a film poster. */
+.poster-title,
+.section-title,
+.scene-title,
+.detail-title,
+.page-title {
+  font-family: var(--font-display);
+  font-weight: 900;
+  line-height: 0.95;
+  text-transform: uppercase;
+  text-wrap: balance;
+}
+.poster-title {
+  font-size: clamp(3.25rem, 10.5vw, 7.75rem);
+  line-height: 0.88;
+}
+.poster-title--closing {
+  font-size: clamp(2.75rem, 7.5vw, 5.5rem);
+}
+.section-title {
+  font-size: clamp(2.5rem, 6vw, 3.75rem);
+}
+.scene-title {
+  font-size: clamp(2.4rem, 5.5vw, 3.75rem);
+}
+.detail-title {
+  font-size: 1.65rem;
+  line-height: 1;
+}
+.page-title {
+  font-size: clamp(2.5rem, 6vw, 3.5rem);
+}
+
+/* The poster bands: the hero and the closing call. The hero's red stops short of its
+   bottom, so the screenshot hangs over the edge onto the page. */
+.poster {
+  background-color: var(--poster);
+  color: var(--poster-fg);
+}
+.poster--hero {
+  background: linear-gradient(var(--poster), var(--poster)) top / 100%
+    calc(100% - clamp(64px, 19vw, 230px)) no-repeat;
+}
+.poster-lede {
+  color: color-mix(in oklch, var(--poster-fg) 88%, transparent);
+}
+.poster-note {
+  color: color-mix(in oklch, var(--poster-fg) 78%, transparent);
+}
+.poster :focus-visible {
+  outline-color: var(--poster-fg);
+}
+
+/* A ticket stub, notches cut from both ends: the download, and only the download. */
+.ticket {
+  --notch: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1.4rem;
+  background: var(--accent-solid);
+  color: var(--accent-fg);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  -webkit-mask:
+    radial-gradient(circle var(--notch) at 0 50%, #0000 98%, #000) left / 51% 100% no-repeat,
+    radial-gradient(circle var(--notch) at 100% 50%, #0000 98%, #000) right / 51% 100% no-repeat;
+  mask:
+    radial-gradient(circle var(--notch) at 0 50%, #0000 98%, #000) left / 51% 100% no-repeat,
+    radial-gradient(circle var(--notch) at 100% 50%, #0000 98%, #000) right / 51% 100% no-repeat;
+  transition:
+    transform 140ms cubic-bezier(0.2, 0, 0, 1),
+    filter 140ms;
+}
+.ticket:hover {
+  filter: brightness(1.1);
+}
+.ticket:active {
+  transform: scale(0.97);
+}
+/* The mask would clip an outline drawn outside, so focus draws inside the stub. */
+.ticket:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -6px;
+  border-radius: 0;
+}
+.ticket--lg {
+  --notch: 10px;
+  padding: 1rem 2.25rem;
+  font-size: 0.85rem;
+}
+.ticket--stock {
+  background: var(--stock);
+  color: var(--stock-ink);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ticket {
+    transition: none;
+  }
+}
+
+/* The quieter button beside it. */
+.line-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.85rem 1.5rem;
+  border: 2px solid var(--border-strong);
+  color: var(--fg);
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  transition: background-color 140ms;
+}
+.line-button--poster {
+  border-color: color-mix(in oklch, var(--poster-fg) 70%, transparent);
+  color: var(--poster-fg);
+}
+.line-button--poster:hover {
+  background-color: color-mix(in oklch, var(--poster-fg) 10%, transparent);
+}
+
+/* Screenshots are letterboxed, the way a film is framed in the cinema. */
+.screen {
+  padding-block: clamp(10px, 3vw, 34px);
+  background: var(--letterbox);
+  box-shadow: 0 40px 80px -40px oklch(0.1 0.02 30 / 0.45);
+}
+
+.cmd,
+.cmd button {
+  border-radius: 0;
+}
