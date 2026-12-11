@@ -38,8 +38,15 @@ const PROD_ROBOTS = [
   '',
 ].join('\n')
 
-// Preview URLs (*.workers.dev, localhost) must never be indexed.
-const PREVIEW_ROBOTS = ['User-agent: *', 'Disallow: /', ''].join('\n')
+// Preview URLs (*.workers.dev, localhost) must never be indexed. Their pages all answer with
+// `X-Robots-Tag: noindex`, and crawlers have to be let in to read it: a URL they're kept out of
+// can still be indexed from links to it, such as the one in each PR.
+const PREVIEW_ROBOTS = [
+  '# A preview: every page here is noindex.',
+  'User-agent: *',
+  'Allow: /',
+  '',
+].join('\n')
 
 export const Route = createFileRoute('/robots.txt')({
   server: {
