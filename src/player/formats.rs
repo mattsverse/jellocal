@@ -108,6 +108,9 @@ pub struct Formats {
     pub audio: Vec<&'static str>,
     /// Of `video`, the codecs no installed decoder takes in 10 bits.
     pub eight_bit_only: Vec<&'static str>,
+    /// Whether an HLS demuxer and an MPEG-TS one are installed, to play (and seek in) the
+    /// server's conversions as HLS.
+    pub hls: bool,
 }
 
 /// What this machine's plugins play, looked up once. Empty when `GStreamer` isn't available.
@@ -164,6 +167,7 @@ fn detect(opens: impl Fn(&str) -> bool, decodes: impl Fn(&str) -> bool) -> Forma
         video,
         audio,
         eight_bit_only,
+        hls: opens("application/x-hls") && opens("video/mpegts"),
     }
 }
 
@@ -183,6 +187,18 @@ mod tests {
         assert!(formats.audio.contains(&"pcm_s16le"), "PCM needs no decoder");
         assert!(!formats.audio.contains(&"aac"), "no AAC decoder");
         assert_eq!(formats.eight_bit_only, ["h264"], "no High 10 decoder");
+        assert!(!formats.hls, "no HLS demuxer");
+    }
+
+    #[test]
+    fn hls_needs_its_demuxer_and_mpeg_ts() {
+        let hls_only = detect(|caps| caps == "application/x-hls", |_| true);
+        assert!(!hls_only.hls, "HLS segments are MPEG-TS");
+        let both = detect(
+            |caps| caps == "application/x-hls" || caps == "video/mpegts",
+            |_| true,
+        );
+        assert!(both.hls);
     }
 
     #[test]

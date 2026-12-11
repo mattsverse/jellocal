@@ -495,7 +495,7 @@ impl GstPlayer {
         self.shared.want_playing.store(true, Ordering::Relaxed);
         if let Some(p) = &self.playbin {
             if self.status() == Status::Ended {
-                self.seek(0.0);
+                self.seek(0.0, false);
             }
             crate::util::best_effort(
                 "changing the player state",
@@ -511,9 +511,11 @@ impl GstPlayer {
         }
     }
 
-    pub fn seek(&self, seconds: f64) {
+    /// Seeks to `seconds`: exactly when `accurate`, otherwise to the nearest keyframe, which is
+    /// quicker (while scrubbing).
+    pub fn seek(&self, seconds: f64, accurate: bool) {
         let Some(p) = &self.playbin else { return };
-        lock(&self.shared.playback).seek(seconds, |rate| seek_at_rate(p, seconds, rate, false));
+        lock(&self.shared.playback).seek(seconds, |rate| seek_at_rate(p, seconds, rate, accurate));
     }
 
     /// Switches to the file's `nth` audio track, now or once the pipeline has its tracks.
@@ -956,7 +958,7 @@ mod tests {
             "2× plays 4 s in 2 s, not {fast}"
         );
 
-        player.seek(20.0);
+        player.seek(20.0, true);
         std::thread::sleep(Duration::from_millis(300));
         let after_seek = advance(&player, Duration::from_secs(2));
         assert!(
@@ -965,7 +967,7 @@ mod tests {
         );
 
         // A speed changed before the seek lands carries on from where it went.
-        player.seek(10.0);
+        player.seek(10.0, true);
         player.set_rate(0.5);
         std::thread::sleep(Duration::from_millis(300));
         let at = player.time();
