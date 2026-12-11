@@ -1,0 +1,179 @@
+name: Website preview
+
+# Checks every PR that changes website/ or the release files it renders, and uploads a Cloudflare
+# Workers preview version (with a sticky PR comment linking to the preview URL) for same-repo PRs.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "website/**"
+      - "CHANGELOG.md"
+      - ".release-please-manifest.json"
+      - ".github/workflows/website-preview.yml"
+      - ".github/workflows/website-deploy.yml"
+
+concurrency:
+  group: website-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MISE_LOCKED: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: check website
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.6
+          install_args: bun node
+
+      - name: Install dependencies
+        working-directory: website
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck, build, and dry-run upload
+        working-directory: website
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          bun run check
+          bun run build
+          bunx wrangler versions upload --dry-run --preview-alias "pr-${PR_NUMBER}"
+
+  preview:
+    name: deploy preview
+    needs: check
+    # Fork PRs cannot access Cloudflare secrets; they still get the build and typecheck above.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    environment:
+      name: website-preview
+      url: ${{ steps.upload.outputs.primary_url }}
+    steps:
+      - name: Require Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [[ -n "$CLOUDFLARE_API_TOKEN" ]] || {
+            echo '::error::Set the CLOUDFLARE_API_TOKEN repository secret to enable PR preview deployments.'
+            exit 1
+          }
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || {
+            echo '::error::Set the CLOUDFLARE_ACCOUNT_ID repository secret to enable PR preview deployments.'
+            exit 1
+          }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.6
+          install_args: bun node
+
+      - name: Install dependencies
+        working-directory: website
+        run: bun install --frozen-lockfile
+
+      - name: Build website
+        working-directory: website
+        run: bun run build
+
+      - name: Upload preview version to Cloudflare Workers
+        id: upload
+        working-directory: website
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-preview.ndjson
+        run: |
+          short_sha="${HEAD_SHA:0:7}"
+          bunx wrangler versions upload \
+            --preview-alias "pr-${PR_NUMBER}" \
+            --tag "pr-${PR_NUMBER}" \
+            --message "PR #${PR_NUMBER} (${short_sha})"
+
+          version_id="$(jq -rs 'map(select(.type == "version-upload")) | last | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH")"
+          preview_url="$(jq -rs 'map(select(.type == "version-upload")) | last | .preview_url // empty' "$WRANGLER_OUTPUT_FILE_PATH")"
+          preview_alias_url="$(jq -rs 'map(select(.type == "version-upload")) | last | .preview_alias_url // empty' "$WRANGLER_OUTPUT_FILE_PATH")"
+          primary_url="${preview_alias_url:-$preview_url}"
+
+          [[ -n "$primary_url" ]] || {
+            echo '::error::wrangler versions upload did not report a preview URL; check preview_urls in website/wrangler.jsonc.'
+            cat "$WRANGLER_OUTPUT_FILE_PATH" >&2 || true
+            exit 1
+          }
+
+          {
+            echo "version_id=$version_id"
+            echo "preview_url=$preview_url"
+            echo "preview_alias_url=$preview_alias_url"
+            echo "primary_url=$primary_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post or update PR preview comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERSION_ID: ${{ steps.upload.outputs.version_id }}
+          PREVIEW_URL: ${{ steps.upload.outputs.preview_url }}
+          PREVIEW_ALIAS_URL: ${{ steps.upload.outputs.preview_alias_url }}
+          PRIMARY_URL: ${{ steps.upload.outputs.primary_url }}
+        run: |
+          short_sha="${HEAD_SHA:0:7}"
+          marker='<!-- jellocal-website-preview -->'
+          comment_file="$RUNNER_TEMP/preview-comment.md"
+
+          {
+            echo "$marker"
+            echo "### Website Preview Ready"
+            echo ""
+            echo "| Field | Link |"
+            echo "| --- | --- |"
+            echo "| **Preview URL** | ${PRIMARY_URL} |"
+            if [[ -n "$PREVIEW_URL" && "$PREVIEW_URL" != "$PRIMARY_URL" ]]; then
+              echo "| **Version URL** | ${PREVIEW_URL} |"
+            fi
+            echo "| **Commit** | \`${short_sha}\` |"
+            if [[ -n "$VERSION_ID" ]]; then
+              echo "| **Worker Version** | \`${VERSION_ID}\` |"
+            fi
+            echo ""
+            echo "Quick checks: [Home](${PRIMARY_URL}/) · [Changelog](${PRIMARY_URL}/changelog) · [llms.txt](${PRIMARY_URL}/llms.txt) · [sitemap.xml](${PRIMARY_URL}/sitemap.xml) · [robots.txt](${PRIMARY_URL}/robots.txt)"
+          } > "$comment_file"
+
+          cat "$comment_file" >> "$GITHUB_STEP_SUMMARY"
+
+          existing_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.body | contains("<!-- jellocal-website-preview -->")) | .id' | head -n 1)"
+
+          if [[ -n "$existing_id" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing_id" \
+              -F "body=@$comment_file" --silent
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              -F "body=@$comment_file" --silent
+          fi

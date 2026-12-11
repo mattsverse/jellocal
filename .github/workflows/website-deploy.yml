@@ -1,0 +1,120 @@
+name: Deploy website
+
+# Deploys website/ to jellocal.com on Cloudflare Workers:
+# - When a stable GitHub release is published (so the version and changelog go live only once the
+#   release assets are published, never while the release is still a draft).
+# - When website/ changes are pushed to main.
+# - Manually via workflow_dispatch.
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - ".github/workflows/website-deploy.yml"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to deploy (defaults to main)
+        type: string
+        default: main
+
+# Never cancel an in-flight production deploy; queue instead.
+concurrency:
+  group: website-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MISE_LOCKED: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    # Nightly pre-releases never trigger a production website deploy.
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment:
+      name: website-production
+      url: https://jellocal.com
+    steps:
+      - name: Require Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [[ -n "$CLOUDFLARE_API_TOKEN" ]] || {
+            echo '::error::Set the CLOUDFLARE_API_TOKEN repository secret (Workers Scripts: Edit, Zone/Custom Domains).'
+            exit 1
+          }
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || {
+            echo '::error::Set the CLOUDFLARE_ACCOUNT_ID repository secret.'
+            exit 1
+          }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: >-
+            ${{
+              github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) ||
+              github.event_name == 'workflow_dispatch' && inputs.ref ||
+              github.sha
+            }}
+          persist-credentials: false
+
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.6
+          install_args: bun node
+
+      - name: Install dependencies
+        working-directory: website
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck and build
+        working-directory: website
+        run: |
+          bun run check
+          bun run build
+
+      - name: Deploy to Cloudflare Workers
+        id: deploy
+        working-directory: website
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-deploy.ndjson
+        run: |
+          bunx wrangler deploy
+          version_id="$(jq -rs 'map(select(.type == "deploy")) | last | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH" 2>/dev/null || true)"
+          echo "version_id=$version_id" >> "$GITHUB_OUTPUT"
+
+      - name: Write deployment summary
+        env:
+          VERSION_ID: ${{ steps.deploy.outputs.version_id }}
+          DEPLOY_REF: >-
+            ${{
+              github.event_name == 'release' && github.event.release.tag_name ||
+              github.event_name == 'workflow_dispatch' && inputs.ref ||
+              github.ref_name
+            }}
+        run: |
+          sha="$(git rev-parse --short HEAD)"
+          {
+            echo "### Deployed Jellocal website to production"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Production URL | https://jellocal.com |"
+            echo "| Ref | \`$DEPLOY_REF\` (\`$sha\`) |"
+            if [[ -n "$VERSION_ID" ]]; then
+              echo "| Cloudflare Version | \`$VERSION_ID\` |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
