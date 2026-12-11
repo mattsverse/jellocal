@@ -68,8 +68,9 @@ PLUGINS = {
         "coreelements", "typefindfunctions", "playback", "app", "pbtypes",
         "videoconvertscale", "videofilter", "deinterlace",
         "audioconvert", "audioresample", "volume", "audiofx", "autodetect",
-        # Streams from the server.
-        "soup",
+        # Streams from the server; conversions come as HLS, which can be seeked in. The legacy
+        # `hls` plugin: `adaptivedemux2`'s `hlsdemux2` needs playbin3.
+        "soup", "hls",
         # Containers.
         "matroska", "isomp4", "avi", "mpegtsdemux", "asf", "flv", "ogg", "wavparse", "aiff",
         "id3demux", "apetag", "icydemux", "audioparsers", "videoparsersbad", "opusparse",
@@ -94,6 +95,8 @@ REQUIRED = {
     "containers": ["mkv", "mp4", "webm", "ts", "avi", "mp3", "flac"],
     "video": ["h264", "hevc", "av1", "vp9", "mpeg2video"],
     "audio": ["aac", "mp3", "opus", "flac", "ac3", "eac3", "dts", "truehd"],
+    # Without it, converted streams can't be scrubbed.
+    "streaming": ["hls"],
 }
 
 SCANNER = {

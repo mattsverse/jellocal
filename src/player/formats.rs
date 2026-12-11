@@ -108,8 +108,9 @@ pub struct Formats {
     pub audio: Vec<&'static str>,
     /// Of `video`, the codecs no installed decoder takes in 10 bits.
     pub eight_bit_only: Vec<&'static str>,
-    /// Whether an HLS demuxer and an MPEG-TS one are installed, to play (and seek in) the
-    /// server's conversions as HLS.
+    /// Whether `hlsdemux` and an MPEG-TS demuxer are installed, to play (and seek in) the
+    /// server's conversions as HLS. Only the legacy `hlsdemux` counts: `hlsdemux2` takes the
+    /// same streams but needs `playbin3`, and the player is a `playbin`.
     pub hls: bool,
 }
 
@@ -135,7 +136,8 @@ pub fn installed() -> &'static Formats {
         };
         let openers = sinks(gst::ElementFactoryType::DEMUXER | gst::ElementFactoryType::PARSER);
         let decoders = sinks(gst::ElementFactoryType::DECODER);
-        detect(|c| takes(&openers, c), |c| takes(&decoders, c))
+        let hlsdemux = gst::ElementFactory::find("hlsdemux").is_some();
+        detect(|c| takes(&openers, c), |c| takes(&decoders, c), hlsdemux)
     })
 }
 
@@ -145,8 +147,9 @@ fn takes(sinks: &[gst::Caps], caps: &str) -> bool {
         .is_ok_and(|probe| sinks.iter().any(|s| s.can_intersect(&probe)))
 }
 
-/// The formats `opens` (a container's caps) and `decodes` (a codec's caps) say are installed.
-fn detect(opens: impl Fn(&str) -> bool, decodes: impl Fn(&str) -> bool) -> Formats {
+/// The formats `opens` (a container's caps) and `decodes` (a codec's caps) say are installed,
+/// with `hlsdemux` there or not.
+fn detect(opens: impl Fn(&str) -> bool, decodes: impl Fn(&str) -> bool, hlsdemux: bool) -> Formats {
     let pick = |table: &[(&'static str, &str)], has: &dyn Fn(&str) -> bool| {
         table
             .iter()
@@ -167,7 +170,7 @@ fn detect(opens: impl Fn(&str) -> bool, decodes: impl Fn(&str) -> bool) -> Forma
         video,
         audio,
         eight_bit_only,
-        hls: opens("application/x-hls") && opens("video/mpegts"),
+        hls: hlsdemux && opens("video/mpegts"),
     }
 }
 
@@ -180,6 +183,7 @@ mod tests {
         let formats = detect(
             |caps| caps.starts_with("video/x-matroska"),
             |caps| caps == "video/x-h264" || caps.starts_with("audio/x-opus"),
+            false,
         );
         assert_eq!(formats.containers, ["mkv"], "only Matroska opens");
         assert_eq!(formats.video, ["h264"], "only H.264 decodes");
@@ -191,26 +195,26 @@ mod tests {
     }
 
     #[test]
-    fn hls_needs_its_demuxer_and_mpeg_ts() {
-        let hls_only = detect(|caps| caps == "application/x-hls", |_| true);
-        assert!(!hls_only.hls, "HLS segments are MPEG-TS");
-        let both = detect(
-            |caps| caps == "application/x-hls" || caps == "video/mpegts",
-            |_| true,
+    fn hls_needs_hlsdemux_and_mpeg_ts() {
+        let mpeg_ts = |caps: &str| caps == "video/mpegts";
+        assert!(
+            !detect(|_| false, |_| true, true).hls,
+            "HLS segments are MPEG-TS"
         );
-        assert!(both.hls);
+        assert!(!detect(mpeg_ts, |_| true, false).hls, "no hlsdemux");
+        assert!(detect(mpeg_ts, |_| true, true).hls);
     }
 
     #[test]
     fn a_decoder_taking_10_bit_lifts_the_8_bit_limit() {
-        let formats = detect(|_| true, |caps| caps.starts_with("video/x-h264"));
+        let formats = detect(|_| true, |caps| caps.starts_with("video/x-h264"), false);
         assert!(formats.video.contains(&"h264"));
         assert!(formats.eight_bit_only.is_empty(), "{formats:?}");
     }
 
     #[test]
     fn nothing_installed_lists_nothing_but_pcm() {
-        let formats = detect(|_| false, |_| false);
+        let formats = detect(|_| false, |_| false, false);
         assert!(formats.containers.is_empty(), "no containers");
         assert!(formats.video.is_empty(), "no video codecs");
         assert!(
