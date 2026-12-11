@@ -1,8 +1,9 @@
 name: Nightly
 
 # Builds main as a pre-release of the next patch, v<next>-nightly.<commit time>, when main has
-# changed since the last nightly and the last release. Only the newest two are kept, so the
-# updater's release listing stays mostly releases.
+# changed since the last nightly and the last release, not counting the website (a website-only
+# change builds the same app). Only the newest two are kept, so the updater's release listing
+# stays mostly releases.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -49,20 +50,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha="$(git rev-parse HEAD)"
-          commit_of() {
-            gh api "repos/$GITHUB_REPOSITORY/commits/$1" --jq .sha
+          # The files that changed between a tag and main, leaving out the website (website/ and
+          # its workflows): a website-only change builds the same app, so it's no new nightly.
+          # A failed API call returns non-zero, which fails the job at the caller's assignment
+          # instead of reading as "nothing changed" (-e doesn't reach into $(...)).
+          app_changes_since() {
+            local files
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$1...$sha" --jq '.files[].filename')" || return 1
+            grep -v -E '^(website/|\.github/workflows/website-(deploy|preview)\.yml$)' <<<"$files" || true
           }
           # The newest published nightly; failed ones stay drafts and are retried.
           last="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.prerelease and (.draft | not) and (.tag_name | test("-nightly\\."))) | .tag_name')"
           last="${last%%$'\n'*}"
-          if [[ -n "$last" && "$(commit_of "$last")" == "$sha" ]]; then
-            echo "::notice::main ($sha) is already built as $last."
-            exit 0
+          if [[ -n "$last" ]]; then
+            changes="$(app_changes_since "$last")"
+            if [[ -z "$changes" ]]; then
+              echo "::notice::main ($sha) has no app changes since $last."
+              exit 0
+            fi
           fi
           stable="v$(python3 scripts/release.py version)"
-          if [[ "$(commit_of "$stable")" == "$sha" ]]; then
-            echo "::notice::main ($sha) is the release $stable."
+          changes="$(app_changes_since "$stable")"
+          if [[ -z "$changes" ]]; then
+            echo "::notice::main ($sha) has no app changes since the release $stable."
             exit 0
           fi
           # The commit's time numbers the build, so a retry of the same commit gets the same tag.
