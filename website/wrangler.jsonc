@@ -1,0 +1,19 @@
+// The jellocal.com worker. Production deploys come from .github/workflows/website-deploy.yml when
+// a release is published; pull requests that touch the site get a preview version instead.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "jellocal-website",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "main": "@tanstack/react-start/server-entry",
+  // jellocal.com is the only public origin: no production workers.dev URL competing with it in
+  // search results. Preview URLs (one per uploaded version, plus a pr-<n> alias) stay on.
+  "workers_dev": false,
+  "preview_urls": true,
+  "routes": [{ "pattern": "jellocal.com", "custom_domain": true }],
+  // Prerendered pages are written as <page>/index.html. Serve them at /<page>, the URL every
+  // canonical, sitemap entry and link uses, and 301 /<page>/ to it (the default adds the slash).
+  "assets": { "html_handling": "drop-trailing-slash" },
+  "observability": { "enabled": true },
+  "upload_source_maps": true
+}

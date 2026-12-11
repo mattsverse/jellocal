@@ -1,9 +1,16 @@
 name: CI
 
+# Changes to the website alone build nothing Rust, so they skip this workflow; the website's
+# own workflows check and deploy it. A push or PR touching anything else runs it in full.
 on:
   push:
     branches: [main]
+    paths-ignore: &website
+      - "website/**"
+      - ".github/workflows/website-deploy.yml"
+      - ".github/workflows/website-preview.yml"
   pull_request:
+    paths-ignore: *website
   # The merge queue runs the checks on main with the queued PRs on top, so a PR that passed
   # against an older main can't merge broken.
   merge_group:

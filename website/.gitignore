@@ -1,0 +1,8 @@
+node_modules
+dist
+.content-collections
+.wrangler
+.tanstack
+.dev.vars*
+# Left behind only if scripts/og.ts is interrupted.
+.og-*

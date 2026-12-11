@@ -222,7 +222,9 @@ redo only the tap update, run the Publish Homebrew formula and cask workflow wit
 
 **Nightly.** `.github/workflows/nightly.yml` tags `main` as `v<next patch>-nightly.<commit time>`
 when it has changed since the last nightly and release, builds it the same way as a
-pre-release, and keeps only the newest two nightlies.
+pre-release, and keeps only the newest two nightlies. Changes to the website alone (`website/`
+and its workflows) don't count, and release-please leaves them out of releases and the
+changelog too (`exclude-paths` in `release-please-config.json`).
 
 **Updates.** Release builds check GitHub's releases every six hours and on demand (Settings →
 Updates), on the **Stable** or **Nightly** track. Nightly also offers the nightlies leading up to
