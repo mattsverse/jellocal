@@ -301,7 +301,9 @@ fn a_converted_stream_can_be_scrubbed() {
         .stream_url(movie, &info, Quality::Sd480, None)
         .unwrap();
     assert_eq!(choice.method, "Transcode");
-    assert!(choice.url.contains("master.m3u8"), "HLS: {}", choice.url);
+    // The path alone: the query carries the session's token.
+    let path = choice.url.split('?').next().unwrap_or_default();
+    assert!(path.ends_with("master.m3u8"), "HLS: {path}");
 
     let player = MediaPlayer::open(&Source::Url(choice.url), false, 0.0, None);
     let started = Instant::now();
@@ -319,9 +321,13 @@ fn a_converted_stream_can_be_scrubbed() {
         std::thread::sleep(Duration::from_millis(16));
     }
     player.seek(40.0);
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(2));
     let at = player.time();
-    assert!((40.0..44.0).contains(&at), "plays on from 40 s, not {at}");
+    assert!((40.0..44.0).contains(&at), "lands at 40 s, not {at}");
+    // Playing on, not stalled: while a seek lands, the time shown is its target.
+    std::thread::sleep(Duration::from_secs(1));
+    let later = player.time();
+    assert!(later > at + 0.5, "plays on from {at}, not stuck at {later}");
     assert_eq!(player.status(), Playing::Playing);
     let duration = player.duration().expect("an HLS stream knows its length");
     assert!((59.0..61.0).contains(&duration), "{duration}");

@@ -136,7 +136,9 @@ pub fn installed() -> &'static Formats {
         };
         let openers = sinks(gst::ElementFactoryType::DEMUXER | gst::ElementFactoryType::PARSER);
         let decoders = sinks(gst::ElementFactoryType::DECODER);
-        let hlsdemux = gst::ElementFactory::find("hlsdemux").is_some();
+        // Ranked as `playbin` takes it: one turned off with a rank of NONE isn't plugged in.
+        let hlsdemux = gst::ElementFactory::find("hlsdemux")
+            .is_some_and(|f| gst::prelude::PluginFeatureExtManual::rank(&f) >= gst::Rank::MARGINAL);
         detect(|c| takes(&openers, c), |c| takes(&decoders, c), hlsdemux)
     })
 }

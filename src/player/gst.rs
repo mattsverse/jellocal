@@ -823,6 +823,8 @@ mod tests {
     fn seeks_while_loading_wait_for_the_preroll() {
         let mut pipe = Pipeline::default();
         let mut playback = Playback::new(None);
+        // A drag (keyframe seeks), then letting go, while it loads.
+        playback.seek(3.0, false, |_| panic!("no seek before the preroll"));
         playback.seek(5.0, true, |_| panic!("no seek before the preroll"));
         assert!(
             playback.accurate,
