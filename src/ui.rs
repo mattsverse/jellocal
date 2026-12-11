@@ -3012,13 +3012,17 @@ fn player_view(
         } else {
             (window_h * 0.06).max(24.0)
         };
+        let pad = size * 0.4;
+        // The text gets its own wrap width as well as the box: capping only the box left the
+        // text sized on its own terms, running past the box or wrapping a letter to a line.
+        let wrap_w = window_w.mul_add(0.85, -2.0 * pad).max(size);
         stage = stage.child(
             col()
                 .key("player/subtitle")
                 .pin(Some(0.0), None, Some(0.0), Some(bottom))
                 .items_center()
                 .child(
-                    el().px(size * 0.4)
+                    el().px(pad)
                         .py(size * 0.15)
                         .radius(6.0)
                         .fill(Color::BLACK.alpha(0.55))
@@ -3029,6 +3033,7 @@ fn player_view(
                                 .color(Color::WHITE)
                                 .align(Align::Center)
                                 .wrap()
+                                .max_w(wrap_w)
                                 .role("status"),
                         ),
                 ),
