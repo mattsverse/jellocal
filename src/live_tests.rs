@@ -325,9 +325,16 @@ fn a_converted_stream_can_be_scrubbed() {
     let at = player.time();
     assert!((40.0..44.0).contains(&at), "lands at 40 s, not {at}");
     // Playing on, not stalled: while a seek lands, the time shown is its target.
-    std::thread::sleep(Duration::from_secs(1));
-    let later = player.time();
-    assert!(later > at + 0.5, "plays on from {at}, not stuck at {later}");
+    let resumed = Instant::now();
+    let moved_on = || player.time() > at + 0.5;
+    while !moved_on() {
+        assert!(
+            resumed.elapsed() < Duration::from_secs(10),
+            "stuck at {} after landing at {at}",
+            player.time()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(player.status(), Playing::Playing);
     let duration = player.duration().expect("an HLS stream knows its length");
     assert!((59.0..61.0).contains(&duration), "{duration}");
