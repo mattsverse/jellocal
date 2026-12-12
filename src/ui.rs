@@ -180,7 +180,7 @@ fn kit(dark: bool) -> &'static Kit {
 }
 
 /// A rune-kit button: the accent-coloured `Submit` for the main action, `Neutral` otherwise.
-fn button(key: impl Into<String>, label: &str, _t: &Theme, primary: bool, dark: bool) -> El {
+fn button(key: impl rune::IntoMemoKey, label: &str, _t: &Theme, primary: bool, dark: bool) -> El {
     let variant = if primary {
         ButtonVariant::Submit
     } else {
@@ -197,7 +197,7 @@ fn spacer() -> El {
 }
 
 /// The main Play button, with the play icon.
-fn play_button(key: impl Into<String>, label: &str, dark: bool) -> El {
+fn play_button(key: impl rune::IntoMemoKey, label: &str, dark: bool) -> El {
     Button::new(label)
         .variant(ButtonVariant::Submit)
         .icon(&icons::PLAY)
