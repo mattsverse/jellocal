@@ -3,7 +3,7 @@ title: How to watch Jellyfin offline | Jellocal
 heading: How to watch Jellyfin offline
 description: Download films, episodes and music from your Jellyfin server with Jellocal, watch them with no connection, and sync your watched position afterwards.
 summary: Download from your server, watch with no connection, and sync your position later.
-updated: '2026-12-11'
+updated: '2026-12-12'
 order: 4
 ---
 
@@ -29,8 +29,11 @@ Beside **Download**, pick a quality and an audio track:
 - **Original** with the file's default audio track saves the file exactly as it is, with every
   track. An interrupted original download continues where it stopped, using HTTP range requests.
 - **A quality cap** (1080p at 20 Mbps down to 360p at 720 kbps), or another audio track, has the
-  server convert the file. A converted download starts over if it's interrupted, and shows no
-  total size, since the server doesn't know it in advance.
+  server convert the file into a format your computer plays, usually MKV for video and MP3 for
+  music. A converted download starts over if it's interrupted, and shows no total size, since
+  the server doesn't know it in advance.
+
+A download that keeps every audio track can switch between them while you watch offline.
 
 Text subtitles are saved beside the media as `.vtt` files. Chapters, and intro and credits
 markers, are saved too, so Skip intro works offline.

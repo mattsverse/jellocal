@@ -2,9 +2,9 @@
 title: Jellyfin client for Linux | Jellocal
 heading: A Jellyfin client for Linux
 description: Jellocal is a free Jellyfin desktop client for Linux on x86_64 and aarch64, with .deb and .rpm packages, GStreamer playback, and offline downloads.
-summary: Packages, the GStreamer plugins to install, and what plays without transcoding.
+summary: Packages, the GStreamer plugins to install, what plays without transcoding, and HDR.
 platform: Linux
-updated: '2026-12-11'
+updated: '2026-12-12'
 order: 2
 ---
 
@@ -34,9 +34,16 @@ Playback needs the good, bad and libav plugin sets:
 
 ## What plays directly
 
-Whatever the installed plugins decode plays as it is, Matroska included. Anything else is
-transcoded by your Jellyfin server to MKV. *Original* downloads are saved exactly as the server
-has them.
+Whatever the installed plugins decode plays as it is, Matroska included. Jellocal tells the
+server exactly what they play, so anything else is converted by your Jellyfin server into a
+format they read (usually MKV for video, MP3 for music) instead of failing. *Original* downloads
+are saved exactly as the server has them.
+
+## HDR
+
+HDR10, HDR10+, HLG and Dolby Vision with an HDR10, HLG or SDR base layer (profile 7 included)
+play as they are, tone-mapped to your display. Only Dolby Vision profile 5, which has no such
+base layer, is converted by the server.
 
 ## Audio tracks, subtitles and speed
 
@@ -56,5 +63,6 @@ with Secret Service.
 
 ## Updates
 
-Archive installs update themselves from GitHub releases. A Homebrew install is updated with
+Archive installs check GitHub every six hours, or when you ask in Settings → Updates, and
+update themselves after checking the download against the release's `SHA256SUMS`. A Homebrew install is updated with
 `brew upgrade`, and a `.deb` or `.rpm` install by your package manager.
