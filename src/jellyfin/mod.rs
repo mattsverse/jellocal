@@ -597,7 +597,7 @@ impl Client {
         item_id: &str,
         quality: Quality,
     ) -> ApiResult<PlaybackInfoResponse> {
-        self.post_playback_info(item_id, quality, None)
+        self.post_playback_info(item_id, quality, None, true)
     }
 
     /// [`Client::playback_info`] for `source` (from an earlier answer) with the chosen tracks
@@ -610,7 +610,26 @@ impl Client {
         source: &MediaSourceInfo,
         tracks: Tracks,
     ) -> ApiResult<PlaybackInfoResponse> {
-        self.post_playback_info(item_id, quality, Some((&source.id, tracks)))
+        self.post_playback_info(item_id, quality, Some((&source.id, tracks)), true)
+    }
+
+    /// Reopen a direct stream that can't seek. Only accept HLS: a progressive
+    /// conversion would refuse the same seek.
+    pub fn stream_for_seek(
+        &self,
+        item: &BaseItem,
+        quality: Quality,
+        source_id: &str,
+        tracks: Tracks,
+    ) -> ApiResult<StreamChoice> {
+        let info = self.post_playback_info(&item.id, quality, Some((source_id, tracks)), false)?;
+        let choice = self.stream_url(item, &info, quality, tracks.audio)?;
+        if choice.method != "Transcode" || !crate::player::is_hls(&choice.url) {
+            return Err(ApiError::Other(
+                "The server couldn't provide a seekable stream.".into(),
+            ));
+        }
+        Ok(choice)
     }
 
     fn post_playback_info(
@@ -618,14 +637,18 @@ impl Client {
         item_id: &str,
         quality: Quality,
         picks: Option<(&str, Tracks)>,
+        direct: bool,
     ) -> ApiResult<PlaybackInfoResponse> {
         let user = self.user_id()?.to_owned();
         let body = json!({
             "UserId": user,
             "DeviceProfile": profile::device_profile(),
             "MaxStreamingBitrate": quality.max_bitrate(),
-            "EnableDirectPlay": true,
-            "EnableDirectStream": true,
+            "EnableDirectPlay": direct,
+            "EnableDirectStream": direct,
+            // On a seek retry, force keyframes at the advertised segment boundaries.
+            // Copying a long GOP can put the picture seconds ahead of the HLS clock.
+            "AllowVideoStreamCopy": direct,
             "EnableTranscoding": true,
             "AutoOpenLiveStream": true,
         });
@@ -943,10 +966,11 @@ impl Client {
         item_id: &str,
         choice: &StreamChoice,
         position: f64,
+        paused: bool,
     ) -> ApiResult<()> {
         self.post_no_content(
             "/Sessions/Playing",
-            Self::progress_body(item_id, choice, position, false),
+            Self::progress_body(item_id, choice, position, paused),
         )
     }
 

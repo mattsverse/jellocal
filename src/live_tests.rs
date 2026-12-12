@@ -96,7 +96,7 @@ fn quick_connect_browse_play_and_download() {
             .call()
             .expect("stream url answers");
         assert!(resp.status().is_success(), "status {}", resp.status());
-        client.report_start(&movie.id, &choice, 0.0).unwrap();
+        client.report_start(&movie.id, &choice, 0.0, false).unwrap();
         client
             .report_progress(&movie.id, &choice, 1.0, false)
             .unwrap();
@@ -275,12 +275,118 @@ fn capped_quality_transcodes_streams_and_downloads() {
     client.logout().unwrap();
 }
 
+pub fn with_original_stream(test: impl FnOnce(&mut rune::Runtime<crate::app::App>)) {
+    use crate::app::{App, Connection};
+    use std::time::{Duration, Instant};
+
+    let Some((server, admin)) = env() else { return };
+    let client = quick_connect(&server, &admin);
+    let movie = find_movies(&client)
+        .into_iter()
+        .find(|m| m.name.starts_with("Test Pattern"))
+        .expect("the 60 s test MP4");
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().to_owned(),
+    };
+    let size = (1100.0, 720.0);
+    let app = rune::App::new(rune::AppSpec {
+        poll: Some(crate::poll),
+        on_key: Some(crate::ui::on_key),
+        ..rune::AppSpec::new("Playback", size, crate::replaced_by_init, crate::ui::view)
+    });
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || App::new(paths, handle))
+        .headless_runtime(size, rune::Env::default());
+    rt.state.client = Some(client.clone());
+    rt.state.session = Some(Session {
+        server_id: movie.server_id.clone(),
+        ..Session::default()
+    });
+    rt.state.connection = Connection::Online;
+    rt.state.settings.stream_quality = Quality::Original;
+    rt.state.volume = 0.0;
+    rt.state.play_at(&movie, Some(0.0));
+    let started = Instant::now();
+    while !rt
+        .state
+        .playing
+        .as_ref()
+        .is_some_and(|np| np.player.is_playing() && np.player.frame_id().is_some())
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "started playback"
+        );
+        rt.frame(0.02);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rt.frame(0.02);
+    rt.settle_all();
+    test(&mut rt);
+    drop(rt);
+    client.logout().unwrap();
+}
+
+/// Exercise the actual slider, including the frame between pointer down and release.
+#[test]
+fn clicking_the_timeline_of_an_original_stream() {
+    with_original_stream(|rt| {
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("player/scrub"))
+            .expect("scrub bar")
+            .rect;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x, y);
+        rt.frame(0.02);
+        let np = rt.state.playing.as_ref().unwrap();
+        assert_eq!(np.choice.as_ref().unwrap().method, "DirectPlay");
+        assert!(
+            (np.scrub.unwrap() - 30.0).abs() < 0.1,
+            "preview the midpoint"
+        );
+        assert!(
+            np.player.time() < 5.0,
+            "pointer down leaves the stream alone"
+        );
+        rt.pointer_up(x, y);
+        rt.frame(0.02);
+        let np = rt.state.playing.as_ref().unwrap();
+        assert_eq!(np.scrub, None);
+        assert_plays_from(&np.player, 30.0);
+
+        let back = np.player.time() - 10.0;
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Left,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.02);
+        assert_plays_from(&rt.state.playing.as_ref().unwrap().player, back);
+
+        // A drag previews each position, then issues one exact seek on release.
+        rt.pointer_down(x, y);
+        rt.pointer_move(w.mul_add(0.1, x), y);
+        rt.frame(0.02);
+        let release = w.mul_add(0.25, x);
+        rt.pointer_move(release, y);
+        rt.frame(0.02);
+        let np = rt.state.playing.as_ref().unwrap();
+        let target = np.scrub.unwrap();
+        assert!((44.0..47.0).contains(&target), "dragged past the midpoint");
+        assert!(np.player.time() < 25.0, "no intermediate seeks");
+        rt.pointer_up(release, y);
+        rt.frame(0.02);
+        assert_plays_from(&rt.state.playing.as_ref().unwrap().player, target);
+    });
+}
+
 /// A stream the server converts can be scrubbed: it comes as HLS, which the player seeks in, where
 /// a progressive conversion refuses every seek. Needs `GStreamer`'s HLS and MPEG-TS demuxers.
 #[test]
 fn a_converted_stream_can_be_scrubbed() {
-    use crate::player::{MediaPlayer, Source, Status as Playing};
-    use std::time::{Duration, Instant};
     let Some((server, admin)) = env() else {
         eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
         return;
@@ -305,7 +411,46 @@ fn a_converted_stream_can_be_scrubbed() {
     let path = choice.url.split('?').next().unwrap_or_default();
     assert!(path.ends_with("master.m3u8"), "HLS: {path}");
 
-    let player = MediaPlayer::open(&Source::Url(choice.url), false, 0.0, None);
+    check_seek(choice.url);
+
+    // At Original this MP4 plays directly. If a proxy prevents seeking, the retry must
+    // offer HLS even though the same file is within the player's bitrate and codec limits.
+    let original = client.playback_info(&movie.id, Quality::Original).unwrap();
+    let direct = client
+        .stream_url(movie, &original, Quality::Original, None)
+        .unwrap();
+    assert_eq!(direct.method, "DirectPlay");
+
+    let fallback = client
+        .stream_for_seek(
+            movie,
+            Quality::Original,
+            &direct.media_source_id,
+            crate::jellyfin::Tracks {
+                audio: direct.audio,
+                subtitle: Some(-1),
+            },
+        )
+        .unwrap();
+    assert_eq!(fallback.method, "Transcode");
+    // With copied video, the test file's keyframes are 8.33 s apart while
+    // Jellyfin advertises 6 s segments: the clock says 30 s over a 41.67 s frame.
+    assert!(crate::player::is_hls(&fallback.url));
+    assert!(
+        fallback
+            .url
+            .to_ascii_lowercase()
+            .contains("allowvideostreamcopy=false"),
+        "encode keyframes at the playlist boundaries"
+    );
+    client.logout().unwrap();
+}
+
+fn check_seek(url: String) {
+    use crate::player::{MediaPlayer, Source, Status as Playing};
+    use std::time::{Duration, Instant};
+    let player = MediaPlayer::open(&Source::Url(url), false, 0.0, None);
+    player.set_muted(true);
     let started = Instant::now();
     while player.status() != Playing::Playing {
         assert!(
@@ -315,20 +460,28 @@ fn a_converted_stream_can_be_scrubbed() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    // A drag (keyframe seeks), then letting go at 40 s.
+    // Even several seeks in quick succession must leave the last one in effect.
     for at in [10.0, 20.0, 30.0] {
         player.seek_fast(at);
         std::thread::sleep(Duration::from_millis(16));
     }
     player.seek(40.0);
-    // While the seek lands, the time shown is its target, standing still; once it moves, it's
-    // where playback really is.
+    assert_plays_from(&player, 40.0);
+}
+
+fn assert_plays_from(player: &crate::player::MediaPlayer, target: f64) {
+    use std::time::{Duration, Instant};
+    // While a seek is in flight, time() can return its target. Wait for the clock to advance.
     let landing = Instant::now();
+    let previous = player.frame_id();
     let mut last = player.time();
     let at = loop {
         std::thread::sleep(Duration::from_millis(100));
         let now = player.time();
-        if (now - last).abs() > 0.01 {
+        if player.frame_id().is_some_and(|id| Some(id) != previous)
+            && (now - last).abs() > 0.01
+            && (now - target).abs() > 0.01
+        {
             break now;
         }
         assert!(
@@ -337,12 +490,13 @@ fn a_converted_stream_can_be_scrubbed() {
         );
         last = now;
     };
-    assert!((40.0..41.0).contains(&at), "plays on from 40 s, not {at}");
-    assert_eq!(player.status(), Playing::Playing);
-    let duration = player.duration().expect("an HLS stream knows its length");
+    assert!(
+        (target..target + 1.0).contains(&at),
+        "plays on from {target} s, not {at}"
+    );
+    assert!(player.is_playing(), "playing after the seek");
+    let duration = player.duration().expect("the stream knows its length");
     assert!((59.0..61.0).contains(&duration), "{duration}");
-    drop(player);
-    client.logout().unwrap();
 }
 
 /// An item's audio tracks are listed, another one is streamed on request (directly where the
@@ -408,7 +562,7 @@ fn audio_tracks_stream_and_download() {
     );
     let resp = ureq::get(&choice.url).call().expect("the stream answers");
     assert!(resp.status().is_success());
-    client.report_start(&movie.id, &choice, 0.0).unwrap();
+    client.report_start(&movie.id, &choice, 0.0, false).unwrap();
     client.report_stopped(&movie.id, &choice, 1.0).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
@@ -708,7 +862,7 @@ fn next_episode_and_track() {
         .stream_url(last_of_season, &info, Quality::Original, None)
         .unwrap();
     client
-        .report_start(&last_of_season.id, &choice, 0.0)
+        .report_start(&last_of_season.id, &choice, 0.0, false)
         .unwrap();
     client
         .report_stopped(&last_of_season.id, &choice, 20.0)

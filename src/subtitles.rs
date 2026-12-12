@@ -174,6 +174,7 @@ impl Cues {
             }
         }
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+        remove_letter_effects(&mut cues);
         let longest = cues.iter().map(|c| c.end - c.start).fold(0.0, f64::max);
         Self { cues, longest }
     }
@@ -207,6 +208,30 @@ impl Cues {
             .chain(next_start)
             .reduce(f64::min)
     }
+}
+
+/// Jellyfin exports positioned ASS animations as overlapping single letters in animation
+/// order. `WebVTT` has lost the positions needed to read them. Drop each glyph's whole cue
+/// when three or more coincide, so the first and last letters don't flash on their own.
+/// Ordinary short replies, even a pair of overlapping ones, stay intact.
+fn remove_letter_effects(cues: &mut Vec<Cue>) {
+    let mut active: Vec<usize> = Vec::new();
+    for i in 0..cues.len() {
+        if cues[i].text.chars().nth(1).is_some() {
+            continue;
+        }
+        active.retain(|&j| cues[j].end > cues[i].start);
+        active.push(i);
+        if active.len() == 3 {
+            for &j in &active {
+                cues[j].text.clear();
+            }
+            // Only the two latest endings matter for detecting the next overlap.
+            active.sort_unstable_by(|&a, &b| cues[b].end.total_cmp(&cues[a].end));
+            active.pop();
+        }
+    }
+    cues.retain(|cue| !cue.text.is_empty());
 }
 
 /// A cue's timing line, `00:01:02.500 --> 00:01:04.000 align:start` (or SRT's commas).
@@ -282,6 +307,53 @@ mod tests {
         assert_eq!(cues.text_at(4.0).as_deref(), Some("Overlap\nsecond line"));
         assert_eq!(cues.text_at(6.0), None, "a cue ends at its end time");
         assert_eq!(cues.text_at(3601.0).as_deref(), Some("An hour in"));
+    }
+
+    #[test]
+    fn animated_letters_do_not_scramble_the_lyric() {
+        let lyric = "I'll be your contradiction";
+        let mut vtt = format!("WEBVTT\n\n00:01.000 --> 00:06.000\n{lyric}\n\n");
+        for letter in "NATITAIDICCOICODRIOAAITRDOONNNTDIONRATCNTTOI".chars() {
+            vtt.push_str("00:02.000 --> 00:05.000\n");
+            vtt.push(letter);
+            vtt.push_str("\n\n");
+        }
+        let cues = Cues::parse(&vtt);
+        assert_eq!(cues.text_at(3.0).as_deref(), Some(lyric));
+        assert_eq!(cues.next_change(1.0), Some(6.0), "ignore animation timing");
+    }
+
+    #[test]
+    fn staggered_letters_do_not_flash_as_the_effect_starts_or_ends() {
+        let cues = Cues::parse(
+            "WEBVTT\n\n00:01.000 --> 00:05.000\nn\n\n\
+            00:01.100 --> 00:05.100\no\n\n\
+            00:01.200 --> 00:05.200\nw\n\n\
+            00:01.100 --> 00:05.100\nYou got me speechless",
+        );
+        assert_eq!(cues.text_at(1.05), None);
+        for at in [1.15, 2.0, 5.05] {
+            assert_eq!(cues.text_at(at).as_deref(), Some("You got me speechless"));
+        }
+        assert_eq!(cues.text_at(5.15), None);
+    }
+
+    #[test]
+    fn short_dialogue_keeps_its_line_breaks() {
+        let cues = Cues::parse(
+            "00:00.000 --> 00:02.000\nえ\n\n00:00.500 --> 00:03.000\n?\n\n00:01.000 --> 00:03.000\nHello",
+        );
+        assert_eq!(cues.text_at(1.0).as_deref(), Some("え\n?\nHello"));
+    }
+
+    #[test]
+    fn consecutive_single_characters_are_not_an_effect() {
+        let cues = Cues::parse(
+            "00:00.000 --> 00:01.000\n3\n\n00:01.000 --> 00:02.000\n2\n\n00:02.000 --> 00:03.000\n1",
+        );
+        assert_eq!(cues.text_at(0.5).as_deref(), Some("3"));
+        assert_eq!(cues.text_at(1.0).as_deref(), Some("2"));
+        assert_eq!(cues.text_at(2.0).as_deref(), Some("1"));
     }
 
     #[test]
