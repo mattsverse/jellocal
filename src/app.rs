@@ -345,6 +345,9 @@ pub struct App {
     /// What's started and not finished on the server in use, for Home's "Continue watching".
     /// Offline, Home takes it from the downloads instead (see [`App::continue_watching`]).
     pub resume: Loadable<Vec<BaseItem>>,
+    /// How many "Continue watching" lists have been asked for: only the latest one's answer is
+    /// kept, so a slow answer from before a watch syncs can't bring back what it changed.
+    resume_asked: u64,
     pub folders: Folders,
     /// How each library of the server in use is sorted and filtered, by id, as read from or
     /// saved to the database.
@@ -470,6 +473,7 @@ impl App {
             nav: Nav::new(Page::Home),
             libraries: Loadable::Loading,
             resume: Loadable::Loading,
+            resume_asked: 0,
             folders: Folders::default(),
             views: HashMap::new(),
             filter_options: HashMap::new(),
@@ -1637,16 +1641,21 @@ impl App {
         if !matches!(self.resume, Loadable::Ready(_)) {
             self.resume = Loadable::Loading;
         }
+        self.resume_asked += 1;
+        let asked = self.resume_asked;
         let handle = self.handle.clone();
         let generation = self.generation();
         spawn("resume", move || {
             let res = client.resume(RESUME_LIMIT);
             handle.update(move |s, _| {
-                if s.generation() != generation {
+                if s.generation() != generation || s.resume_asked != asked {
                     return;
                 }
                 match res {
-                    Ok(items) => s.resume = Loadable::Ready(items),
+                    Ok(items) => {
+                        s.resume = Loadable::Ready(items);
+                        s.nav.home_relisted();
+                    }
                     // A refresh that fails keeps the list it had.
                     Err(e) if matches!(s.resume, Loadable::Ready(_)) => {
                         eprintln!("jellocal: couldn't refresh Continue watching: {e}");
@@ -2667,6 +2676,8 @@ impl App {
                 ud.playback_position_ticks = (saved * crate::jellyfin::TICKS_PER_SECOND) as i64;
             }
             self.save_download(&key);
+            // Offline, "Continue watching" is the downloads: it may have gained or lost this.
+            self.nav.home_relisted();
         }
         let active = self.is_active_server(&np.item);
         if let Some(d) = self
