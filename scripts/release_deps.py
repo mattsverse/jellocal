@@ -9,7 +9,28 @@ import sys
 import tomllib
 
 
-def artifact_name(target, deployment, toolchain):
+def toolchain(target):
+    commands = [["rustc", "-vV"]]
+    if target.endswith("-apple-darwin"):
+        commands += [["xcodebuild", "-version"], ["xcrun", "--show-sdk-build-version"]]
+    else:
+        # Windows cross-builds also compile host tools on Ubuntu.
+        commands += [["cc", "--version"], ["ld", "--version"]]
+        if target.endswith("-windows-msvc"):
+            commands += [["cargo-xwin", "--version"], ["clang", "--version"], ["lld-link", "--version"]]
+        else:
+            commands.append([
+                "dpkg-query", "-W", "libc6-dev", "libclang-dev", "libxkbcommon-dev",
+                "libwayland-dev", "libdbus-1-dev", "libudev-dev", "libgstreamer1.0-dev",
+                "libgstreamer-plugins-base1.0-dev", "libass-dev",
+            ])
+    versions = [subprocess.check_output(cmd, text=True) for cmd in commands]
+    if target.endswith("-windows-msvc"):
+        versions.append(os.environ["XWIN_SDK_SHA256"])
+    return versions
+
+
+def artifact_name(target, deployment, tools):
     # release-please bumps Jellocal's own version in both files. We always rebuild it.
     manifest = tomllib.loads(Path("Cargo.toml").read_text())
     lock = tomllib.loads(Path("Cargo.lock").read_text())
@@ -17,9 +38,16 @@ def artifact_name(target, deployment, toolchain):
     for package in lock["package"]:
         if package["name"] == "jellocal" and "source" not in package:
             del package["version"]
-    digest = hashlib.sha256(json.dumps([manifest, lock, deployment, toolchain]).encode())
-    digest.update(Path("scripts/gstreamer.py").read_bytes())
-    return f"macos-deps-v1-{target}-{digest.hexdigest()}"
+    digest = hashlib.sha256(json.dumps([manifest, lock, deployment, tools]).encode())
+    if target.endswith("-apple-darwin"):
+        platform = "macos"
+    elif target.endswith("-windows-msvc"):
+        platform = "windows"
+    else:
+        platform = "linux"
+    if platform != "linux":
+        digest.update(Path("scripts/gstreamer.py").read_bytes())
+    return f"{platform}-deps-v1-{target}-{digest.hexdigest()}"
 
 
 def trusted(run, branch, dry_run):
@@ -56,10 +84,8 @@ def find_run(name, branch, dry_run):
 
 
 if __name__ == "__main__":
-    tools = [subprocess.check_output(cmd, text=True) for cmd in (
-        ["rustc", "-vV"], ["xcodebuild", "-version"], ["xcrun", "--show-sdk-build-version"]
-    )]
-    name = artifact_name(sys.argv[1], os.environ["MACOSX_DEPLOYMENT_TARGET"], tools)
+    target = sys.argv[1]
+    name = artifact_name(target, os.environ.get("MACOSX_DEPLOYMENT_TARGET"), toolchain(target))
     print(f"name={name}")
     dry_run = not os.environ["RELEASE_TAG"]
     try:
