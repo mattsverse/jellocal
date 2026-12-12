@@ -206,12 +206,36 @@ mise run icons                   # re-render assets/icons/icon.svg into the .icn
 The macOS bundle and the Windows archive need `GSTREAMER_ROOT` set to the GStreamer they carry
 (see [Platform notes](#platform-notes)).
 
+Release CI builds the Apple silicon and Intel executables in parallel on macOS. A third Mac
+combines them with `lipo` and checks the universal app before signing it.
+
+CI cross-compiles the Windows executable on Linux with `cargo-xwin`. To reproduce the ZIP, install
+the system packages and the pinned version of `innex` from the Windows build step in
+[release.yml](.github/workflows/release.yml). Run these commands with mise active and `innex` on
+your PATH. The build downloads Microsoft's SDK and CRT under the
+[Microsoft license linked by cargo-xwin](https://github.com/rust-cross/cargo-xwin#cargo-xwin).
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+python scripts/gstreamer.py fetch --windows --dest ~/gstreamer-msvc
+GSTREAMER_ROOT=~/gstreamer-msvc bash scripts/package.sh x86_64-pc-windows-msvc
+```
+
+The build links against the MSVC libraries from the same GStreamer installer as Windows CI. A Windows
+runner unpacks the finished ZIP and checks the formats with only the packaged DLLs and plugins
+available. A failed check blocks publication.
+
 The Info.plist comes from `assets/macos/Info.plist`. It lets media and local-network requests
 through App Transport Security, since Jellyfin servers are often plain `http://` on the LAN.
 CI signs, notarizes and staples the app and its `.dmg` with `scripts/sign-macos.sh`. Linux
 packages (`assets/linux/nfpm.yaml`) depend on GStreamer and its plugins.
 
 ## Releases, nightlies and updates
+
+**Test a release build.** In Actions → Release → Run workflow, select the branch and leave the
+tag empty. This builds the selected commit and runs the native package checks. The artifacts
+include an ad hoc signed macOS ZIP. The run skips Developer ID signing, notarization, DMG
+creation, publishing and Homebrew updates.
 
 **Stable.** Commit with conventional messages (the lefthook `commit-msg` hook checks them).
 release-please keeps a release PR on `main`; merging it creates a draft release and its tag,

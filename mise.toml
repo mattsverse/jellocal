@@ -7,6 +7,8 @@ bun = "1.4.4"
 "cargo:cargo-nextest" = "0.9.140"
 # Validates conventional commit messages in the commit-msg hook (lefthook.yml).
 cocogitto = "7.0.0"
+# Link Windows releases against the Microsoft SDK on Linux.
+"github:rust-cross/cargo-xwin" = { version = "0.24.2", os = ["linux"] }
 lefthook = "2.2.2"
 # Compiler cache. The rust entry's mr_boxington option sends every cargo command through mbx, so
 # any job that installs rust must install this too (jdx/mr-boxington-action reuses it in CI).
