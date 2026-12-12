@@ -504,31 +504,35 @@ fn picture(
 }
 
 fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
-    card_keyed(s, item, card_key(s, item), None, scale, t, dark)
+    card_keyed(s, item, card_key(s, item), false, scale, t, dark)
 }
 
 /// A "Continue watching" card: keyed apart from the item's other cards (it can show in
-/// "Downloaded" on the same page), with a bar for how far in it is.
+/// "Downloaded" on the same page), with a bar for how far in it is, and playing on from there
+/// when pressed.
 fn resume_card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
-    let watched = details::progress(item, s.playable_download(item)).and_then(|p| p.fraction);
-    card_keyed(s, item, resume_key(s, item), watched, scale, t, dark)
+    card_keyed(s, item, resume_key(s, item), true, scale, t, dark)
 }
 
 fn resume_key(s: &App, item: &BaseItem) -> String {
     format!("resume/{}", s.key_of(item).file_stem())
 }
 
-/// A card keyed `key`, with a bar along its artwork's foot for `watched` (how far in, 0 to 1).
-/// A download running shows its progress there instead.
+/// A card keyed `key`, which opens its item's page; with `resume`, it plays the item on from
+/// where it was left instead, with a bar along its artwork's foot for how far in it is. A download
+/// running shows its progress there instead.
 fn card_keyed(
     s: &App,
     item: &BaseItem,
     key: String,
-    watched: Option<f32>,
+    resume: bool,
     scale: f32,
     t: &Theme,
     dark: bool,
 ) -> El {
+    let watched = resume
+        .then(|| details::progress(item, s.playable_download(item)).and_then(|p| p.fraction))
+        .flatten();
     let (width, height) = poster_size(item);
     let downloaded = s.download_of(item).is_some();
     let mut art = poster(s, item, width, height, scale, t);
@@ -566,6 +570,9 @@ fn card_keyed(
     if let Some(server) = &elsewhere {
         label = format!("{label} from {server}");
     }
+    if resume {
+        label = format!("Resume {label}");
+    }
     if let Some(fraction) = watched.filter(|_| job.is_none()) {
         label = format!("{label}, {}% watched", (fraction * 100.0).round());
     }
@@ -583,7 +590,11 @@ fn card_keyed(
             move |s: &mut App, tx: &mut Tx| {
                 // A click focuses the card too: it's the one to come back to.
                 s.nav.note_focus(tx);
-                s.open(&item);
+                if resume {
+                    s.play(&item);
+                } else {
+                    s.open(&item);
+                }
             }
         })
         .child(art)

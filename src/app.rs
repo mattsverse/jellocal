@@ -1683,8 +1683,14 @@ impl App {
                 Loadable::Failed(_) => Some(Vec::new()),
             };
         }
+        // Only those that can play: a download on a drive that's unplugged can't.
+        let here = self
+            .downloads
+            .items
+            .values()
+            .filter(|r| self.downloads.local_path(&self.paths, &r.key()).is_some());
         Some(
-            crate::details::in_progress(self.downloads.items.values(), RESUME_LIMIT)
+            crate::details::in_progress(here, RESUME_LIMIT)
                 .into_iter()
                 .map(|r| r.item.clone())
                 .collect(),
