@@ -221,6 +221,10 @@ python scripts/gstreamer.py fetch --windows --dest ~/gstreamer-msvc
 GSTREAMER_ROOT=~/gstreamer-msvc bash scripts/package.sh x86_64-pc-windows-msvc
 ```
 
+Release CI caches the x64 SDK and CRT pinned in [windows-sdk.Dockerfile](scripts/windows-sdk.Dockerfile).
+When updating the pins, run the verification step on a fresh download and update its SHA-256
+in [release.yml](.github/workflows/release.yml). CI checks the digest even on cache hits.
+
 The build links against the MSVC libraries from the same GStreamer installer as Windows CI. A Windows
 runner unpacks the finished ZIP and checks the formats with only the packaged DLLs and plugins
 available. A failed check blocks publication.

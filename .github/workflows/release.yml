@@ -66,7 +66,7 @@ jobs:
         with:
           ref: ${{ env.SOURCE_REF }}
           persist-credentials: false
-      # Release jobs skip caches so a poisoned cache can't reach shipped binaries.
+      # Release jobs install tools from scratch. Only the checksum-verified Windows SDK is cached.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
@@ -126,8 +126,7 @@ jobs:
           version: 2026.11.6
           cache: false
           install_args: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'rust mr-boxington python github:rust-cross/cargo-xwin' || 'rust mr-boxington python nfpm' }}
-      # mise.toml sends cargo through mbx. The local backend keeps its cache on this fresh runner,
-      # never restoring or saving one, so no cache from outside the job can reach the binaries.
+      # Keep Rust build outputs local to this runner.
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
         with:
           backend: local
@@ -135,6 +134,46 @@ jobs:
         if: matrix.target != 'x86_64-pc-windows-msvc'
       - name: Add Rust target
         run: rustup target add "${{ matrix.target }}"
+      # Isolate the cache from the host build. Only verified headers and libraries leave staging.
+      - name: Stage the pinned cargo-xwin for the Windows SDK download
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          mkdir "$RUNNER_TEMP/sdk-fetch"
+          cp "$(mise which cargo-xwin)" /etc/ssl/certs/ca-certificates.crt "$RUNNER_TEMP/sdk-fetch/"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        with:
+          cache-binary: false
+      - name: Restore or download the Windows SDK and MSVC runtime
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+          DOCKER_BUILD_SUMMARY: "false"
+        with:
+          context: ${{ runner.temp }}/sdk-fetch
+          file: scripts/windows-sdk.Dockerfile
+          outputs: type=local,dest=${{ runner.temp }}/sdk-staging
+          cache-from: type=gha,scope=windows-sdk-x64
+          cache-to: type=gha,scope=windows-sdk-x64,mode=min,ignore-error=true
+          provenance: false
+      - name: Verify the Windows SDK and MSVC runtime
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          cd "$RUNNER_TEMP/sdk-staging"
+          # Include symlink targets and paths, ignoring extraction times and runner ownership.
+          digest=$(LC_ALL=C tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner \
+            --mtime=@0 --mode='u=rwX,go=rX' -cf - crt sdk | sha256sum)
+          echo "$digest"
+          [[ "${digest%% *}" == 339e2c4487f408bc057d4ff03273396b07690f7466439019742e8aa0ab8b26a1 ]] || {
+            echo "::error::Unexpected Windows SDK or CRT contents. Check the pins in scripts/windows-sdk.Dockerfile."
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/msvc/xwin"
+          mv crt sdk "$RUNNER_TEMP/msvc/xwin/"
+          # cargo-xwin reads the installed architectures from the first line of DONE.
+          echo x86_64 > "$RUNNER_TEMP/msvc/xwin/DONE"
+          echo "XWIN_CACHE_DIR=$RUNNER_TEMP/msvc" >> "$GITHUB_ENV"
       - name: Set up Windows cross-compilation and fetch MSVC GStreamer
         if: matrix.target == 'x86_64-pc-windows-msvc'
         # innex v0.7.6 extracts Inno Setup 6.7. Skip its release LTO on this disposable runner.
@@ -144,14 +183,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libclang-dev llvm lld pkg-config cmake ninja-build nasm
-          # Download the Windows SDK and CRT while preparing GStreamer on this runner.
-          XWIN_ARCH=x86_64 cargo xwin cache xwin &
-          sdk=$!
           cargo install --locked --git https://github.com/russellbanks/inno \
             --rev 28093a681b94c74d24eb3ca9ca5b420a75f2b74c innex --root "$RUNNER_TEMP/tools"
           export PATH="$RUNNER_TEMP/tools/bin:$PATH"
           python scripts/gstreamer.py fetch --windows --dest "$RUNNER_TEMP/gstreamer"
-          wait "$sdk"
           echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
       # For Linux targets this also builds the .deb and .rpm packages.
       - name: Build and package
