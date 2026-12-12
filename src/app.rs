@@ -27,7 +27,7 @@ use crate::updates::{self, Track};
 use crate::util::best_effort;
 use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -404,6 +404,9 @@ pub struct App {
     /// Whether the window was full screen at the last view, for key handlers (`Tx` can't read
     /// it): Escape leaves full screen before it closes the player.
     pub full_screen: Cell<bool>,
+    /// What Home's "Continue watching" last drew (see `ui::continue_watching`), to tell when it
+    /// changed and moved the rows below it.
+    pub home_row: RefCell<String>,
 }
 
 impl App {
@@ -499,6 +502,7 @@ impl App {
             download_audio: HashMap::new(),
             player_section: None,
             full_screen: Cell::new(false),
+            home_row: RefCell::default(),
             settings,
             toast_since: None,
             keep_awake: false,
@@ -1652,10 +1656,7 @@ impl App {
                     return;
                 }
                 match res {
-                    Ok(items) => {
-                        s.resume = Loadable::Ready(items);
-                        s.nav.home_relisted();
-                    }
+                    Ok(items) => s.resume = Loadable::Ready(items),
                     // A refresh that fails keeps the list it had.
                     Err(e) if matches!(s.resume, Loadable::Ready(_)) => {
                         eprintln!("jellocal: couldn't refresh Continue watching: {e}");
@@ -2680,8 +2681,6 @@ impl App {
                 ud.playback_position_ticks = (saved * crate::jellyfin::TICKS_PER_SECOND) as i64;
             }
             self.save_download(&key);
-            // Offline, "Continue watching" is the downloads: it may have gained or lost this.
-            self.nav.home_relisted();
         }
         let active = self.is_active_server(&np.item);
         if let Some(d) = self

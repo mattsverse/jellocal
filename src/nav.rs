@@ -102,12 +102,13 @@ impl Nav {
         }
     }
 
-    /// Notes that Home's rows may have moved while another page covers it ("Continue watching"
-    /// changed), so going back reveals the control it left focused instead of restoring an
-    /// offset that may no longer show it.
-    pub fn home_relisted(&self) {
-        if let Some(home) = self.stack.first().filter(|_| self.stack.len() > 1) {
-            home.relisted.set(true);
+    /// Notes that the page showing drew rows that moved since it was left (Home's "Continue
+    /// watching" changed while another page covered it), so putting it back reveals the control
+    /// it left focused instead of restoring an offset that may no longer show it. The view calls
+    /// it as it draws, which is before the page is put back.
+    pub fn relisted(&self) {
+        if let Some(entry) = self.stack.last() {
+            entry.relisted.set(true);
         }
     }
 
@@ -580,6 +581,8 @@ mod tests {
         aside: bool,
         /// A tall row above the cards page's list (as Home's "Continue watching").
         above: bool,
+        /// Whether the cards page last drew that row.
+        above_drawn: Cell<bool>,
     }
 
     impl S {
@@ -651,6 +654,10 @@ mod tests {
             .child(content);
         let nav = nav.expect("run() starts with a Nav");
         nav.see_window(cx.window_size());
+        // As ui::continue_watching: a row that comes or goes moves the rows below it.
+        if page == &Page::Home && s.above_drawn.replace(s.above) != s.above {
+            nav.relisted();
+        }
         let view = col()
             .key(page_key(page))
             .w_full()
@@ -1044,10 +1051,7 @@ mod tests {
         }
         press(&mut rt, Key::Enter);
         // Something watched meanwhile: "Continue watching" appears above the card.
-        rt.update(|s, _| {
-            s.above = true;
-            s.nav().home_relisted();
-        });
+        rt.update(|s, _| s.above = true);
         press(&mut rt, Key::Escape);
         assert_eq!(focus(&rt), Some("card/24"), "the card has focus");
         let (_, y) = rt.find("card/24").expect("the card is shown");

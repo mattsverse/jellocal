@@ -1240,11 +1240,27 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
 /// Home's "Continue watching": a row of what's started and not finished, the latest first.
 /// Placeholders while the server's list is on its way; nothing when there's nothing to resume.
 fn continue_watching(s: &App, t: &Theme, dark: bool, scale: f32) -> Option<El> {
-    let body = match s.continue_watching() {
-        // Only once the libraries are there, so a first load shows one set of placeholders.
-        None if matches!(s.libraries, Loadable::Ready(_)) => {
-            skeleton_strip("loading/resume", (240.0, 135.0), 4, t)
-        }
+    let items = s.continue_watching();
+    // Only once the libraries are there, so a first load shows one set of placeholders.
+    let placeholders = items.is_none() && matches!(s.libraries, Loadable::Ready(_));
+    // What the row draws: nothing, placeholders, or these cards. When that changed since Home
+    // last drew (a watch, a deletion, going offline, all while another page showed), the rows
+    // below have moved, so Home reveals its focused control rather than restoring its offset.
+    let drawn = match &items {
+        Some(items) => items
+            .iter()
+            .map(|i| resume_key(s, i))
+            .collect::<Vec<_>>()
+            .join(" "),
+        None if placeholders => "loading".to_owned(),
+        None => String::new(),
+    };
+    if *s.home_row.borrow() != drawn {
+        s.home_row.replace(drawn);
+        s.nav.relisted();
+    }
+    let body = match items {
+        None if placeholders => skeleton_strip("loading/resume", (240.0, 135.0), 4, t),
         None => return None,
         Some(items) if items.is_empty() => return None,
         Some(items) => nav::stop_at_ends(
