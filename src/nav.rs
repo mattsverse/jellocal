@@ -83,6 +83,11 @@ impl Nav {
     }
 
     pub fn push(&mut self, page: Page) {
+        // Rows that moved while the page showed were scrolled from there: the offset it's left
+        // at is good. (Unless it's still waiting for its list, which will move them again.)
+        if let Some(left) = self.stack.last().filter(|e| !e.waiting.get()) {
+            left.relisted.set(false);
+        }
         self.stack.push(Entry::new(page));
     }
 
@@ -1056,6 +1061,34 @@ mod tests {
         assert_eq!(focus(&rt), Some("card/24"), "the card has focus");
         let (_, y) = rt.find("card/24").expect("the card is shown");
         assert!((0.0..300.0).contains(&y), "and is in view: {y}");
+    }
+
+    #[test]
+    fn a_row_added_while_home_shows_leaves_its_offset_good() {
+        let mut rt = run(S::default(), cards);
+        // The row comes while Home shows (as its placeholders turn into cards at start-up).
+        rt.update(|s, _| s.above = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        for _ in 0..9 {
+            press(&mut rt, Key::Down);
+        }
+        // Scrolled on with the wheel, the focused card now near the top.
+        rt.wheel(100.0, 150.0, -150.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, y) = rt.find("card/28").expect("the card is shown");
+        assert!((0.0..150.0).contains(&y), "near the top: {y}");
+        let scrolled = rt.state.nav().scroll().get();
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Escape);
+        assert!(
+            (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
+            "scrolled as far as before: {} then {scrolled}",
+            rt.state.nav().scroll().get()
+        );
     }
 
     #[test]
