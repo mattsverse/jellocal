@@ -275,6 +275,76 @@ fn capped_quality_transcodes_streams_and_downloads() {
     client.logout().unwrap();
 }
 
+/// A stream the server converts can be scrubbed: it comes as HLS, which the player seeks in, where
+/// a progressive conversion refuses every seek. Needs `GStreamer`'s HLS and MPEG-TS demuxers.
+#[test]
+fn a_converted_stream_can_be_scrubbed() {
+    use crate::player::{MediaPlayer, Source, Status as Playing};
+    use std::time::{Duration, Instant};
+    let Some((server, admin)) = env() else {
+        eprintln!("skipped: JELLOCAL_TEST_SERVER / JELLOCAL_TEST_ADMIN_TOKEN not set");
+        return;
+    };
+    if !crate::player::formats::installed().hls {
+        eprintln!("skipped: GStreamer's HLS or MPEG-TS demuxer isn't installed");
+        return;
+    }
+    let client = quick_connect(&server, &admin);
+    let movies = find_movies(&client);
+    // 60 seconds long; a cap is what makes the server convert it.
+    let movie = movies
+        .iter()
+        .find(|m| m.name.starts_with("Test Pattern"))
+        .expect("the test MP4");
+    let info = client.playback_info(&movie.id, Quality::Sd480).unwrap();
+    let choice = client
+        .stream_url(movie, &info, Quality::Sd480, None)
+        .unwrap();
+    assert_eq!(choice.method, "Transcode");
+    // The path alone: the query carries the session's token.
+    let path = choice.url.split('?').next().unwrap_or_default();
+    assert!(path.ends_with("master.m3u8"), "HLS: {path}");
+
+    let player = MediaPlayer::open(&Source::Url(choice.url), false, 0.0, None);
+    let started = Instant::now();
+    while player.status() != Playing::Playing {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            player.status()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A drag (keyframe seeks), then letting go at 40 s.
+    for at in [10.0, 20.0, 30.0] {
+        player.seek_fast(at);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    player.seek(40.0);
+    // While the seek lands, the time shown is its target, standing still; once it moves, it's
+    // where playback really is.
+    let landing = Instant::now();
+    let mut last = player.time();
+    let at = loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let now = player.time();
+        if (now - last).abs() > 0.01 {
+            break now;
+        }
+        assert!(
+            landing.elapsed() < Duration::from_secs(10),
+            "stuck at {now}"
+        );
+        last = now;
+    };
+    assert!((40.0..41.0).contains(&at), "plays on from 40 s, not {at}");
+    assert_eq!(player.status(), Playing::Playing);
+    let duration = player.duration().expect("an HLS stream knows its length");
+    assert!((59.0..61.0).contains(&duration), "{duration}");
+    drop(player);
+    client.logout().unwrap();
+}
+
 /// An item's audio tracks are listed, another one is streamed on request (directly where the
 /// player switches tracks itself, else by the server), and a download keeps the one chosen.
 /// Skipped unless the test server is configured (see the top of this file).

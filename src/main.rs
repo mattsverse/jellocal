@@ -72,6 +72,7 @@ fn print_formats() {
     println!("containers: {}", formats.containers.join(" "));
     println!("video: {}", formats.video.join(" "));
     println!("audio: {}", formats.audio.join(" "));
+    println!("streaming: {}", if formats.hls { "hls" } else { "" });
 }
 
 fn main() {

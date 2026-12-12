@@ -25,6 +25,7 @@ fn installed() -> &'static Formats {
         audio: vec!["aac", "mp3", "flac", "opus", "vorbis", "ac3", "eac3"],
         // As with `openh264dec` the only H.264 decoder.
         eight_bit_only: vec!["h264"],
+        hls: true,
     })
 }
 
@@ -52,6 +53,10 @@ const CONVERTED_CONTAINERS: &[&str] = &["mkv", "mp4", "ts"];
 const CONVERTED_VIDEO: &[&str] = &["h264", "hevc", "av1"];
 /// Audio codecs the server encodes for video, the preferred first.
 const CONVERTED_AUDIO: &[&str] = &["aac", "opus", "ac3", "mp3", "flac"];
+/// Video codecs the server streams in HLS's MPEG-TS segments, the most widely decoded first.
+const HLS_VIDEO: &[&str] = &["h264", "hevc"];
+/// Audio codecs the server streams in HLS's MPEG-TS segments, the preferred first.
+const HLS_AUDIO: &[&str] = &["aac", "ac3", "mp3"];
 /// Music conversions the server makes, as (container, codec), the preferred first.
 const CONVERTED_MUSIC: &[(&str, &str)] = &[
     ("mp3", "mp3"),
@@ -166,6 +171,50 @@ fn progressive_transcode(conversion: &Conversion, channels: u8) -> Value {
     })
 }
 
+/// A conversion streamed as HLS in MPEG-TS segments, which `GStreamer` seeks in: the server starts
+/// converting again from wherever it's asked for. A progressive stream can't be seeked in at
+/// all. `None` without an HLS demuxer, or when no codec it decodes fits in MPEG-TS.
+fn hls_transcode(formats: &Formats, channels: u8) -> Option<Value> {
+    if !formats.hls {
+        return None;
+    }
+    let has = |list: &[&str], name: &&str| list.contains(name);
+    let video: Vec<&str> = HLS_VIDEO
+        .iter()
+        .copied()
+        .filter(|v| has(&formats.video, v))
+        .collect();
+    let audio = HLS_AUDIO.iter().find(|a| has(&formats.audio, a))?;
+    (!video.is_empty()).then(|| {
+        json!({
+            "Container": "ts",
+            "Type": "Video",
+            "Protocol": "hls",
+            "VideoCodec": video.join(","),
+            "AudioCodec": audio,
+            "Context": "Streaming",
+            "MaxAudioChannels": channels.to_string(),
+            "BreakOnNonKeyFrames": true,
+        })
+    })
+}
+
+/// Converted music as HLS in MPEG-TS segments, to seek in as [`hls_transcode`] does.
+fn hls_music(formats: &Formats) -> Option<Value> {
+    let audio = HLS_AUDIO
+        .iter()
+        .find(|a| formats.audio.contains(a))
+        .filter(|_| formats.hls)?;
+    Some(json!({
+        "Container": "ts",
+        "Type": "Audio",
+        "Protocol": "hls",
+        "AudioCodec": audio,
+        "Context": "Streaming",
+        "MaxAudioChannels": "2",
+    }))
+}
+
 /// Converted music in `music`'s container and codec, if this player reads any the server makes.
 fn music_transcode(music: Option<(&str, &str)>) -> Option<Value> {
     let (container, codec) = music?;
@@ -255,13 +304,12 @@ fn gstreamer_profile(formats: &Formats) -> Value {
             }],
         })
     }));
-    let conversion = conversion_for(formats);
-    // GStreamer downmixes to the output device itself, so a conversion keeps 5.1.
-    let transcodes: Vec<Value> = conversion
-        .iter()
-        .map(|c| progressive_transcode(c, 6))
-        .chain(music_transcode(music_for(formats)))
-        .collect();
+    // GStreamer downmixes to the output device itself, so a conversion keeps 5.1. HLS where it
+    // plays, since only that can be seeked in; a progressive stream otherwise.
+    let video = hls_transcode(formats, 6)
+        .or_else(|| conversion_for(formats).map(|c| progressive_transcode(&c, 6)));
+    let music = hls_music(formats).or_else(|| music_transcode(music_for(formats)));
+    let transcodes: Vec<Value> = video.into_iter().chain(music).collect();
     profile(&direct, &transcodes, &codecs)
 }
 
@@ -299,6 +347,7 @@ mod tests {
             video: video.to_vec(),
             audio: vec!["opus", "pcm_s16le"],
             eight_bit_only: vec![],
+            hls: false,
         }
     }
 
@@ -312,6 +361,37 @@ mod tests {
         assert_eq!(video["AudioCodec"], "opus,pcm_s16le");
         assert_eq!(p["DirectPlayProfiles"][1]["Type"], "Audio");
         assert_eq!(p["TranscodingProfiles"][0]["MaxAudioChannels"], "6");
+    }
+
+    /// HLS can be seeked in, a progressive conversion can't: with an HLS demuxer, conversions
+    /// stream as HLS in MPEG-TS, in the codecs that fit there.
+    #[test]
+    fn conversions_stream_as_hls_where_it_plays() {
+        let mut f = formats(&["mkv", "ts"], &["av1", "hevc", "h264"]);
+        f.audio = vec!["opus", "aac", "mp3"];
+        f.hls = true;
+        let p = gstreamer_profile(&f);
+        let video = &p["TranscodingProfiles"][0];
+        assert_eq!(video["Type"], "Video");
+        assert_eq!(video["Protocol"], "hls");
+        assert_eq!(video["Container"], "ts");
+        assert_eq!(video["VideoCodec"], "h264,hevc", "no AV1 in MPEG-TS");
+        assert_eq!(video["AudioCodec"], "aac", "no Opus in MPEG-TS");
+        assert_eq!(video["MaxAudioChannels"], "6");
+        let music = &p["TranscodingProfiles"][1];
+        assert_eq!(music["Type"], "Audio");
+        assert_eq!(music["Protocol"], "hls");
+        assert_eq!(music["AudioCodec"], "aac");
+        assert_eq!(p["TranscodingProfiles"].as_array().unwrap().len(), 2);
+
+        // Nothing that fits in MPEG-TS decodes: a progressive Matroska stream, as without HLS.
+        let mut av1 = formats(&["mkv", "ts"], &["av1"]);
+        av1.audio = vec!["opus"];
+        av1.hls = true;
+        let p = gstreamer_profile(&av1);
+        let video = &p["TranscodingProfiles"][0];
+        assert_eq!(video["Protocol"], "http");
+        assert_eq!(video["Container"], "mkv");
     }
 
     #[test]

@@ -76,13 +76,15 @@ impl MediaPlayer {
             self.play();
         }
     }
+    /// Lands exactly on `seconds`.
     pub fn seek(&self, seconds: f64) {
         let end = self.duration().unwrap_or(f64::MAX);
-        self.inner.seek(seconds.clamp(0.0, end));
+        self.inner.seek(seconds.clamp(0.0, end), true);
     }
-    /// Seeking while scrubbing.
+    /// A quick seek to the keyframe nearest `seconds`, for scrubbing; `seek` lands exactly on
+    /// release.
     pub fn seek_fast(&self, seconds: f64) {
-        self.inner.seek(seconds.max(0.0));
+        self.inner.seek(seconds.max(0.0), false);
     }
     pub fn time(&self) -> f64 {
         self.inner.time()
