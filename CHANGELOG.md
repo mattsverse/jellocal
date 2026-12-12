@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.7.0](https://github.com/mattsverse/jellocal/compare/v0.6.0...v0.7.0) (2026-12-12)
+
+
+### Features
+
+* resume playback straight from a Continue watching card ([7d03063](https://github.com/mattsverse/jellocal/commit/7d030634cdaec2f09d7aa7fa59497a0ec8010861))
+* show a Continue watching row on Home ([195459e](https://github.com/mattsverse/jellocal/commit/195459e95140c631b966e76d1ff406354f30edf2))
+
+
+### Bug Fixes
+
+* keep Continue watching current and Home's focus in view ([51aa91c](https://github.com/mattsverse/jellocal/commit/51aa91c5a2b6bf782f4613ef4073cfe460c1976f))
+* keep Home's offset when its row changed while it showed ([cce20c5](https://github.com/mattsverse/jellocal/commit/cce20c53adcd471e9fc5536afa3cd240b416a74d))
+* resume from the card's position and keep Home's offset under the player ([10c94b0](https://github.com/mattsverse/jellocal/commit/10c94b091044ad1c863d3a357902082f71d99822))
+* reveal Home's focus whenever Continue watching changed ([9f76892](https://github.com/mattsverse/jellocal/commit/9f76892431cae6888ff38b0453a388a954711c0d))
+* wait for the server before showing Continue watching ([888e3c3](https://github.com/mattsverse/jellocal/commit/888e3c3d366fa647daf82420ac4a5e0082f5fdfd))
+
 ## [0.6.0](https://github.com/mattsverse/jellocal/compare/v0.5.0...v0.6.0) (2026-12-12)
 
 
