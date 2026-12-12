@@ -22,11 +22,11 @@ def artifact_name(target, deployment, toolchain):
     return f"macos-deps-v1-{target}-{digest.hexdigest()}"
 
 
-def trusted(run, branch, test):
+def trusted(run, branch, dry_run):
     if run["conclusion"] != "success" or run["head_branch"] != branch:
         return False
     source = run["path"], run["event"]
-    if test:
+    if dry_run:
         return source == (".github/workflows/release.yml", "workflow_dispatch")
     return branch == "main" and source in {
         (".github/workflows/nightly.yml", "schedule"),
@@ -39,14 +39,18 @@ def api(path):
     return json.loads(subprocess.check_output(["gh", "api", endpoint], timeout=20))
 
 
-def find_run(name, branch, test):
+def find_run(name, branch, dry_run):
     # A name alone is not proof of origin. PRs can upload artifacts with arbitrary names.
     for artifact in api(f"artifacts?name={name}")["artifacts"]:
         run = artifact["workflow_run"]
-        if (artifact["expired"] or not run or run["head_branch"] != branch
-                or str(run["head_repository_id"]) != os.environ["GITHUB_REPOSITORY_ID"]):
+        if (
+            artifact["expired"]
+            or not run
+            or run["head_branch"] != branch
+            or str(run["head_repository_id"]) != os.environ["GITHUB_REPOSITORY_ID"]
+        ):
             continue
-        if trusted(api(f"runs/{run['id']}"), branch, test):
+        if trusted(api(f"runs/{run['id']}"), branch, dry_run):
             return run["id"]
     return ""
 
@@ -57,9 +61,9 @@ if __name__ == "__main__":
     )]
     name = artifact_name(sys.argv[1], os.environ["MACOSX_DEPLOYMENT_TARGET"], tools)
     print(f"name={name}")
-    test = not os.environ["RELEASE_TAG"]
+    dry_run = not os.environ["RELEASE_TAG"]
     try:
-        run_id = find_run(name, os.environ["GITHUB_REF_NAME"] if test else "main", test)
+        run_id = find_run(name, os.environ["GITHUB_REF_NAME"] if dry_run else "main", dry_run)
         print(f"run={run_id}")
     except (subprocess.SubprocessError, OSError, ValueError) as error:
         print(f"Dependency lookup failed, building from scratch: {error}", file=sys.stderr)

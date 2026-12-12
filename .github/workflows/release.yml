@@ -267,7 +267,7 @@ jobs:
         run: python3 scripts/macos_deps.py "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
       - name: Download compiled dependencies
         if: steps.deps.outputs.run != ''
-        id: restore
+        id: download
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -276,12 +276,19 @@ jobs:
           name: ${{ steps.deps.outputs.name }}
           path: ${{ runner.temp }}/deps
       - name: Restore Cargo target directory
-        if: steps.restore.outcome == 'success'
-        run: zstd -dc "$RUNNER_TEMP/deps/target.tar.zst" | tar -xf -
-      - &macos-gstreamer
-        name: Fetch GStreamer
+        id: restore
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
         run: |
+          # A failed restore must leave Cargo with a clean build directory.
+          zstd -dc "$RUNNER_TEMP/deps/target.tar.zst" | tar -xf - -C "$RUNNER_TEMP/deps"
+          mv "$RUNNER_TEMP/deps/target" target
+      - name: Fetch Rust crates and GStreamer in parallel
+        run: |
+          "$(rustup which cargo)" fetch --locked --target "${{ matrix.target }}" &
+          crates=$!
           python3 scripts/gstreamer.py fetch --dest "$RUNNER_TEMP/gstreamer"
+          wait "$crates"
           echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
       - name: Build macOS executable
         env:
@@ -334,7 +341,10 @@ jobs:
         with:
           pattern: "*-apple-darwin"
           path: binaries
-      - *macos-gstreamer
+      - name: Fetch GStreamer
+        run: |
+          python3 scripts/gstreamer.py fetch --dest "$RUNNER_TEMP/gstreamer"
+          echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
       - name: Assemble universal app
         run: bash scripts/bundle-macos.sh --prebuilt-universal binaries
       - name: Check the packaged GStreamer
