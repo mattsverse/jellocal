@@ -504,6 +504,31 @@ fn picture(
 }
 
 fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
+    card_keyed(s, item, card_key(s, item), None, scale, t, dark)
+}
+
+/// A "Continue watching" card: keyed apart from the item's other cards (it can show in
+/// "Downloaded" on the same page), with a bar for how far in it is.
+fn resume_card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
+    let watched = details::progress(item, s.playable_download(item)).and_then(|p| p.fraction);
+    card_keyed(s, item, resume_key(s, item), watched, scale, t, dark)
+}
+
+fn resume_key(s: &App, item: &BaseItem) -> String {
+    format!("resume/{}", s.key_of(item).file_stem())
+}
+
+/// A card keyed `key`, with a bar along its artwork's foot for `watched` (how far in, 0 to 1).
+/// A download running shows its progress there instead.
+fn card_keyed(
+    s: &App,
+    item: &BaseItem,
+    key: String,
+    watched: Option<f32>,
+    scale: f32,
+    t: &Theme,
+    dark: bool,
+) -> El {
     let (width, height) = poster_size(item);
     let downloaded = s.download_of(item).is_some();
     let mut art = poster(s, item, width, height, scale, t);
@@ -518,12 +543,14 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
                 .child(text("↓").font(type_::LABEL).color(Color::WHITE)),
         );
     }
-    if let Some(job) = s.jobs.get(&s.key_of(item)).filter(|j| j.is_running()) {
-        let fraction = job.fraction().unwrap_or(0.05);
+    let job = s.jobs.get(&s.key_of(item)).filter(|j| j.is_running());
+    let bar = job.map(|j| j.fraction().unwrap_or(0.05)).or(watched);
+    if let Some(fraction) = bar {
         art = art.child(
             el().absolute(0.0, height - 4.0)
                 .size(width, 4.0)
                 .fill(t.control_track)
+                .a11y_hidden()
                 .child(el().w_frac(fraction).h_full().fill(accent(dark))),
         );
     }
@@ -539,8 +566,11 @@ fn card(s: &App, item: &BaseItem, scale: f32, t: &Theme, dark: bool) -> El {
     if let Some(server) = &elsewhere {
         label = format!("{label} from {server}");
     }
+    if let Some(fraction) = watched.filter(|_| job.is_none()) {
+        label = format!("{label}, {}% watched", (fraction * 100.0).round());
+    }
     let mut card = col()
-        .key(card_key(s, item))
+        .key(key)
         .role("button")
         .label(label)
         .focusable(true)
@@ -1151,6 +1181,9 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                 ),
         );
     }
+    if let Some(section) = continue_watching(s, t, dark, scale) {
+        content = content.child(section);
+    }
     match &s.libraries {
         Loadable::Ready(libs) => {
             content = content.child(section("Libraries", t));
@@ -1202,6 +1235,32 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             ));
     }
     scroll_page(s, content)
+}
+
+/// Home's "Continue watching": a row of what's started and not finished, the latest first.
+/// Placeholders while the server's list is on its way; nothing when there's nothing to resume.
+fn continue_watching(s: &App, t: &Theme, dark: bool, scale: f32) -> Option<El> {
+    let body = match s.continue_watching() {
+        // Only once the libraries are there, so a first load shows one set of placeholders.
+        None if matches!(s.libraries, Loadable::Ready(_)) => {
+            skeleton_strip("loading/resume", (240.0, 135.0), 4, t)
+        }
+        None => return None,
+        Some(items) if items.is_empty() => return None,
+        Some(items) => nav::stop_at_ends(
+            strip(items.iter().map(|i| resume_card(s, i, scale, t, dark))),
+            items.first().map(|i| resume_key(s, i)),
+            items.last().map(|i| resume_key(s, i)),
+        ),
+    };
+    Some(
+        col()
+            .key("home/resume")
+            .w_full()
+            .gap(12.0)
+            .child(section("Continue watching", t))
+            .child(body),
+    )
 }
 
 fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {

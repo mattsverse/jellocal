@@ -894,6 +894,15 @@ fn next_episode_and_track() {
         .user_data(std::slice::from_ref(&last_of_season.id))
         .unwrap();
     assert!(!before[0].user_data.as_ref().unwrap().played);
+    let resume = client.resume(crate::app::RESUME_LIMIT).unwrap();
+    let started = resume
+        .first()
+        .expect("left partway, it's in Continue watching");
+    assert_eq!(started.id, last_of_season.id, "the latest first");
+    assert!(
+        started.resume_seconds().is_some_and(|s| s > 19.0),
+        "with where it was left, for the card's bar"
+    );
     client
         .set_user_data(&last_of_season.id, 0.0, true, now)
         .unwrap();
@@ -903,6 +912,14 @@ fn next_episode_and_track() {
     let data = after[0].user_data.clone().unwrap();
     assert!(data.played, "marked played");
     assert_eq!(data.playback_position_ticks, 0, "and starts over next time");
+    assert!(
+        client
+            .resume(crate::app::RESUME_LIMIT)
+            .unwrap()
+            .iter()
+            .all(|i| i.id != last_of_season.id),
+        "finished, it leaves Continue watching"
+    );
 
     let album = library(&client, "music")
         .into_iter()

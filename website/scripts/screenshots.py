@@ -624,6 +624,12 @@ def build_mock_server(images_dir: Path) -> tuple[socketserver.TCPServer, int]:
                 self.send_json({"Items": items, "TotalRecordCount": len(items)})
                 return
 
+            if path == "/UserItems/Resume":
+                # Started and not finished, in catalog order (the most recently played first).
+                started = [movie_to_base_item(m) for m in MOVIES if m["position_secs"] > 0]
+                self.send_json({"Items": started, "TotalRecordCount": len(started)})
+                return
+
             if path.startswith("/Items/") and path.endswith("/Similar"):
                 item_id = path.split("/")[2]
                 others = [movie_to_base_item(m) for m in MOVIES if m["id"] != item_id][:6]

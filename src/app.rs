@@ -40,6 +40,8 @@ const RANDOM_PAGE_SIZE: usize = 100;
 const SEARCH_LIMIT: usize = 100;
 /// How many titles "More like this" shows.
 const SIMILAR_LIMIT: usize = 12;
+/// How many titles "Continue watching" shows.
+pub const RESUME_LIMIT: usize = 16;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
@@ -340,6 +342,9 @@ pub struct App {
 
     pub nav: Nav,
     pub libraries: Loadable<Vec<BaseItem>>,
+    /// What's started and not finished on the server in use, for Home's "Continue watching".
+    /// Offline, Home takes it from the downloads instead (see [`App::continue_watching`]).
+    pub resume: Loadable<Vec<BaseItem>>,
     pub folders: Folders,
     /// How each library of the server in use is sorted and filtered, by id, as read from or
     /// saved to the database.
@@ -464,6 +469,7 @@ impl App {
             },
             nav: Nav::new(Page::Home),
             libraries: Loadable::Loading,
+            resume: Loadable::Loading,
             folders: Folders::default(),
             views: HashMap::new(),
             filter_options: HashMap::new(),
@@ -1063,6 +1069,7 @@ impl App {
         self.menu = None;
         self.connection = Connection::Checking;
         self.libraries = Loadable::Loading;
+        self.resume = Loadable::Loading;
         self.folders.clear();
         self.views.clear();
         self.filter_options.clear();
@@ -1164,6 +1171,7 @@ impl App {
                     }
                     s.connection = Connection::Online;
                     s.libraries = Loadable::Ready(views);
+                    s.load_resume();
                     s.resume_pending_downloads();
                     s.sync_positions();
                     // Playback that started before the server answered took its order from the
@@ -1457,6 +1465,7 @@ impl App {
         self.client = None;
         self.connection = Connection::Checking;
         self.libraries = Loadable::Loading;
+        self.resume = Loadable::Loading;
         self.folders.clear();
         self.views.clear();
         self.filter_options.clear();
@@ -1602,6 +1611,7 @@ impl App {
     /// filter, or by date played), now that something has: the one on screen at once, the
     /// others when they're next shown.
     fn refresh_played_listings(&mut self) {
+        self.load_resume();
         let stale: Vec<String> = self
             .views
             .iter()
@@ -1616,6 +1626,55 @@ impl App {
         {
             self.load_folder(&item);
         }
+    }
+
+    /// (Re)loads "Continue watching" from the server in use. A list already showing stays until
+    /// the new one arrives, so finishing something doesn't blank the row meanwhile.
+    fn load_resume(&mut self) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        if !matches!(self.resume, Loadable::Ready(_)) {
+            self.resume = Loadable::Loading;
+        }
+        let handle = self.handle.clone();
+        let generation = self.generation();
+        spawn("resume", move || {
+            let res = client.resume(RESUME_LIMIT);
+            handle.update(move |s, _| {
+                if s.generation() != generation {
+                    return;
+                }
+                match res {
+                    Ok(items) => s.resume = Loadable::Ready(items),
+                    // A refresh that fails keeps the list it had.
+                    Err(e) if matches!(s.resume, Loadable::Ready(_)) => {
+                        eprintln!("jellocal: couldn't refresh Continue watching: {e}");
+                    }
+                    Err(e) => s.resume = Loadable::Failed(e.to_string()),
+                }
+            });
+        });
+    }
+
+    /// Home's "Continue watching": the server's list while it can be reached; otherwise the
+    /// downloads left partway, the most recently watched first. `None` while the server's list
+    /// is on its way.
+    pub fn continue_watching(&self) -> Option<Vec<BaseItem>> {
+        if self.is_online() {
+            return match &self.resume {
+                Loadable::Ready(items) => Some(items.clone()),
+                Loadable::Loading => None,
+                // The page is complete without it.
+                Loadable::Failed(_) => Some(Vec::new()),
+            };
+        }
+        Some(
+            crate::details::in_progress(self.downloads.items.values(), RESUME_LIMIT)
+                .into_iter()
+                .map(|r| r.item.clone())
+                .collect(),
+        )
     }
 
     pub fn load_folder(&mut self, parent: &BaseItem) {

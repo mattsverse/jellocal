@@ -380,6 +380,23 @@ impl Client {
         Ok(res.items)
     }
 
+    /// Films, episodes and videos started and not finished, the most recently played first, as
+    /// many as `limit` ("Continue watching"). Music has its own place in Jellyfin's clients
+    /// ("Continue listening"), so it's left out.
+    pub fn resume(&self, limit: usize) -> ApiResult<Vec<BaseItem>> {
+        let user = self.user_id()?;
+        let limit = limit.to_string();
+        let mut q = vec![
+            ("userId", user),
+            ("limit", limit.as_str()),
+            ("mediaTypes", "Video"),
+            ("enableTotalRecordCount", "false"),
+        ];
+        q.extend(CARD_FIELDS);
+        let res: ItemsResult = self.get("/UserItems/Resume", &q)?;
+        Ok(res.items)
+    }
+
     /// The intros, credits, recaps and the like marked in `item_id`. Servers before Jellyfin
     /// 10.10 have no media segments and answer 404, which is the same as having none.
     pub fn media_segments(&self, item_id: &str) -> ApiResult<Vec<MediaSegment>> {
