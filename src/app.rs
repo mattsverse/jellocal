@@ -1668,8 +1668,12 @@ impl App {
 
     /// Home's "Continue watching": the server's list while it can be reached; otherwise the
     /// downloads left partway, the most recently watched first. `None` while the server's list
-    /// is on its way.
+    /// is on its way, the server being checked included (so the downloads' list doesn't flash
+    /// first at start-up).
     pub fn continue_watching(&self) -> Option<Vec<BaseItem>> {
+        if self.session.is_some() && self.connection == Connection::Checking {
+            return None;
+        }
         if self.is_online() {
             return match &self.resume {
                 Loadable::Ready(items) => Some(items.clone()),
