@@ -27,7 +27,7 @@ use crate::updates::{self, Track};
 use crate::util::best_effort;
 use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,6 +40,8 @@ const RANDOM_PAGE_SIZE: usize = 100;
 const SEARCH_LIMIT: usize = 100;
 /// How many titles "More like this" shows.
 const SIMILAR_LIMIT: usize = 12;
+/// How many titles "Continue watching" shows.
+pub const RESUME_LIMIT: usize = 16;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
@@ -340,6 +342,12 @@ pub struct App {
 
     pub nav: Nav,
     pub libraries: Loadable<Vec<BaseItem>>,
+    /// What's started and not finished on the server in use, for Home's "Continue watching".
+    /// Offline, Home takes it from the downloads instead (see [`App::continue_watching`]).
+    pub resume: Loadable<Vec<BaseItem>>,
+    /// How many "Continue watching" lists have been asked for: only the latest one's answer is
+    /// kept, so a slow answer from before a watch syncs can't bring back what it changed.
+    resume_asked: u64,
     pub folders: Folders,
     /// How each library of the server in use is sorted and filtered, by id, as read from or
     /// saved to the database.
@@ -396,6 +404,9 @@ pub struct App {
     /// Whether the window was full screen at the last view, for key handlers (`Tx` can't read
     /// it): Escape leaves full screen before it closes the player.
     pub full_screen: Cell<bool>,
+    /// What Home's "Continue watching" last drew (see `ui::continue_watching`), to tell when it
+    /// changed and moved the rows below it.
+    pub home_row: RefCell<String>,
 }
 
 impl App {
@@ -464,6 +475,8 @@ impl App {
             },
             nav: Nav::new(Page::Home),
             libraries: Loadable::Loading,
+            resume: Loadable::Loading,
+            resume_asked: 0,
             folders: Folders::default(),
             views: HashMap::new(),
             filter_options: HashMap::new(),
@@ -489,6 +502,7 @@ impl App {
             download_audio: HashMap::new(),
             player_section: None,
             full_screen: Cell::new(false),
+            home_row: RefCell::default(),
             settings,
             toast_since: None,
             keep_awake: false,
@@ -1063,6 +1077,7 @@ impl App {
         self.menu = None;
         self.connection = Connection::Checking;
         self.libraries = Loadable::Loading;
+        self.resume = Loadable::Loading;
         self.folders.clear();
         self.views.clear();
         self.filter_options.clear();
@@ -1164,6 +1179,7 @@ impl App {
                     }
                     s.connection = Connection::Online;
                     s.libraries = Loadable::Ready(views);
+                    s.load_resume();
                     s.resume_pending_downloads();
                     s.sync_positions();
                     // Playback that started before the server answered took its order from the
@@ -1457,6 +1473,7 @@ impl App {
         self.client = None;
         self.connection = Connection::Checking;
         self.libraries = Loadable::Loading;
+        self.resume = Loadable::Loading;
         self.folders.clear();
         self.views.clear();
         self.filter_options.clear();
@@ -1602,6 +1619,7 @@ impl App {
     /// filter, or by date played), now that something has: the one on screen at once, the
     /// others when they're next shown.
     fn refresh_played_listings(&mut self) {
+        self.load_resume();
         let stale: Vec<String> = self
             .views
             .iter()
@@ -1616,6 +1634,67 @@ impl App {
         {
             self.load_folder(&item);
         }
+    }
+
+    /// (Re)loads "Continue watching" from the server in use. A list already showing stays until
+    /// the new one arrives, so finishing something doesn't blank the row meanwhile.
+    fn load_resume(&mut self) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        if !matches!(self.resume, Loadable::Ready(_)) {
+            self.resume = Loadable::Loading;
+        }
+        self.resume_asked += 1;
+        let asked = self.resume_asked;
+        let handle = self.handle.clone();
+        let generation = self.generation();
+        spawn("resume", move || {
+            let res = client.resume(RESUME_LIMIT);
+            handle.update(move |s, _| {
+                if s.generation() != generation || s.resume_asked != asked {
+                    return;
+                }
+                match res {
+                    Ok(items) => s.resume = Loadable::Ready(items),
+                    // A refresh that fails keeps the list it had.
+                    Err(e) if matches!(s.resume, Loadable::Ready(_)) => {
+                        eprintln!("jellocal: couldn't refresh Continue watching: {e}");
+                    }
+                    Err(e) => s.resume = Loadable::Failed(e.to_string()),
+                }
+            });
+        });
+    }
+
+    /// Home's "Continue watching": the server's list while it can be reached; otherwise the
+    /// downloads left partway, the most recently watched first. `None` while the server's list
+    /// is on its way, the server being checked included (so the downloads' list doesn't flash
+    /// first at start-up).
+    pub fn continue_watching(&self) -> Option<Vec<BaseItem>> {
+        if self.session.is_some() && self.connection == Connection::Checking {
+            return None;
+        }
+        if self.is_online() {
+            return match &self.resume {
+                Loadable::Ready(items) => Some(items.clone()),
+                Loadable::Loading => None,
+                // The page is complete without it.
+                Loadable::Failed(_) => Some(Vec::new()),
+            };
+        }
+        // Only those that can play: a download on a drive that's unplugged can't.
+        let here = self
+            .downloads
+            .items
+            .values()
+            .filter(|r| self.downloads.local_path(&self.paths, &r.key()).is_some());
+        Some(
+            crate::details::in_progress(here, RESUME_LIMIT)
+                .into_iter()
+                .map(|r| r.item.clone())
+                .collect(),
+        )
     }
 
     pub fn load_folder(&mut self, parent: &BaseItem) {
@@ -1950,6 +2029,8 @@ impl App {
     /// [`play`](Self::play) from `at` seconds (`Some(0.0)`: from the start), or from where it
     /// was left. Where it gets to is saved when it stops, as for any playback.
     pub fn play_at(&mut self, item: &BaseItem, at: Option<f64>) {
+        // The player covers the page showing.
+        self.nav.left();
         let item = self.best_item(item);
         let waker = self.waker.clone();
         let speed = self.starting_speed(&item);

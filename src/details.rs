@@ -56,6 +56,21 @@ pub fn resume_position(item: &BaseItem, record: Option<&DownloadRecord>) -> Opti
     }
 }
 
+/// The downloads left partway (those playing would resume, see [`resume_position`]), the most
+/// recently watched first, as many as `limit`: "Continue watching" while offline.
+pub fn in_progress<'a>(
+    records: impl IntoIterator<Item = &'a DownloadRecord>,
+    limit: usize,
+) -> Vec<&'a DownloadRecord> {
+    let mut started: Vec<_> = records
+        .into_iter()
+        .filter(|r| !r.item.is_audio() && resume_position(&r.item, Some(r)).is_some())
+        .collect();
+    started.sort_by_key(|r| std::cmp::Reverse(r.position_at));
+    started.truncate(limit);
+    started
+}
+
 /// Whether it's been watched (or listened) to the end: per its download, else the server.
 fn played(item: &BaseItem, record: Option<&DownloadRecord>) -> bool {
     item.played() || record.is_some_and(|r| r.played)
@@ -497,17 +512,11 @@ mod tests {
         assert_eq!(progress(&series, None).unwrap().label, "3 unwatched");
     }
 
-    #[test]
-    fn a_download_resumes_where_playing_it_would() {
-        let mut item = movie();
-        item.user_data = Some(UserItemData {
-            playback_position_ticks: 600_000_000,
-            ..Default::default()
-        });
-        let mut record = DownloadRecord {
-            item: item.clone(),
+    fn record_of(item: BaseItem) -> DownloadRecord {
+        DownloadRecord {
+            file: format!("srv_{}.mkv", item.id),
+            item,
             server_id: "srv".into(),
-            file: "srv_m.mkv".into(),
             size: 1,
             image: None,
             position: 0.0,
@@ -520,7 +529,52 @@ mod tests {
             audio: None,
             subtitles: Vec::new(),
             segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn offline_continue_watching_is_the_downloads_left_partway() {
+        let at = |id: &str, kind: &str, position: f64, played: bool, position_at: u64| {
+            let mut r = record_of(BaseItem {
+                id: id.into(),
+                kind: kind.into(),
+                ..movie()
+            });
+            r.position = position;
+            r.played = played;
+            r.position_at = position_at;
+            r
         };
+        let records = [
+            at("old", "Movie", 60.0, false, 100),
+            at("new", "Episode", 30.0, false, 300),
+            at("unstarted", "Movie", 0.0, false, 400),
+            at("finished", "Movie", 0.0, true, 500),
+            at("song", "Audio", 20.0, false, 600),
+            at("middle", "Movie", 10.0, false, 200),
+        ];
+        let ids = |limit| -> Vec<String> {
+            in_progress(&records, limit)
+                .into_iter()
+                .map(|r| r.item.id.clone())
+                .collect()
+        };
+        assert_eq!(
+            ids(10),
+            ["new", "middle", "old"],
+            "started, not music, the latest first"
+        );
+        assert_eq!(ids(2), ["new", "middle"]);
+    }
+
+    #[test]
+    fn a_download_resumes_where_playing_it_would() {
+        let mut item = movie();
+        item.user_data = Some(UserItemData {
+            playback_position_ticks: 600_000_000,
+            ..Default::default()
+        });
+        let mut record = record_of(item.clone());
         assert_eq!(
             resume_position(&item, Some(&record)),
             Some(60.0),

@@ -485,6 +485,16 @@ impl GstPlayer {
             playbin.set_property("audio-filter", &tempo);
         }
 
+        // Tests play tones and test streams: silently, at the pace speakers would take them (so
+        // timing checks still hold), rather than out loud.
+        #[cfg(test)]
+        if let Ok(silent) = gst::ElementFactory::make("fakesink")
+            .property("sync", true)
+            .build()
+        {
+            playbin.set_property("audio-sink", &silent);
+        }
+
         if self.audio_only {
             let fake = gst::ElementFactory::make("fakesink")
                 .build()
@@ -1118,9 +1128,9 @@ mod tests {
         player.time() - from
     }
 
-    /// Plays a tone at 2×, through a seek, and at 0.5× straight after another. Needs `GStreamer`'s base and good plugins
-    /// and an audio output (`autoaudiosink` falls back to a silent one), so it's skipped without
-    /// them, as on CI.
+    /// Plays a tone (silently, as every test does) at 2×, through a seek, and at 0.5× straight
+    /// after another. Needs `GStreamer`'s base and good plugins, so it's skipped without them, as
+    /// on CI.
     #[test]
     fn speed_holds_through_seeks() {
         if !have(&["playbin", "audiotestsrc", "wavenc", "scaletempo"]) {

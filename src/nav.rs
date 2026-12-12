@@ -83,7 +83,17 @@ impl Nav {
     }
 
     pub fn push(&mut self, page: Page) {
+        self.left();
         self.stack.push(Entry::new(page));
+    }
+
+    /// Notes that the page showing is being covered (by another page, or the player). Rows that
+    /// moved while it showed were scrolled from there, so the offset it's left at is good,
+    /// unless it's still waiting for its list, which will move them again.
+    pub fn left(&self) {
+        if let Some(entry) = self.stack.last().filter(|e| !e.waiting.get()) {
+            entry.relisted.set(false);
+        }
     }
 
     /// Notes that a key is leaving what shows (the player, a page), so the page that comes back
@@ -99,6 +109,16 @@ impl Nav {
             true
         } else {
             false
+        }
+    }
+
+    /// Notes that the page showing drew rows that moved since it was left (Home's "Continue
+    /// watching" changed while another page covered it), so putting it back reveals the control
+    /// it left focused instead of restoring an offset that may no longer show it. The view calls
+    /// it as it draws, which is before the page is put back.
+    pub fn relisted(&self) {
+        if let Some(entry) = self.stack.last() {
+            entry.relisted.set(true);
         }
     }
 
@@ -569,6 +589,12 @@ mod tests {
         toolbar: bool,
         /// A control up and to the right of the sideways row.
         aside: bool,
+        /// A tall row above the cards page's list (as Home's "Continue watching").
+        above: bool,
+        /// Whether the cards page last drew that row.
+        above_drawn: Cell<bool>,
+        /// The page hidden, as the player hides it, without a page of its own.
+        covered: bool,
     }
 
     impl S {
@@ -636,9 +662,14 @@ mod tests {
         let content = col()
             .w_full()
             .children((s.toolbar && page == &Page::Home).then(|| button("tool")))
+            .children((s.above && page == &Page::Home).then(|| el().size(100.0, 250.0)))
             .child(content);
         let nav = nav.expect("run() starts with a Nav");
         nav.see_window(cx.window_size());
+        // As ui::continue_watching: a row that comes or goes moves the rows below it.
+        if page == &Page::Home && s.above_drawn.replace(s.above) != s.above {
+            nav.relisted();
+        }
         let view = col()
             .key(page_key(page))
             .w_full()
@@ -650,6 +681,7 @@ mod tests {
         let view = page_view(view, nav, loading, S::nav, |s: &mut S, tx: &mut Tx| {
             s.nav().arrive(tx, true);
         });
+        let view = (!s.covered).then_some(view);
         col()
             .w_full()
             .h_full()
@@ -661,7 +693,7 @@ mod tests {
                 false
             })
             .child(row().child(button("header")))
-            .child(view)
+            .children(view)
     }
 
     fn button(key: &str) -> El {
@@ -1022,6 +1054,80 @@ mod tests {
         assert_eq!(focus(&rt), Some("card/24"), "the card has focus");
         let (_, y) = rt.find("card/24").expect("the card is shown");
         assert!((0.0..300.0).contains(&y), "and is in view: {y}");
+    }
+
+    #[test]
+    fn a_row_added_over_home_while_hidden_still_shows_its_card() {
+        let mut rt = run(S::default(), cards);
+        for _ in 0..7 {
+            press(&mut rt, Key::Down);
+        }
+        press(&mut rt, Key::Enter);
+        // Something watched meanwhile: "Continue watching" appears above the card.
+        rt.update(|s, _| s.above = true);
+        press(&mut rt, Key::Escape);
+        assert_eq!(focus(&rt), Some("card/24"), "the card has focus");
+        let (_, y) = rt.find("card/24").expect("the card is shown");
+        assert!((0.0..300.0).contains(&y), "and is in view: {y}");
+    }
+
+    #[test]
+    fn a_row_added_while_home_shows_leaves_its_offset_good() {
+        let mut rt = run(S::default(), cards);
+        // The row comes while Home shows (as its placeholders turn into cards at start-up).
+        rt.update(|s, _| s.above = true);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        for _ in 0..9 {
+            press(&mut rt, Key::Down);
+        }
+        // Scrolled on with the wheel, the focused card now near the top.
+        rt.wheel(100.0, 150.0, -150.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, y) = rt.find("card/28").expect("the card is shown");
+        assert!((0.0..150.0).contains(&y), "near the top: {y}");
+        let scrolled = rt.state.nav().scroll().get();
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Escape);
+        assert!(
+            (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
+            "scrolled as far as before: {} then {scrolled}",
+            rt.state.nav().scroll().get()
+        );
+    }
+
+    #[test]
+    fn a_row_added_while_home_shows_keeps_its_offset_under_the_player() {
+        let mut rt = run(S::default(), cards);
+        rt.update(|s, _| s.above = true);
+        for _ in 0..9 {
+            press(&mut rt, Key::Down);
+        }
+        rt.wheel(100.0, 150.0, -150.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let scrolled = rt.state.nav().scroll().get();
+        // Played from Home: the player covers it, then closes.
+        rt.update(|s, _| {
+            s.nav().left();
+            s.covered = true;
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.covered = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
+            "scrolled as far as before: {} then {scrolled}",
+            rt.state.nav().scroll().get()
+        );
     }
 
     #[test]
