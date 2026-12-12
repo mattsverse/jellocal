@@ -56,8 +56,20 @@ impl Paths {
         dir.join(format!("{}.{}", key.file_stem(), sanitize(ext)))
     }
     /// Where a download's copy of its subtitle track `index` is saved in `dir`, beside the media.
-    pub fn subtitle_file_in(dir: &Path, key: &DownloadKey, index: i32) -> PathBuf {
-        dir.join(format!("{}.sub{index}.vtt", key.file_stem()))
+    pub fn subtitle_file_in(
+        dir: &Path,
+        key: &DownloadKey,
+        index: i32,
+        format: crate::subtitles::Format,
+    ) -> PathBuf {
+        dir.join(format!(
+            "{}.sub{index}.{}",
+            key.file_stem(),
+            format.extension()
+        ))
+    }
+    pub fn font_file(key: &DownloadKey, index: i32) -> String {
+        format!("{}.font{index}", key.file_stem())
     }
     pub fn image_file(&self, item_id: &str, tag: &str) -> PathBuf {
         self.images_dir()
@@ -777,10 +789,17 @@ impl DownloadRecord {
         self.dir(paths).join(&self.file)
     }
 
-    /// The names of its files in its folder: the media, then its subtitles.
-    pub fn files(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.file.as_str())
-            .chain(self.subtitles.iter().filter_map(|t| t.file.as_deref()))
+    /// The names of its files in its folder: the media, then its subtitles and fonts.
+    pub fn files(&self) -> impl Iterator<Item = String> {
+        let fonts = self
+            .item
+            .media_sources
+            .iter()
+            .flat_map(crate::jellyfin::MediaSourceInfo::font_indices)
+            .map(|index| Paths::font_file(&self.key(), index));
+        std::iter::once(self.file.clone())
+            .chain(self.subtitles.iter().filter_map(|t| t.file.clone()))
+            .chain(fonts)
     }
 
     /// Its folder isn't there, as an external drive's isn't once unplugged: the download is
@@ -1248,7 +1267,12 @@ mod tests {
     fn remove_deletes_the_file_and_its_subtitles() {
         let (_dir, paths, store) = temp();
         let mut rec = record("s", "a", "Movie", None, 0);
-        let sub = Paths::subtitle_file_in(&paths.media_dir(), &rec.key(), 3);
+        let sub = Paths::subtitle_file_in(
+            &paths.media_dir(),
+            &rec.key(),
+            3,
+            crate::subtitles::Format::Vtt,
+        );
         rec.subtitles.push(crate::subtitles::Track {
             index: 3,
             label: "English".into(),
@@ -1256,6 +1280,7 @@ mod tests {
             forced: false,
             default: true,
             text: true,
+            format: crate::subtitles::Format::Vtt,
             file: sub.file_name().map(|n| n.to_string_lossy().into_owned()),
         });
         put(&paths, &store, &rec);

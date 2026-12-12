@@ -10,4 +10,4 @@ runs:
       run: |
         sudo apt-get update && sudo apt-get install -y --no-install-recommends \
           libxkbcommon-dev libwayland-dev libdbus-1-dev libudev-dev pkg-config \
-          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libass-dev libclang-dev

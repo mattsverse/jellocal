@@ -31,6 +31,13 @@ pub enum Source {
     Url(String),
 }
 
+/// Jellyfin's HLS playlists carry the session and track selections in the query.
+pub fn is_hls(url: &str) -> bool {
+    url.split('?')
+        .next()
+        .is_some_and(|path| path.to_ascii_lowercase().ends_with(".m3u8"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Loading,
@@ -42,18 +49,23 @@ pub enum Status {
 
 pub struct MediaPlayer {
     inner: gst::GstPlayer,
-    audio_only: bool,
 }
 
 impl MediaPlayer {
     /// Opens `source` and starts playing from `start` seconds.
     pub fn open(source: &Source, audio_only: bool, start: f64, waker: Option<Waker>) -> Self {
         let inner = gst::GstPlayer::open(source, audio_only, start, waker);
-        Self { inner, audio_only }
+        Self { inner }
+    }
+
+    pub fn reopen_for_seek(&self, source: &Source, at: f64, resume: bool) -> Self {
+        let inner = self.inner.reopen_for_seek(source, at, resume);
+        inner.set_muted(self.muted());
+        Self { inner }
     }
 
     pub const fn is_audio(&self) -> bool {
-        self.audio_only
+        self.inner.audio_only
     }
 
     pub fn status(&self) -> Status {
@@ -63,6 +75,22 @@ impl MediaPlayer {
     pub fn is_playing(&self) -> bool {
         self.inner.is_playing()
     }
+    pub fn waiting_for_frame(&self) -> bool {
+        self.inner.waiting_for_frame()
+    }
+    pub fn wants_playback(&self) -> bool {
+        self.inner.wants_playback() && !matches!(self.status(), Status::Ended | Status::Failed(_))
+    }
+    /// Remember the playback intent even if a failed range request already
+    /// stopped the pipeline. Pausing a failed pipeline would reopen it.
+    pub fn pause_for_seek(&self) -> bool {
+        if matches!(self.status(), Status::Failed(_)) {
+            return self.inner.wants_playback();
+        }
+        let resume = self.wants_playback();
+        self.pause();
+        resume
+    }
     pub fn play(&self) {
         self.inner.play();
     }
@@ -70,7 +98,7 @@ impl MediaPlayer {
         self.inner.pause();
     }
     pub fn toggle(&self) {
-        if self.is_playing() {
+        if self.wants_playback() {
             self.pause();
         } else {
             self.play();
@@ -80,6 +108,9 @@ impl MediaPlayer {
     pub fn seek(&self, seconds: f64) {
         let end = self.duration().unwrap_or(f64::MAX);
         self.inner.seek(seconds.clamp(0.0, end), true);
+    }
+    pub fn take_refused_seek(&self) -> Option<f64> {
+        self.inner.take_refused_seek()
     }
     /// A quick seek to the keyframe nearest `seconds`, for scrubbing; `seek` lands exactly on
     /// release.
@@ -116,6 +147,18 @@ impl MediaPlayer {
     /// Plays the file's `nth` audio track (0 for the first).
     pub fn select_audio(&self, nth: usize) {
         self.inner.select_audio(nth);
+    }
+
+    /// The frame on screen, including a held picture during a stream change.
+    pub fn frame_id(&self) -> Option<u64> {
+        self.picture().map(|(id, _)| id)
+    }
+
+    pub fn picture(&self) -> Option<(u64, [u32; 2])> {
+        self.inner
+            .surface()
+            .latest()
+            .map(|frame| (frame.id, frame.size))
     }
 
     /// Draws the video into `el`.

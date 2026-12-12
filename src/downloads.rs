@@ -289,7 +289,7 @@ fn finish(
         .item(&item.id)
         .map_err(|e| eprintln!("jellocal: fetching the details of a download failed: {e}"))
         .ok();
-    let item = BaseItem {
+    let mut item = BaseItem {
         media_sources: kept,
         server_id: server_id.to_owned(),
         ..details.unwrap_or_else(|| item.clone())
@@ -311,6 +311,24 @@ fn finish(
 
     let key = DownloadKey::new(server_id, &item.id);
     let subtitles = source.map_or_default(|source| save_subtitles(client, dir, &key, source));
+    // Fonts are shared by all styled tracks. Record only those we actually saved.
+    if let Some(kept) = item.media_sources.first_mut() {
+        let fonts: Vec<_> = kept.font_indices().collect();
+        let styled = subtitles.iter().any(|t| t.format.styled());
+        kept.media_attachments.retain(|a| {
+            styled
+                && fonts.contains(&a.index)
+                && client
+                    .subtitle_font(&key.item_id, &kept.id, a.index)
+                    .is_ok_and(|bytes| {
+                        crate::store::write_atomic(
+                            &dir.join(Paths::font_file(&key, a.index)),
+                            &bytes,
+                        )
+                        .is_ok()
+                    })
+        });
+    }
     // Skippable segments, so they work offline too (an older server has none).
     let segments = client
         .media_segments(&item.id)
@@ -344,7 +362,7 @@ fn finish(
     })
 }
 
-/// Saves `source`'s text subtitle tracks in `dir` beside the media, as `WebVTT`, so they show
+/// Saves `source`'s text subtitle tracks in `dir` beside the media, so they show
 /// offline. One that can't be fetched is left out; bitmap tracks only show burned into a stream.
 fn save_subtitles(
     client: &Client,
@@ -356,14 +374,18 @@ fn save_subtitles(
         .into_iter()
         .filter(|t| t.text)
         .filter_map(|mut track| {
-            let path = Paths::subtitle_file_in(dir, key, track.index);
-            let saved = client
-                .fetch_text(&client.subtitle_url(&key.item_id, &source.id, track.index))
-                .map_err(|e| e.to_string())
-                .and_then(|vtt| {
-                    crate::store::write_atomic(&path, vtt.as_bytes()).map_err(|e| e.to_string())
-                });
-            if let Err(e) = saved {
+            let (format, text) = client
+                .subtitle(&key.item_id, &source.id, &track)
+                .map_err(|e| {
+                    eprintln!(
+                        "jellocal: couldn't fetch the subtitles {}: {e}",
+                        track.label
+                    );
+                })
+                .ok()?;
+            track.format = format;
+            let path = Paths::subtitle_file_in(dir, key, track.index, format);
+            if let Err(e) = crate::store::write_atomic(&path, text.as_bytes()) {
                 eprintln!("jellocal: couldn't save the subtitles {}: {e}", track.label);
                 return None;
             }

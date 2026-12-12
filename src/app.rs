@@ -170,7 +170,7 @@ enum SubtitlePick {
 }
 
 /// The subtitles of what's playing.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Default)]
 pub struct Subtitles {
     /// The tracks on offer (for a download, the ones it saved).
     pub tracks: Vec<subtitles::Track>,
@@ -180,8 +180,10 @@ pub struct Subtitles {
     pub burned_in: Option<i32>,
     /// The track last picked: `chosen`, or the one a restart still opening will show.
     pub requested: Option<i32>,
-    /// The chosen text track's cues, once loaded.
-    pub cues: Option<Cues>,
+    /// Font attachments available for the source, including saved copies offline.
+    fonts: Vec<i32>,
+    cues: Option<Cues>,
+    pub ass: Option<subtitles::Ass>,
     /// The text on screen now.
     pub line: Option<String>,
 }
@@ -192,6 +194,14 @@ impl Subtitles {
     }
 }
 
+/// A direct stream is paused while its replacement is requested. Play/pause during
+/// this wait changes how playback should resume, without restarting the old audio.
+#[derive(Clone, Copy, Debug)]
+pub struct SeekRetry {
+    pub target: f64,
+    pub resume: bool,
+}
+
 pub struct NowPlaying {
     pub item: BaseItem,
     pub player: MediaPlayer,
@@ -200,11 +210,17 @@ pub struct NowPlaying {
     pub choice: Option<StreamChoice>,
     pub local: bool,
     pub scrub: Option<f64>,
+    /// Latest destination while Jellyfin prepares a seekable replacement for a direct stream.
+    pub retry_seek: Option<SeekRetry>,
+    /// How long the old picture has been held across a seek and any stream switch.
+    seek_started: Option<Instant>,
+    pub seek_loading: bool,
     /// The speed last asked for, until playback runs: the player may yet refuse it (with
     /// `GStreamer`, a stream the server can't seek in), so it's kept for later items only once it
     /// plays at it (see [`settle`]).
     pub asked_speed: Option<Speed>,
-    pub last_report: f64,
+    /// None while a replacement stream has yet to report its first confirmed position.
+    last_report: Option<f64>,
     pub last_time: f64,
     pub last_status: Option<Status>,
     /// Whether the title band and controls show over the video. They fade out after
@@ -226,6 +242,39 @@ pub struct NowPlaying {
 }
 
 impl NowPlaying {
+    /// The clock may run before the first picture after a seek. When paused,
+    /// that picture alone must dismiss the indicator, without a clock change.
+    fn poll_seek(&mut self, status: &Status, tx: &mut Tx) -> bool {
+        const DELAY: Duration = Duration::from_millis(250);
+        let waiting = self.retry_seek.is_some()
+            || (self.player.waiting_for_frame()
+                && !matches!(status, Status::Failed(_) | Status::Ended));
+        if waiting && self.player.frame_id().is_some() {
+            self.seek_started.get_or_insert_with(Instant::now);
+        } else {
+            self.seek_started = None;
+        }
+        // A second drag hides the badge, but the picture and its caption are still held.
+        let visible = self.scrub.is_none()
+            && self.seek_started.is_some_and(|since| {
+                let left = DELAY.saturating_sub(since.elapsed());
+                if !left.is_zero() {
+                    tx.wake_after(left);
+                }
+                left.is_zero()
+            });
+        let changed = self.seek_loading != visible;
+        self.seek_loading = visible;
+        changed
+    }
+
+    /// The position shown on the timeline, including a seek still waiting for the server.
+    pub fn timeline_position(&self) -> f64 {
+        self.scrub
+            .or_else(|| self.retry_seek.map(|seek| seek.target))
+            .unwrap_or_else(|| self.player.time())
+    }
+
     /// The item's chapters, in order, as far as its length.
     pub fn chapters(&self) -> Vec<Chapter> {
         let duration = self
@@ -646,7 +695,23 @@ impl App {
         let Some(np) = self.playing.as_mut() else {
             return;
         };
-        let (item, at, speed) = (np.item.clone(), np.player.time(), np.player.speed());
+        // Jellyfin may have answered while the replacement still waits for its first frame.
+        // Keep this settings change in the same seek, including a pause during preroll.
+        if np.retry_seek.is_none() && np.last_report.is_none() && np.player.waiting_for_frame() {
+            np.retry_seek = Some(SeekRetry {
+                target: np.player.time(),
+                resume: np.player.pause_for_seek(),
+            });
+        }
+        if let Some(seek) = np.retry_seek {
+            // Replace the outstanding request with the new tracks or quality,
+            // keeping both the latest destination and the play/pause intent.
+            self.opening = None;
+            self.retry_seek(seek.target);
+            return;
+        }
+        let at = np.player.time();
+        let (item, speed) = (np.item.clone(), np.player.speed());
         let tracks = (
             np.audio.wanted(),
             SubtitlePick::Exactly(np.subtitles.requested),
@@ -763,7 +828,11 @@ impl App {
         let bitmap = track.as_ref().is_some_and(|t| !t.text);
         let changes_stream =
             np.subtitles.chosen != pick && (bitmap || np.subtitles.burned_in.is_some());
-        if !np.local && (restarting || changes_stream) {
+        // Text cues can change in place during a seek unless a pending request
+        // is changing a burned-in track too.
+        let replacing_track = restarting
+            && (np.retry_seek.is_none() || np.subtitles.requested != np.subtitles.chosen);
+        if !np.local && (replacing_track || changes_stream) {
             np.subtitles.requested = pick;
             self.restart_stream();
             return;
@@ -778,11 +847,14 @@ impl App {
     /// Loads the chosen text track's cues, from the download's file or the server, off the UI
     /// thread. Clears what was showing.
     fn load_cues(&mut self) {
-        let key = self.playing.as_ref().map(|np| self.key_of(&np.item));
+        let Some(key) = self.playing.as_ref().map(|np| self.key_of(&np.item)) else {
+            return;
+        };
         let Some(np) = self.playing.as_mut() else {
             return;
         };
         np.subtitles.cues = None;
+        np.subtitles.ass = None;
         np.subtitles.line = None;
         let Some(track) = np
             .subtitles
@@ -792,39 +864,63 @@ impl App {
         else {
             return;
         };
-        let from_file = np
+        let local = np
             .local
-            .then(|| key.as_ref().and_then(|k| self.downloads.get(k)))
+            .then(|| self.downloads.get(&key))
             .flatten()
-            .zip(track.file.as_deref())
-            .map(|(rec, file)| rec.dir(&self.paths).join(file));
-        let from_server = self
-            .client
-            .clone()
-            .zip(np.choice.as_ref().filter(|_| !np.local))
-            .map(|(client, choice)| {
-                let url = client.subtitle_url(&np.item.id, &choice.media_source_id, track.index);
-                (client, url)
-            });
+            .map(|r| r.dir(&self.paths));
+        let remote = self.client.clone().zip(
+            np.choice
+                .as_ref()
+                .filter(|_| !np.local)
+                .map(|choice| choice.media_source_id.clone()),
+        );
+        let fonts = np.subtitles.fonts.clone();
         let id = np.item.id.clone();
         let handle = self.handle.clone();
         spawn("subtitles", move || {
-            let loaded = match (from_file, from_server) {
-                (Some(path), _) => std::fs::read_to_string(path).map_err(|e| e.to_string()),
-                (None, Some((client, url))) => client.fetch_text(&url).map_err(|e| e.to_string()),
-                (None, None) => Err("they aren't available offline".to_owned()),
-            };
-            let cues = loaded.map(|vtt| Cues::parse(&vtt));
+            let loaded = (|| {
+                let (format, text) = if let Some((client, source)) = &remote {
+                    client
+                        .subtitle(&id, source, &track)
+                        .map_err(|e| e.to_string())?
+                } else if let Some((dir, file)) = local.as_ref().zip(track.file.as_ref()) {
+                    (
+                        track.format,
+                        std::fs::read_to_string(dir.join(file)).map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    return Err("they aren't available offline".to_owned());
+                };
+                if format.styled() {
+                    let fonts = fonts.into_iter().filter_map(|index| {
+                        if let Some((client, source)) = &remote {
+                            client.subtitle_font(&id, source, index).ok()
+                        } else {
+                            std::fs::read(local.as_ref()?.join(Paths::font_file(&key, index))).ok()
+                        }
+                    });
+                    let ass = subtitles::Ass::new(&text, fonts).map_err(|e| e.to_string())?;
+                    Ok((None, Some(ass)))
+                } else {
+                    Ok((Some(Cues::parse(format, &text)), None))
+                }
+            })();
             handle.update(move |s, _| {
                 // Only for what's still playing (from the same server) with that track chosen.
                 let playing = s.playing.as_ref().map(|np| s.key_of(&np.item));
                 let Some(np) = s.playing.as_mut().filter(|np| {
-                    playing == key && np.item.id == id && np.subtitles.chosen == Some(track.index)
+                    playing.as_ref() == Some(&key)
+                        && np.item.id == id
+                        && np.subtitles.chosen == Some(track.index)
                 }) else {
                     return;
                 };
-                match cues {
-                    Ok(cues) => np.subtitles.cues = Some(cues),
+                match loaded {
+                    Ok((cues, ass)) => {
+                        np.subtitles.cues = cues;
+                        np.subtitles.ass = ass;
+                    }
                     Err(e) => {
                         s.toast = Some(format!("Couldn't load the subtitles {}: {e}", track.label));
                     }
@@ -1887,6 +1983,7 @@ impl App {
             };
             let tracks = record.map_or_default(|r| r.subtitles.clone());
             let subtitles = Subtitles {
+                fonts: kept.font_indices().collect(),
                 chosen: self.settings.subtitles.choose(&tracks),
                 tracks,
                 ..Subtitles::default()
@@ -1965,6 +2062,7 @@ impl App {
                 let choice = client.stream_url(&item, &info, quality, chosen)?;
                 let subtitles = Subtitles {
                     tracks,
+                    fonts: source.font_indices().collect(),
                     chosen: shown,
                     burned_in,
                     ..Subtitles::default()
@@ -2091,8 +2189,11 @@ impl App {
             choice,
             local,
             scrub: None,
+            retry_seek: None,
+            seek_started: None,
+            seek_loading: false,
             asked_speed: None,
-            last_report: start,
+            last_report: Some(start),
             last_time: start,
             last_status: None,
             controls: true,
@@ -2157,38 +2258,50 @@ impl App {
     }
 
     /// Jumps past the intro, credits or other segment the skip button is showing for.
-    pub fn skip_segment(&self) {
+    pub fn skip_segment(&mut self) {
         let Some(np) = self.playing.as_ref() else {
             return;
         };
         if let Some(segment) = chapters::button(&np.segments, self.settings.skip, np.player.time())
         {
-            np.player.seek(segment.end_seconds());
+            self.jump_to(segment.end_seconds());
         }
     }
 
     /// Goes to the next chapter, or back to this one's start (the one before's, near it).
-    pub fn step_chapter(&self, forward: bool) {
+    pub fn step_chapter(&mut self, forward: bool) {
         let Some(np) = self.playing.as_ref() else {
             return;
         };
         let list = np.chapters();
-        let time = np.player.time();
+        let time = np.timeline_position();
         let target = if forward {
             chapters::next_start(&list, time)
         } else {
             chapters::previous_start(&list, time)
         };
         if let Some(target) = target {
-            np.player.seek(target);
+            self.jump_to(target);
         }
     }
 
-    /// Plays from `seconds` (a chapter picked from the list).
+    /// Commit a seek immediately on release. A seek queued before preroll can still
+    /// be refused later, in which case the poll handles it.
     pub fn jump_to(&mut self, seconds: f64) {
         self.menu = None;
-        if let Some(np) = &self.playing {
-            np.player.seek(seconds);
+        let Some(np) = &mut self.playing else { return };
+        if let Some(seek) = &mut np.retry_seek {
+            let end = np
+                .player
+                .duration()
+                .or_else(|| np.item.runtime_seconds())
+                .unwrap_or(f64::MAX);
+            seek.target = seconds.clamp(0.0, end);
+            return;
+        }
+        np.player.seek(seconds);
+        if let Some(at) = np.player.take_refused_seek() {
+            self.retry_seek(at);
         }
     }
 
@@ -2346,7 +2459,10 @@ impl App {
             // was playing before either, so a failed hand-off resumes it.
             let resume = match np.onward {
                 Onward::Leaving { resume, .. } => resume,
-                _ => np.player.is_playing(),
+                _ => np
+                    .retry_seek
+                    .take()
+                    .map_or_else(|| np.player.is_playing(), |seek| seek.resume),
             };
             np.onward = Onward::Leaving { finished, resume };
             np.player.pause();
@@ -2444,6 +2560,15 @@ impl App {
         }
     }
 
+    pub fn toggle_playback(&mut self) {
+        let Some(np) = &mut self.playing else { return };
+        if let Some(seek) = &mut np.retry_seek {
+            seek.resume = !seek.resume;
+        } else {
+            np.player.toggle();
+        }
+    }
+
     pub fn toggle_mute(&self) {
         if let Some(np) = &self.playing {
             np.player.set_muted(!np.player.muted());
@@ -2532,6 +2657,105 @@ impl App {
         report
     }
 
+    /// When a direct stream refuses a seek, ask for HLS once. A second click while the
+    /// request is in flight changes the destination without opening another session.
+    fn retry_seek(&mut self, at: f64) {
+        let Some(np) = self.playing.as_ref() else {
+            return;
+        };
+        if self.opening.is_some() {
+            return;
+        }
+        let Some(choice) = np.choice.as_ref().filter(|choice| {
+            !np.local
+                && (choice.method == "DirectPlay" || np.retry_seek.is_some())
+                && crate::player::formats::installed().hls
+        }) else {
+            self.toast = Some("Couldn't seek in this media.".into());
+            return;
+        };
+        let item = np.item.clone();
+        let source_id = choice.media_source_id.clone();
+        let Some(client) = self.client_for(&item) else {
+            if let Some(np) = self.playing.as_mut() {
+                np.audio.requested = None;
+                np.subtitles.requested = np.subtitles.chosen;
+                if np.retry_seek.take().is_some_and(|seek| seek.resume)
+                    && !matches!(np.player.status(), Status::Failed(_))
+                {
+                    np.player.play();
+                }
+            }
+            self.toast = Some(self.unavailable_reason(&item));
+            return;
+        };
+        let quality = self.settings.stream_quality;
+        let handle = self.handle.clone();
+        self.opening = Some(item.id.clone());
+        self.opened += 1;
+        let request = self.opened;
+        let Some(np) = self.playing.as_mut() else {
+            return;
+        };
+        if np.retry_seek.is_none() {
+            np.retry_seek = Some(SeekRetry {
+                target: at,
+                resume: np.player.pause_for_seek(),
+            });
+        }
+        let burned_in = np
+            .subtitles
+            .track(np.subtitles.requested)
+            .filter(|t| !t.text)
+            .map(|t| t.index);
+        let tracks = Tracks {
+            audio: np.audio.wanted(),
+            subtitle: Some(burned_in.unwrap_or(-1)),
+        };
+        spawn("seek-stream", move || {
+            let result = client.stream_for_seek(&item, quality, &source_id, tracks);
+            handle.update(move |s, _| {
+                if s.opened != request || s.opening.as_deref() != Some(&item.id) {
+                    return;
+                }
+                s.opening = None;
+                let Some(np) = s.playing.as_mut() else { return };
+                let Some(seek) = np.retry_seek.take() else {
+                    return;
+                };
+                let choice = match result {
+                    Ok(choice) => choice,
+                    Err(error) => {
+                        np.audio.requested = None;
+                        np.subtitles.requested = np.subtitles.chosen;
+                        if seek.resume && !matches!(np.player.status(), Status::Failed(_)) {
+                            np.player.play();
+                        }
+                        s.on_api_error(error);
+                        return;
+                    }
+                };
+                // This is the same viewing. Another start would increment Jellyfin's
+                // play count. Report progress with the new session once the seek lands.
+                let source = Source::Url(choice.url.clone());
+                let player = np.player.reopen_for_seek(&source, seek.target, seek.resume);
+                player.set_volume(s.volume);
+                player.set_speed(np.player.speed());
+                np.player = player;
+                np.audio.in_file = false;
+                np.audio.current = choice.audio;
+                np.choice = Some(choice);
+                np.audio.requested = None;
+                np.last_report = None;
+                if np.subtitles.chosen != np.subtitles.requested {
+                    np.subtitles.chosen = np.subtitles.requested;
+                    np.subtitles.burned_in = burned_in;
+                    s.load_cues();
+                }
+            });
+        });
+    }
+
     /// Runs every frame while something plays: progress reports and redraws for the time label.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let online = self.is_online();
@@ -2547,12 +2771,21 @@ impl App {
         }
         let menu_open = self.menu.is_some();
         self.settle_asked_speed();
+        if let Some(at) = self
+            .playing
+            .as_ref()
+            .and_then(|np| np.player.take_refused_seek())
+        {
+            self.retry_seek(at);
+            return true;
+        }
         let skip = self.settings.skip;
         let Some(np) = self.playing.as_mut() else {
             return self.tick_clock(tx);
         };
         let status = np.player.status();
         let time = np.player.time();
+        let seek_changed = np.poll_seek(&status, tx);
         // Fade the controls out once nothing has happened for a while, unless something needs
         // them: a pause, an open menu, a drag along the scrub bar.
         let idle = np.active_at.elapsed() >= CONTROLS_IDLE;
@@ -2567,10 +2800,23 @@ impl App {
             // A poll's changes land at once unless asked otherwise; these should fade.
             tx.animated();
         }
-        // The subtitle line follows the time; waking when it next changes keeps it on cue.
-        let line = np.subtitles.cues.as_ref().and_then(|c| c.text_at(time));
-        let line_changed = line != np.subtitles.line;
-        np.subtitles.line = line;
+        // The clock already shows the destination during a seek. Keep the subtitle
+        // with the held picture until the first frame from that position arrives.
+        let mut line_changed = false;
+        if let Some(ass) = &mut np.subtitles.ass {
+            if np.seek_started.is_none()
+                && let Some((frame, size)) = np.player.picture()
+            {
+                line_changed = ass.update(frame, size, time);
+            }
+            if np.player.is_playing() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+        } else if np.seek_started.is_none() {
+            let line = np.subtitles.cues.as_ref().and_then(|c| c.text_at(time));
+            line_changed = line != np.subtitles.line;
+            np.subtitles.line = line;
+        }
         if np.player.is_playing() || status == Status::Loading {
             let until_cue = np
                 .subtitles
@@ -2592,12 +2838,18 @@ impl App {
         }
         let segment = chapters::button_index(&np.segments, skip, time);
         if online
-            && progress_due(time, np.last_report, np.player.speed())
+            && np.retry_seek.is_none()
+            && np.scrub.is_none()
+            && !np.player.waiting_for_frame()
+            && matches!(status, Status::Playing | Status::Paused)
+            && np
+                .last_report
+                .is_none_or(|last| progress_due(time, last, np.player.speed()))
             && let (Some(client), Some(choice)) = (client, np.choice.clone())
         {
-            np.last_report = time;
+            np.last_report = Some(time);
             let id = np.item.id.clone();
-            let paused = !np.player.is_playing();
+            let paused = !np.player.wants_playback();
             spawn("report-progress", move || {
                 best_effort(
                     "reporting playback progress",
@@ -2606,7 +2858,8 @@ impl App {
             });
         }
         // Redraw when the shown second (or the status) changes, not on every frame.
-        let changed = hide
+        let changed = seek_changed
+            || hide
             || reveal
             || line_changed
             || segment != np.last_segment
@@ -2912,13 +3165,7 @@ impl App {
             .items
             .iter()
             .filter(|(_, r)| r.dir(&self.paths) != target && !r.unavailable(&self.paths))
-            .map(|(key, r)| {
-                (
-                    key.clone(),
-                    r.dir(&self.paths),
-                    r.files().map(Into::into).collect(),
-                )
-            })
+            .map(|(key, r)| (key.clone(), r.dir(&self.paths), r.files().collect()))
             .collect();
         if to_move.is_empty() {
             return;
@@ -3319,6 +3566,76 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::{Settled, Speed, Status, progress_due, settle};
+
+    #[test]
+    fn a_refused_seek_holds_the_picture_until_playback_resumes() {
+        check_seek_retry(true, 30.0);
+        check_seek_retry(false, 41.3);
+    }
+
+    fn check_seek_retry(resume: bool, target: f64) {
+        use std::time::{Duration, Instant};
+        crate::live_tests::with_original_stream(|rt| {
+            if !crate::player::formats::installed().hls {
+                return;
+            }
+            // Simulate the demuxer refusing a seek. Delay processing Jellyfin's response
+            // long enough to see if the old stream keeps playing during the request.
+            if !resume {
+                rt.state.toggle_playback();
+            }
+            rt.state.retry_seek(20.0);
+            rt.state.jump_to(target);
+            let np = rt.state.playing.as_ref().unwrap();
+            assert_eq!(np.timeline_position(), target, "latest seek wins");
+            let started = Instant::now();
+            while np.player.status() != Status::Paused {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "old stream paused"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let held = np.player.frame_id().expect("paused picture");
+            // Simulate a slow response even when the local server answers immediately.
+            rt.frame(0.02);
+            let np = rt.state.playing.as_mut().unwrap();
+            assert!(!np.seek_loading, "quick seeks do not flash the overlay");
+            np.seek_started = started.checked_sub(Duration::from_secs(1));
+            let mut saw_loading = false;
+            loop {
+                rt.frame(0.02);
+                let np = rt.state.playing.as_ref().unwrap();
+                let frame = np
+                    .player
+                    .frame_id()
+                    .expect("picture held during the switch");
+                let loading = rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("player/seek-loading") && e.opacity > 0.0);
+                saw_loading |= frame == held && loading;
+                if frame != held && np.retry_seek.is_none() && !loading {
+                    assert!(saw_loading, "show loading over the held picture");
+                    let at = np.player.time();
+                    if !resume {
+                        assert_eq!(np.player.status(), Status::Paused);
+                        assert!((at - target).abs() < 0.05, "paused at {at}");
+                        break;
+                    }
+                    if np.player.is_playing() && at > target + 0.05 {
+                        assert!(at < target + 1.0, "resumed at {at}");
+                        break;
+                    }
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "replacement plays"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+    }
 
     #[test]
     fn a_speed_is_kept_only_once_it_plays() {

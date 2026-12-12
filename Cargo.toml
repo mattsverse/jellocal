@@ -43,6 +43,8 @@ gstreamer = "0.25"
 gstreamer-app = "0.25"
 # v1_18: HDR video's PQ and HLG curves and its light-level caps (GStreamer 1.18, from 2020).
 gstreamer-video = { version = "0.25", features = ["v1_18"] }
+# Native ASS/SSA layout and animation. The packaged GStreamer includes libass.
+libass = { version = "0.3.0", package = "libass-next" }
 
 # Update archives: a .tar.gz on Linux, a .zip on Windows (see src/updates/install/archive.rs).
 [target.'cfg(target_os = "linux")'.dependencies]

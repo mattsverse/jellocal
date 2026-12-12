@@ -228,7 +228,7 @@ fn music_transcode(music: Option<(&str, &str)>) -> Option<Value> {
     }))
 }
 
-/// Subtitle formats the server sends as a file (converted to `WebVTT`), which the app draws itself.
+/// Formats the app draws itself, fetched as ASS or `WebVTT`.
 const TEXT_SUBTITLES: &[&str] = &[
     "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "mov_text", "ttml", "smi", "sami", "microdvd",
 ];

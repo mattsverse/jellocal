@@ -299,7 +299,8 @@ fn audio_select(
 /// Whether the player's options button shows: not while a stream with another track or quality
 /// is on its way. There's always the speed to choose.
 fn has_player_options(s: &App, np: &crate::app::NowPlaying) -> bool {
-    s.opening.as_deref() != Some(np.item.id.as_str())
+    // A seek keeps the controls in place, including the width of the timeline.
+    np.retry_seek.is_some() || s.opening.as_deref() != Some(np.item.id.as_str())
 }
 
 /// The player's options button: one menu with a row per option (audio track, subtitles, speed,
@@ -2944,11 +2945,7 @@ fn player_view(
         // A click pauses or resumes; a double click toggles full screen. Rune runs `on_press` for
         // both clicks of a double click, so playback pauses and resumes and ends where it was.
         .on_double_press(|_: &mut App, tx: &mut Tx| tx.toggle_full_screen())
-        .on_press(|s: &mut App| {
-            if let Some(np) = &s.playing {
-                np.player.toggle();
-            }
-        });
+        .on_press(App::toggle_playback);
     if p.is_audio() {
         let art = poster(
             s,
@@ -2980,12 +2977,38 @@ fn player_view(
             SurfaceFit::Fit,
         );
     }
+    let stage_h = if full_screen {
+        window_h
+    } else {
+        (window_h - TITLEBAR_HEIGHT).max(0.0)
+    };
+    if let Some((pixels, [x, y, w, h])) = np
+        .subtitles
+        .ass
+        .as_ref()
+        .and_then(|ass| ass.overlay(window_w, stage_h))
+    {
+        stage = stage.child(
+            el().key("player/ass")
+                .absolute(x, y)
+                .w(w)
+                .h(h)
+                .pixels(pixels),
+        );
+    }
     let overlay_msg = match &status {
-        Status::Loading => Some("Loading…".to_owned()),
-        Status::Failed(e) => Some(format!("Couldn't play this: {e}")),
+        Status::Loading if p.frame_id().is_none() => Some("Loading…".to_owned()),
+        Status::Failed(e) if np.retry_seek.is_none() => Some(format!("Couldn't play this: {e}")),
         _ => None,
     };
-    if let Some(msg) = overlay_msg {
+    if np.seek_loading {
+        let badge = waiting("Loading…", &tok::theme(true), true)
+            .px(16.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(Color::BLACK.alpha(0.75));
+        stage = stage.child(badge.key("player/seek-loading"));
+    } else if let Some(msg) = overlay_msg {
         stage = stage.child(
             el().absolute(0.0, 0.0).w_full().h_full().center().child(
                 el().px(16.0)
@@ -3040,12 +3063,14 @@ fn player_view(
         );
     }
 
-    let time = np.scrub.unwrap_or_else(|| p.time());
+    let time = np.timeline_position();
     let duration = p
         .duration()
         .or_else(|| np.item.runtime_seconds())
         .unwrap_or(0.0);
-    let playing = p.is_playing();
+    let playing = np
+        .retry_seek
+        .map_or_else(|| p.wants_playback(), |seek| seek.resume);
     let chapter_list = np.chapters();
     // A mark where each chapter after the first begins.
     let marks: Vec<f64> = chapter_list
@@ -3073,6 +3098,9 @@ fn player_view(
         .control_size(ControlSize::Small)
         .on_change(|s: &mut App, v: f32, _done: bool| s.set_volume(v))
         .build(pk);
+    // Keep the track still under the pointer when the elapsed time gains a digit or an hour.
+    let total = format_time(duration);
+    let elapsed = format!("{:>width$}", format_time(time), width = total.len());
     let bar = row()
         .key("player/controls")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
@@ -3104,11 +3132,7 @@ fn player_view(
                 if playing { &icons::PAUSE } else { &icons::PLAY },
                 if playing { "Pause" } else { "Play" },
             )
-            .on_press(|s: &mut App| {
-                if let Some(np) = &s.playing {
-                    np.player.toggle();
-                }
-            }),
+            .on_press(App::toggle_playback),
         )
         .children(next.map(|item| {
             ctl(
@@ -3118,10 +3142,10 @@ fn player_view(
             )
             .on_press(|s: &mut App| s.play_next())
         }))
-        .child(text(format_time(time)).font(type_::LABEL.mono()).color(fg))
+        .child(text(elapsed).font(type_::LABEL.mono()).color(fg))
         .child(scrub_bar(time, duration, &marks, s.scrub_width, pk))
         .child(
-            text(format_time(duration))
+            text(total)
                 .font(type_::LABEL.mono())
                 .color(Color::WHITE.alpha(0.7)),
         )
@@ -3355,7 +3379,8 @@ const CHROME: Color = Color {
 };
 
 /// The playback position: a rune-kit slider as wide as the room the bar leaves it (measured by
-/// its wrapper). Dragging previews keyframes (`seek_fast`); letting go lands on the exact frame.
+/// its wrapper). Only preview keyframes on disk. A seek on pointer down can still be fetching
+/// a remote file's index when the exact seek on release arrives, losing the latter.
 fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El {
     // The slider's knob at its small size, which travels the width less its own.
     const KNOB: f32 = 14.0;
@@ -3376,10 +3401,12 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
             let target = f64::from(v);
             if done {
                 np.scrub = None;
-                np.player.seek(target);
+                s.jump_to(target);
             } else {
                 np.scrub = Some(target);
-                np.player.seek_fast(target);
+                if np.local {
+                    np.player.seek_fast(target);
+                }
                 tx.instant();
             }
         })
@@ -3405,6 +3432,12 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
         .children(ticks);
     row()
         .key("player/scrub-room")
+        // A click focuses the slider. Keep the same seek and chapter shortcuts
+        // there instead of letting the slider step by a percentage of the movie.
+        .on_key_preview(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+            matches!(ev.key, Key::Left | Key::Right | Key::PageUp | Key::PageDown)
+                && on_key(s, ev, tx)
+        })
         .grow(1.0)
         .min_w(80.0)
         .items_center()
@@ -3444,7 +3477,6 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         s.show_player_controls();
     }
     if let Some(np) = &s.playing {
-        let p = &np.player;
         let shift = event.mods.shift;
         match &event.key {
             Key::PageDown => s.step_chapter(true),
@@ -3452,15 +3484,15 @@ pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Right if shift => s.step_chapter(true),
             Key::Left if shift => s.step_chapter(false),
             // Return reaches here when no control has focus: a controller's A plays and pauses.
-            Key::Text(c) if c == " " || c == "k" => p.toggle(),
+            Key::Text(c) if c == " " || c == "k" => s.toggle_playback(),
             // Once a press: a held Return doesn't flicker between play and pause.
-            Key::Enter if !tx.key_repeat() => p.toggle(),
+            Key::Enter if !tx.key_repeat() => s.toggle_playback(),
             Key::Enter => {}
             // The Menu key (a controller's X) opens and closes the options: audio, subtitles,
             // speed and quality.
             Key::ContextMenu if has_player_options(s, np) => s.toggle_menu(Menu::Player),
-            Key::Left => p.seek(p.time() - 10.0),
-            Key::Right => p.seek(p.time() + 30.0),
+            Key::Left => s.jump_to(np.timeline_position() - 10.0),
+            Key::Right => s.jump_to(np.timeline_position() + 30.0),
             Key::Up => {
                 let up = s.volume + 0.1;
                 s.set_volume(up);

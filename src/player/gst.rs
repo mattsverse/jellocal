@@ -32,6 +32,8 @@ struct Shared {
     /// Set once the pipeline has prerolled: its tracks are known from then on.
     prerolled: AtomicBool,
     want_playing: AtomicBool,
+    /// Set at the video sink's flush boundary until the first new picture.
+    waiting_for_frame: AtomicBool,
     stop: AtomicBool,
     waker: Mutex<Option<Waker>>,
     /// Frames shown without a copy (`push_in_place`), for the tests.
@@ -69,6 +71,8 @@ struct Playback {
     rate: f64,
     /// Where the last seek went: the position while it lands, when the pipeline can't say.
     last_seek: f64,
+    /// Position the pipeline refused, for the app to retry as a segmented stream.
+    refused_seek: Option<f64>,
 }
 
 impl Playback {
@@ -79,6 +83,7 @@ impl Playback {
             accurate: false,
             rate: 1.0,
             last_seek: 0.0,
+            refused_seek: None,
         }
     }
 
@@ -90,8 +95,12 @@ impl Playback {
     /// exactly when `accurate`.
     fn seek(&mut self, seconds: f64, accurate: bool, seek: impl FnOnce(f64) -> bool) {
         if self.prerolled {
-            self.last_seek = seconds;
-            seek(self.rate);
+            self.refused_seek = None;
+            if seek(self.rate) {
+                self.last_seek = seconds;
+            } else if accurate {
+                self.refused_seek = Some(seconds);
+            }
         } else {
             self.start = Some(seconds);
             self.accurate = accurate;
@@ -130,15 +139,20 @@ impl Playback {
             return false;
         }
         let at = start.unwrap_or(0.0);
-        self.last_seek = at;
-        if seek(at, self.rate) || !self.rate_set() {
-            return false;
+        let mut accepted = seek(at, self.rate);
+        let refused_rate = !accepted && self.rate_set();
+        if refused_rate {
+            self.rate = 1.0;
+            if at > 0.0 {
+                accepted = seek(at, 1.0);
+            }
         }
-        self.rate = 1.0;
-        if at > 0.0 {
-            seek(at, 1.0);
+        if accepted {
+            self.last_seek = at;
+        } else {
+            self.refused_seek = start;
         }
-        true
+        refused_rate
     }
 }
 
@@ -340,6 +354,12 @@ fn seek_at_rate(pipeline: &gst::Element, seconds: f64, rate: f64, accurate: bool
         } else {
             gst::SeekFlags::KEY_UNIT
         };
+    // A streaming Matroska demuxer can accept a seek event even when its HTTP source
+    // can't read ranges. In that case the clock just continues from the old position.
+    let mut query = gst::query::Seeking::new(gst::Format::Time);
+    if pipeline.query(&mut query) && !query.result().0 {
+        return false;
+    }
     let done = pipeline.seek(
         rate,
         flags,
@@ -357,38 +377,75 @@ pub struct GstPlayer {
     playbin: Option<gst::Element>,
     surface: NativeSurface,
     shared: Arc<Shared>,
+    pub audio_only: bool,
 }
 
 impl GstPlayer {
     pub fn open(source: &Source, audio_only: bool, start: f64, waker: Option<Waker>) -> Self {
-        let surface = NativeSurface::new();
+        let playback = Playback::new((start > 1.0).then_some(start));
+        Self::open_on(
+            source,
+            audio_only,
+            playback,
+            true,
+            NativeSurface::new(),
+            waker,
+        )
+    }
+
+    /// Keep the paused picture in the surface until the replacement stream delivers
+    /// its first frame at the target. Queue the exact seek before starting the pipeline.
+    pub fn reopen_for_seek(&self, source: &Source, at: f64, resume: bool) -> Self {
+        let mut playback = Playback::new(Some(at));
+        playback.accurate = true;
+        let waker = lock(&self.shared.waker).clone();
+        Self::open_on(
+            source,
+            self.audio_only,
+            playback,
+            resume,
+            self.surface.clone(),
+            waker,
+        )
+    }
+
+    fn open_on(
+        source: &Source,
+        audio_only: bool,
+        playback: Playback,
+        resume: bool,
+        surface: NativeSurface,
+        waker: Option<Waker>,
+    ) -> Self {
         if let Some(w) = &waker {
             surface.set_waker(Arc::clone(w));
         }
         let shared = Arc::new(Shared {
             status: Mutex::new(Status::Loading),
             size: Mutex::new(None),
-            playback: Mutex::new(Playback::new((start > 1.0).then_some(start))),
+            playback: Mutex::new(playback),
             pending_audio: Mutex::new(None),
             prerolled: AtomicBool::new(false),
-            want_playing: AtomicBool::new(true),
+            want_playing: AtomicBool::new(resume),
+            waiting_for_frame: AtomicBool::new(surface.latest().is_some()),
             stop: AtomicBool::new(false),
             waker: Mutex::new(waker),
             in_place: AtomicU64::new(0),
         });
         let mut player = Self {
             playbin: None,
+            audio_only,
             surface,
             shared,
         };
-        match player.build(source, audio_only) {
+        match player.build(source) {
             Ok(playbin) => player.playbin = Some(playbin),
             Err(e) => player.shared.set_status(Status::Failed(e)),
         }
         player
     }
 
-    fn build(&self, source: &Source, audio_only: bool) -> Result<gst::Element, String> {
+    fn build(&self, source: &Source) -> Result<gst::Element, String> {
         gst::init().map_err(|e| format!("GStreamer isn't available: {e}"))?;
         let uri = match source {
             Source::Url(u) => u.clone(),
@@ -409,13 +466,26 @@ impl GstPlayer {
             "video+audio+soft-volume+deinterlace+soft-colorbalance",
         );
 
+        // Jellyfin remuxes into MPEG-TS with a five-second mux delay. Using the
+        // transport clock (PCR) makes the sinks wait that long at startup and
+        // after each seek. Let tsdemux align the presentation timestamps with HLS.
+        if matches!(source, Source::Url(url) if super::is_hls(url)) {
+            playbin.connect("element-setup", false, |args| {
+                let element = args.get(1)?.get::<gst::Element>().ok()?;
+                if element.factory()?.name() == "tsdemux" && element.has_property("ignore-pcr") {
+                    element.set_property("ignore-pcr", true);
+                }
+                None
+            });
+        }
+
         // Keeps the pitch when the speed changes: playbin alone would resample the sound, raising
         // it at 2× and lowering it at 0.5×. `scaletempo` comes with the good plugins.
         if let Ok(tempo) = gst::ElementFactory::make("scaletempo").build() {
             playbin.set_property("audio-filter", &tempo);
         }
 
-        if audio_only {
+        if self.audio_only {
             let fake = gst::ElementFactory::make("fakesink")
                 .build()
                 .map_err(|e| e.to_string())?;
@@ -426,43 +496,77 @@ impl GstPlayer {
                 .max_buffers(2)
                 .drop(true)
                 .build();
+            // FlushStop is serialized with samples. A final frame already in flight
+            // when the user clicked cannot clear the wait for the next segment.
+            if let Some(pad) = sink.static_pad("sink") {
+                let state = Arc::clone(&self.shared);
+                pad.add_probe(
+                    gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH,
+                    move |_, info| {
+                        if info.event().is_some_and(|event| {
+                            matches!(event.view(), gst::EventView::FlushStop(_))
+                        }) {
+                            state.waiting_for_frame.store(true, Ordering::Release);
+                            state.wake();
+                        }
+                        gst::PadProbeReturn::Ok
+                    },
+                );
+            }
             let surface = self.surface.clone();
             let shared = Arc::clone(&self.shared);
-            let frame_id = Arc::new(AtomicU64::new(0));
+            let next_id = surface.latest().map_or(0, |frame| frame.id.wrapping_add(1));
+            let frame_id = Arc::new(AtomicU64::new(next_id));
+            let show = move |sample: gst::Sample| {
+                let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
+                    return Err(gst::FlowError::Error);
+                };
+                let info =
+                    gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::Error)?;
+                let (w, h) = (info.width(), info.height());
+                let color = color_info(&info);
+                let peak = peak_nits(caps);
+                let id = frame_id.fetch_add(1, Ordering::Relaxed);
+                if push_in_place(&surface, buffer, color, peak, id) {
+                    shared.in_place.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+                        .map_err(|_| gst::FlowError::Error)?;
+                    let bytes = byte_frame(&frame, &info, color).ok_or(gst::FlowError::Error)?;
+                    let pushed = match peak {
+                        Some(nits) => surface.push_bytes_with_peak_nits(bytes, id, nits),
+                        None => surface.push_bytes(bytes, id),
+                    };
+                    crate::util::best_effort("showing a video frame", pushed);
+                }
+                let landed = shared.waiting_for_frame.swap(false, Ordering::AcqRel);
+                let mut size = lock(&shared.size);
+                if landed || *size != Some((w, h)) {
+                    *size = Some((w, h));
+                    drop(size);
+                    shared.wake();
+                }
+                Ok(gst::FlowSuccess::Ok)
+            };
+            let show_paused = show.clone();
+            let state = Arc::clone(&self.shared);
             sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
+                    // Paused seeks only deliver a preroll. When playing, the same frame
+                    // arrives as a regular sample, so leave it to that callback.
+                    .new_preroll(move |sink| {
+                        // An initial preroll before a queued seek is from the start of
+                        // the file. Even while paused, wait for the seek's own preroll.
+                        if state.want_playing.load(Ordering::Relaxed)
+                            || (!state.prerolled.load(Ordering::SeqCst)
+                                && lock(&state.playback).start.is_some())
+                        {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
+                        show_paused(sink.pull_preroll().map_err(|_| gst::FlowError::Eos)?)
+                    })
                     .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
-                            return Err(gst::FlowError::Error);
-                        };
-                        let info = gst_video::VideoInfo::from_caps(caps)
-                            .map_err(|_| gst::FlowError::Error)?;
-                        let (w, h) = (info.width(), info.height());
-                        let color = color_info(&info);
-                        let peak = peak_nits(caps);
-                        let id = frame_id.fetch_add(1, Ordering::Relaxed);
-                        if push_in_place(&surface, buffer, color, peak, id) {
-                            shared.in_place.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            let frame =
-                                gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
-                                    .map_err(|_| gst::FlowError::Error)?;
-                            let bytes =
-                                byte_frame(&frame, &info, color).ok_or(gst::FlowError::Error)?;
-                            let pushed = match peak {
-                                Some(nits) => surface.push_bytes_with_peak_nits(bytes, id, nits),
-                                None => surface.push_bytes(bytes, id),
-                            };
-                            crate::util::best_effort("showing a video frame", pushed);
-                        }
-                        let mut size = lock(&shared.size);
-                        if *size != Some((w, h)) {
-                            *size = Some((w, h));
-                            drop(size);
-                            shared.wake();
-                        }
-                        Ok(gst::FlowSuccess::Ok)
+                        show(sink.pull_sample().map_err(|_| gst::FlowError::Eos)?)
                     })
                     .build(),
             );
@@ -497,8 +601,20 @@ impl GstPlayer {
         self.status() == Status::Playing
     }
 
+    pub fn waiting_for_frame(&self) -> bool {
+        self.shared.waiting_for_frame.load(Ordering::Acquire)
+    }
+
+    pub fn wants_playback(&self) -> bool {
+        self.shared.want_playing.load(Ordering::Relaxed)
+    }
+
     pub fn play(&self) {
         self.shared.want_playing.store(true, Ordering::Relaxed);
+        // During loading the bus applies this intent after any queued seek.
+        if !self.shared.prerolled.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(p) = &self.playbin {
             if self.status() == Status::Ended {
                 self.seek(0.0, false);
@@ -524,6 +640,10 @@ impl GstPlayer {
         lock(&self.shared.playback).seek(seconds, accurate, |rate| {
             seek_at_rate(p, seconds, rate, accurate)
         });
+    }
+
+    pub fn take_refused_seek(&self) -> Option<f64> {
+        lock(&self.shared.playback).refused_seek.take()
     }
 
     /// Switches to the file's `nth` audio track, now or once the pipeline has its tracks.
@@ -565,19 +685,38 @@ impl GstPlayer {
 
     /// Where playback is; while a seek (a speed change's too) lands, where that seek went.
     pub fn time(&self) -> f64 {
+        // A position query can block the UI while the source is opening.
+        if !self.shared.prerolled.load(Ordering::SeqCst) {
+            let playback = lock(&self.shared.playback);
+            return playback.start.unwrap_or(playback.last_seek);
+        }
         self.position()
             .unwrap_or_else(|| lock(&self.shared.playback).last_seek)
     }
 
     /// The position, when the pipeline can say (not while a seek lands).
     fn position(&self) -> Option<f64> {
-        self.playbin
-            .as_ref()
-            .and_then(ElementExtManual::query_position::<gst::ClockTime>)
+        let pipeline = self.playbin.as_ref()?;
+        // A flushing seek takes the pipeline back through PAUSED. Querying the audio
+        // clock during that transition can block or still give the old position.
+        // On macOS the audio clock can also block a position query for half a
+        // second after PLAYING. Wait for this pipeline's first picture.
+        if pipeline.pending_state() != gst::State::VoidPending
+            || (!self.audio_only
+                && lock(&self.shared.size).is_none()
+                && pipeline.property::<i32>("n-video") > 0)
+        {
+            return None;
+        }
+        pipeline
+            .query_position::<gst::ClockTime>()
             .map(|t| t.nseconds() as f64 / 1e9)
     }
 
     pub fn duration(&self) -> Option<f64> {
+        if !self.shared.prerolled.load(Ordering::SeqCst) {
+            return None;
+        }
         self.playbin
             .as_ref()?
             .query_duration::<gst::ClockTime>()
@@ -642,7 +781,17 @@ fn bus_loop(bus: &gst::Bus, playbin: &gst::glib::WeakRef<gst::Element>, shared: 
                 } else {
                     ""
                 };
-                shared.set_status(Status::Failed(format!("{detail}{hint}")));
+                // Some servers give a length but ignore the subsequent range request.
+                // In that case the seek was accepted and the refusal arrives here.
+                if prerolled && err.error().matches(gst::ResourceError::Seek) {
+                    let mut playback = lock(&shared.playback);
+                    playback.refused_seek = Some(playback.last_seek);
+                    *lock(&shared.status) = Status::Failed(detail);
+                    drop(playback);
+                    shared.wake();
+                } else {
+                    shared.set_status(Status::Failed(format!("{detail}{hint}")));
+                }
                 crate::util::best_effort(
                     "changing the player state",
                     pipeline.set_state(gst::State::Null),
@@ -817,6 +966,21 @@ mod tests {
             Some((last_seek, true))
         });
         assert_eq!(from, Some(60.0), "the last speed change's");
+    }
+
+    #[test]
+    fn refused_seeks_survive_until_the_app_can_retry_them() {
+        let mut playback = Playback::new(None);
+        playback.seek(12.0, true, |_| panic!("still loading"));
+        playback.finish_preroll(|_, _| false);
+        assert_eq!(playback.refused_seek.take(), Some(12.0));
+        playback.seek(25.0, true, |_| false);
+        assert_eq!(playback.refused_seek, Some(25.0));
+        playback.seek(30.0, true, |_| true);
+        assert_eq!(
+            playback.refused_seek, None,
+            "a later seek supersedes a refusal"
+        );
     }
 
     #[test]
@@ -1045,6 +1209,85 @@ mod tests {
             "NV12, not {:?}",
             frame.format
         );
+    }
+
+    #[test]
+    fn matroska_without_http_ranges_reports_a_refused_seek() {
+        use std::io::{BufRead, BufReader, Write};
+        if !have(&[
+            "playbin",
+            "videotestsrc",
+            "matroskamux",
+            "matroskademux",
+            "souphttpsrc",
+        ]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("stream.mkv");
+        write(
+            "videotestsrc num-buffers=300 ! video/x-raw,format=I420,width=128,height=128,framerate=30/1 ! matroskamux",
+            &file,
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/stream.mkv", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let length = std::fs::metadata(&file).unwrap().len();
+            // The first response has a length but says nothing about ranges.
+            // Answer a subsequent range request with the entire file, too.
+            for stream in listener.incoming().take(2) {
+                let mut socket = stream.unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
+                drop(std::io::copy(
+                    &mut std::fs::File::open(&file).unwrap(),
+                    &mut socket,
+                ));
+            }
+        });
+        let player = GstPlayer::open(&Source::Url(url), false, 0.0, None);
+        wait_until("first frame", || player.surface().latest().is_some());
+        player.seek(6.0, true);
+        let start = Instant::now();
+        while player.take_refused_seek() != Some(6.0) {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "refusal reported, status {:?}",
+                player.status()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn seeking_while_paused_shows_the_new_frame() {
+        if !have(&["playbin", "videotestsrc", "matroskamux", "matroskademux"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("paused.mkv");
+        write(
+            "videotestsrc num-buffers=120 ! video/x-raw,format=I420,width=64,height=64,framerate=30/1 ! matroskamux",
+            &file,
+        );
+        let player = GstPlayer::open(&Source::File(file), false, 0.0, None);
+        wait_until("first frame", || player.surface().latest().is_some());
+        player.pause();
+        wait_for(&player, &Status::Paused);
+        let before = player.surface().latest().unwrap();
+        player.seek(2.0, true);
+        wait_until("new frame after seeking", || {
+            player
+                .surface()
+                .latest()
+                .is_some_and(|frame| !std::sync::Arc::ptr_eq(&before, &frame))
+        });
+        assert_eq!(player.status(), Status::Paused);
+        assert!((player.time() - 2.0).abs() < 0.05, "paused at the target");
     }
 
     fn info(caps: &str) -> gst_video::VideoInfo {

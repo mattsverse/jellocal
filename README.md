@@ -48,13 +48,16 @@ from the decoder's memory, without a copy.
 
 Jellocal plays through GStreamer everywhere: it plays what Jellyfin libraries hold (AV1, VP9,
 Opus, DTS, TrueHD, Matroska, WebM...) without the server converting it, and switches audio tracks
-within the file. Building needs GStreamer's development files on every platform.
+within the file. Building needs GStreamer's development files, libass 0.17.3 or later and libclang for the
+Rust bindings. The official GStreamer development packages include libass. On Windows, install
+LLVM with libclang on PATH. On macOS, the Xcode command line tools provide libclang.
 
-On Linux, install the development headers and the plugin sets:
+On Linux, install the development headers and plugin sets. Debian 12 and Ubuntu 24.04 ship
+libass 0.17.1. On those releases, install a newer libass and its development files before building.
 
-- Debian/Ubuntu: `apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev libudev-dev`
-- Fedora: `dnf install gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel systemd-devel`
-- Arch: `pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav libxkbcommon wayland systemd-libs`
+- Debian 13 or Ubuntu 26.04 and later: `apt install libass-dev libclang-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev libudev-dev`
+- Fedora: `dnf install libass-devel clang-devel gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel systemd-devel`
+- Arch: `pacman -S libass clang gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav libxkbcommon wayland systemd-libs`
 
 (`libudev` finds game controllers.)
 
@@ -68,7 +71,7 @@ GSTREAMER_ROOT=~/gstreamer mise run bundle   # macOS: dist/Jellocal.app
 
 On Windows, `GSTREAMER_ROOT=C:/gstreamer bash scripts/package.sh x86_64-pc-windows-msvc` builds
 the release archive. A plain `cargo run` plays through an installed GStreamer instead:
-`brew install gstreamer` on macOS; on Windows, the one `gstreamer.py fetch` installs (or the MSVC
+`brew install gstreamer libass` on macOS; on Windows, the one `gstreamer.py fetch` installs (or the MSVC
 installer's *Complete* install), with the build and the app pointed at it as CI does, in Git Bash:
 
 ```sh
@@ -179,16 +182,16 @@ track, and Linux can switch between them offline. Any other choice has the serve
 file with only that track.
 ### Subtitles
 
-Subtitles, in the player's options menu (the gear), lists the item's subtitle tracks, and Off. Text
-tracks (SRT, ASS, WebVTT, embedded in the file or beside it) are fetched from the server as WebVTT
-and drawn by the app over the video, so they look the same with every playback engine. Bitmap tracks
-(PGS, DVD) can't be sent as text: choosing one restarts the stream as a transcode with the track
-burned in.
+Choose a track or Off under Subtitles in the player's options menu. Jellocal renders ASS and SSA
+with libass, including positioned text, karaoke, animation and fonts attached to the video. This
+works during direct playback. If Jellyfin only offers WebVTT, the player falls back to plain text.
+Other text tracks such as SRT also use WebVTT. Choosing a bitmap track (PGS or DVD) restarts
+the stream so Jellyfin can burn it into the video.
 
-A new item starts with the language last picked in the player (or none, after Off); until one
-is picked, it's the track the server chooses from the account's own subtitle settings. Downloads
-keep their text tracks as `.vtt` files beside the media, so they show offline too; bitmap tracks
-aren't kept.
+A new item starts with the language last picked in the player (or none after Off). Until then,
+it uses the server's default track. Downloads keep text tracks as `.ass`, `.ssa` or `.vtt` files alongside
+the video, including any available subtitle fonts. Older downloads keep their plain text until
+downloaded again. Bitmap tracks are available only when streaming.
 
 ## Packaging
 
@@ -261,7 +264,7 @@ Repository secrets, the same as Postden's:
 - `src/details.rs`: what an item's page says (facts, credits, its file, progress); the view is
   `ui::detail`.
 - `src/player/`: playback through GStreamer, drawn into a Rune `NativeSurface`.
-- `src/subtitles.rs`: subtitle tracks, the remembered language, and reading WebVTT/SRT cues.
+- `src/subtitles.rs` and `src/subtitles/` handle track selection, WebVTT/SRT cues and ASS rendering.
 - `src/jellyfin/browse.rs`: a library's sorts and filters as `/Items` parameters; `src/folders.rs`:
   folders' pages as they arrive, dropping stale ones.
 - `src/queue.rs`: what plays next (the series or album order, online or from the downloads) and
