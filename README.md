@@ -231,9 +231,10 @@ python scripts/gstreamer.py fetch --windows --dest ~/gstreamer-msvc
 GSTREAMER_ROOT=~/gstreamer-msvc bash scripts/package.sh x86_64-pc-windows-msvc
 ```
 
-Release CI caches the x64 SDK and CRT pinned in [windows-sdk.Dockerfile](scripts/windows-sdk.Dockerfile).
-When updating the pins, run the verification step on a fresh download and update its SHA-256
-in [release.yml](.github/workflows/release.yml). CI checks the digest even on cache hits.
+Each Windows build downloads the pinned x64 SDK and CRT directly from Microsoft and verifies
+their SHA-256 before compilation. The development files stay in the runner's temporary directory.
+When updating the versions in [release.yml](.github/workflows/release.yml), verify the contents
+of a fresh download and update the digest there too.
 
 The build links against the MSVC libraries from the same GStreamer installer as Windows CI. A Windows
 runner unpacks the finished ZIP and checks the formats with only the packaged DLLs and plugins
@@ -250,6 +251,11 @@ packages (`assets/linux/nfpm.yaml`) depend on GStreamer and its plugins.
 tag empty. This builds the selected commit and runs the native package checks. The artifacts
 include an ad hoc signed macOS ZIP. The run skips Developer ID signing, notarization, DMG
 creation, publishing and Homebrew updates.
+
+**Retry an older draft.** For an unpublished tag that predates Windows cross-compilation, rerun
+the failed jobs in the original release run so the workflow matches the tagged build scripts.
+If the run has expired, use `gh workflow run release.yml --ref "$tag" -f tag="$tag"` with the
+existing tag. This runs the workflow from that tag and publishes the release on success.
 
 **Stable.** Commit with conventional messages (the lefthook `commit-msg` hook checks them).
 release-please keeps a release PR on `main`; merging it creates a draft release and its tag,

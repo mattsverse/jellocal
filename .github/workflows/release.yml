@@ -136,54 +136,21 @@ jobs:
           rustup target add "${{ matrix.target }}"
           # Keep package.sh and cargo-xwin on the same local target tree, bypassing mise's mbx wrapper.
           dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
-      # Isolate the cache from the host build. Only verified headers and libraries leave staging.
-      - name: Stage the pinned cargo-xwin for the Windows SDK download
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: |
-          mkdir "$RUNNER_TEMP/sdk-fetch"
-          cp "$(mise which cargo-xwin)" /etc/ssl/certs/ca-certificates.crt "$RUNNER_TEMP/sdk-fetch/"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        with:
-          cache-binary: false
-      - name: Restore or download the Windows SDK and MSVC runtime
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        env:
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
-          DOCKER_BUILD_SUMMARY: "false"
-        with:
-          context: ${{ runner.temp }}/sdk-fetch
-          file: scripts/windows-sdk.Dockerfile
-          outputs: type=local,dest=${{ runner.temp }}/sdk-staging
-          cache-from: type=gha,scope=windows-sdk-x64
-          cache-to: type=gha,scope=windows-sdk-x64,mode=min,ignore-error=true
-          provenance: false
-      - name: Verify the Windows SDK and MSVC runtime
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: |
-          cd "$RUNNER_TEMP/sdk-staging"
-          # Include symlink targets and paths, ignoring extraction times and runner ownership.
-          digest=$(LC_ALL=C tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner \
-            --mtime=@0 --mode='u=rwX,go=rX' -cf - crt sdk | sha256sum)
-          echo "$digest"
-          [[ "${digest%% *}" == 339e2c4487f408bc057d4ff03273396b07690f7466439019742e8aa0ab8b26a1 ]] || {
-            echo "::error::Unexpected Windows SDK or CRT contents. Check the pins in scripts/windows-sdk.Dockerfile."
-            exit 1
-          }
-          mkdir -p "$RUNNER_TEMP/msvc/xwin"
-          mv crt sdk "$RUNNER_TEMP/msvc/xwin/"
-          # cargo-xwin reads the installed architectures from the first line of DONE.
-          echo x86_64 > "$RUNNER_TEMP/msvc/xwin/DONE"
-          echo "XWIN_CACHE_DIR=$RUNNER_TEMP/msvc" >> "$GITHUB_ENV"
-          echo "XWIN_SDK_SHA256=${digest%% *}" >> "$GITHUB_ENV"
       - name: Set up Windows cross-compilation and fetch MSVC GStreamer
         if: matrix.target == 'x86_64-pc-windows-msvc'
         # innex v0.7.6 extracts Inno Setup 6.7. Skip its release LTO on this disposable runner.
         env:
+          XWIN_CACHE_DIR: ${{ runner.temp }}/msvc
+          XWIN_ARCH: x86_64
+          XWIN_SDK_VERSION: "10.0.26100"
+          XWIN_CRT_VERSION: "14.44.17.14"
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
+          # Keep Microsoft's development files on this runner, outside all caches and artifacts.
+          # xwin uses Rayon to fetch independent packages while we prepare GStreamer.
+          RAYON_NUM_THREADS=16 cargo xwin cache xwin &
+          sdk=$!
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libclang-dev llvm lld pkg-config cmake ninja-build nasm
           cargo install --locked --git https://github.com/russellbanks/inno \
@@ -193,7 +160,22 @@ jobs:
           crates=$!
           python scripts/gstreamer.py fetch --windows --dest "$RUNNER_TEMP/gstreamer"
           wait "$crates"
+          wait "$sdk"
           echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
+          echo "XWIN_CACHE_DIR=$XWIN_CACHE_DIR" >> "$GITHUB_ENV"
+      - name: Verify the Windows SDK and MSVC runtime
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          cd "$XWIN_CACHE_DIR/xwin"
+          # Include symlink targets and paths, ignoring extraction times and runner ownership.
+          digest=$(LC_ALL=C tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner \
+            --mtime=@0 --mode='u=rwX,go=rX' -cf - crt sdk | sha256sum)
+          echo "$digest"
+          [[ "${digest%% *}" == 339e2c4487f408bc057d4ff03273396b07690f7466439019742e8aa0ab8b26a1 ]] || {
+            echo "::error::Unexpected Windows SDK or CRT contents. Check the SDK and CRT versions in release.yml."
+            exit 1
+          }
+          echo "XWIN_SDK_SHA256=${digest%% *}" >> "$GITHUB_ENV"
       - &find-deps
         name: Find dependencies from a successful release build
         id: deps
