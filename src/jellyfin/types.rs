@@ -453,6 +453,9 @@ pub struct MediaStream {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codec: Option<String>,
+    /// Used only to identify the format of external subtitles. Never save server paths.
+    #[serde(skip_serializing)]
+    pub path: Option<String>,
     /// An ISO 639 code, usually three letters (`eng`), as the file tags it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,

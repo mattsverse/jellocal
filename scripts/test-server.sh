@@ -70,6 +70,22 @@ PY
     -c:v libx264 -pix_fmt yuv420p -c:a aac -c:s:0 srt -c:s:1 copy \
     -metadata:s:s:0 language=eng -metadata:s:s:1 language=fre "$SUBS/$SUBS.mkv"
 fi
+# A named SSA style is lost when older Jellyfin versions convert the script to ASS.
+if [ ! -f "$SUBS/$SUBS.it.ssa" ]; then
+  cat > "$SUBS/$SUBS.it.ssa" <<'SSA'
+[Script Info]
+ScriptType: v4.00
+PlayResX: 640
+PlayResY: 360
+[V4 Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+Style: Sign,Arial,32,65535,65535,0,0,-1,0,1,2,0,6,10,10,24,0,1
+[Events]
+Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: Marked=0,0:00:00.00,0:00:25.00,Sign,,0,0,0,,Cartello
+SSA
+  SCAN=1
+fi
 # A show over two seasons and an album, for what plays next (across the season boundary).
 for ep in "Season 01/Test Show S01E01" "Season 01/Test Show S01E02" "Season 02/Test Show S02E01"; do
   [ -f "$ROOT/media/shows/Test Show/$ep.mp4" ] || ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=25 \

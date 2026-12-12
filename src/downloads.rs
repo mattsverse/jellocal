@@ -314,7 +314,7 @@ fn finish(
     // Fonts are shared by all styled tracks. Record only those we actually saved.
     if let Some(kept) = item.media_sources.first_mut() {
         let fonts: Vec<_> = kept.font_indices().collect();
-        let styled = subtitles.iter().any(|t| t.format == subtitles::Format::Ass);
+        let styled = subtitles.iter().any(|t| t.format.styled());
         kept.media_attachments.retain(|a| {
             styled
                 && fonts.contains(&a.index)

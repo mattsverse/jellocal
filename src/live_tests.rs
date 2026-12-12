@@ -629,7 +629,7 @@ fn audio_tracks_stream_and_download() {
     client.logout().unwrap();
 }
 
-/// Text subtitles arrive as `WebVTT` and are kept with a download; a bitmap track makes the
+/// Text subtitles keep their script or arrive as `WebVTT` with a download. A bitmap track makes the
 /// stream a transcode with it burned in. Skipped unless the test server is configured (see the
 /// top of this file) and has the subtitled sample `scripts/test-server.sh` makes.
 #[test]
@@ -661,6 +661,10 @@ fn subtitles_stream_burn_in_and_download() {
         .iter()
         .find(|t| t.language.as_deref() == Some("deu"))
         .expect("the external German file");
+    let italian = tracks
+        .iter()
+        .find(|t| t.language.as_deref() == Some("ita"))
+        .expect("the external SSA file (rerun scripts/test-server.sh)");
     let french = tracks
         .iter()
         .find(|t| t.language.as_deref() == Some("fra"))
@@ -683,6 +687,10 @@ fn subtitles_stream_burn_in_and_download() {
             Some(line.replace("one", "two").as_str())
         );
     }
+
+    let (format, script) = client.subtitle(&movie.id, &source.id, italian).unwrap();
+    assert_eq!(format, subtitles::Format::Ssa);
+    assert!(script.contains("Style: Sign,") && script.contains(",Sign,,0,0,0,,Cartello"));
 
     let pick = |subtitle| Tracks {
         audio: None,
@@ -747,12 +755,22 @@ fn subtitles_stream_burn_in_and_download() {
     let saved: Vec<_> = record.subtitles.iter().map(|t| t.index).collect();
     assert_eq!(
         saved,
-        [german.index, english.index],
+        tracks
+            .iter()
+            .filter(|t| t.text)
+            .map(|t| t.index)
+            .collect::<Vec<_>>(),
         "the text tracks are kept"
     );
     for track in &record.subtitles {
         let file = record.dir(&paths).join(track.file.as_deref().unwrap());
-        let cues = Cues::parse(track.format, &std::fs::read_to_string(&file).unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        if track.index == italian.index {
+            assert_eq!(track.format, format);
+            assert_eq!(text, script);
+            continue;
+        }
+        let cues = Cues::parse(track.format, &text);
         assert!(cues.text_at(2.0).is_some(), "{}", file.display());
     }
     let store = test_store(&paths);

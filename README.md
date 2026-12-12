@@ -52,9 +52,10 @@ within the file. Building needs GStreamer's development files, libass 0.17.3 or 
 Rust bindings. The official GStreamer development packages include libass. On Windows, install
 LLVM with libclang on PATH. On macOS, the Xcode command line tools provide libclang.
 
-On Linux, install the development headers and the plugin sets:
+On Linux, install the development headers and plugin sets. Debian 12 and Ubuntu 24.04 ship
+libass 0.17.1. On those releases, install a newer libass and its development files before building.
 
-- Debian/Ubuntu: `apt install libass-dev libclang-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev libudev-dev`
+- Debian 13 or Ubuntu 26.04 and later: `apt install libass-dev libclang-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon-dev libwayland-dev libudev-dev`
 - Fedora: `dnf install libass-devel clang-devel gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon-devel wayland-devel systemd-devel`
 - Arch: `pacman -S libass clang gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav libxkbcommon wayland systemd-libs`
 
@@ -188,7 +189,7 @@ Other text tracks such as SRT also use WebVTT. Choosing a bitmap track (PGS or D
 the stream so Jellyfin can burn it into the video.
 
 A new item starts with the language last picked in the player (or none after Off). Until then,
-it uses the server's default track. Downloads keep text tracks as `.ass` or `.vtt` files alongside
+it uses the server's default track. Downloads keep text tracks as `.ass`, `.ssa` or `.vtt` files alongside
 the video, including any available subtitle fonts. Older downloads keep their plain text until
 downloaded again. Bitmap tracks are available only when streaming.
 

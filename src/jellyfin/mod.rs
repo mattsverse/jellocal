@@ -691,15 +691,15 @@ impl Client {
                 .body_mut()
                 .read_to_string()?)
         };
-        if track.format == Format::Ass
-            && let Ok(script) = fetch(Format::Ass)
+        if track.format.styled()
+            && let Ok(script) = fetch(track.format)
             && script
                 .lines()
                 .any(|l| l.trim().eq_ignore_ascii_case("[Events]"))
         {
-            return Ok((Format::Ass, script));
+            return Ok((track.format, script));
         }
-        let fallback = if track.format == Format::Ass {
+        let fallback = if track.format.styled() {
             Format::ConvertedAss
         } else {
             Format::Vtt

@@ -892,7 +892,7 @@ impl App {
                 } else {
                     return Err("they aren't available offline".to_owned());
                 };
-                if format == subtitles::Format::Ass {
+                if format.styled() {
                     let fonts = fonts.into_iter().filter_map(|index| {
                         if let Some((client, source)) = &remote {
                             client.subtitle_font(&id, source, index).ok()

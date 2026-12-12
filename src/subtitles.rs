@@ -16,13 +16,39 @@ pub enum Format {
     /// A fallback where Jellyfin discarded the original ASS glyph positions.
     ConvertedAss,
     Ass,
+    Ssa,
 }
 
 impl Format {
+    fn for_stream(stream: &crate::jellyfin::MediaStream) -> Self {
+        // Jellyfin can report both codecs as "ass". Requesting the wrong extension
+        // for an external script can make the server rewrite all its styles.
+        let extension = stream
+            .path
+            .as_deref()
+            .filter(|_| stream.is_external)
+            .and_then(|path| path.rsplit_once('.'))
+            .map(|(_, ext)| ext);
+        for name in [extension, stream.codec.as_deref()].into_iter().flatten() {
+            if name.eq_ignore_ascii_case("ssa") {
+                return Self::Ssa;
+            }
+            if name.eq_ignore_ascii_case("ass") {
+                return Self::Ass;
+            }
+        }
+        Self::Vtt
+    }
+
+    pub const fn styled(self) -> bool {
+        matches!(self, Self::Ass | Self::Ssa)
+    }
+
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Vtt | Self::ConvertedAss => "vtt",
             Self::Ass => "ass",
+            Self::Ssa => "ssa",
         }
     }
 }
@@ -73,15 +99,7 @@ pub fn tracks(source: &MediaSourceInfo) -> Vec<Track> {
                 forced: s.is_forced,
                 default: source.default_subtitle_stream_index == Some(s.index),
                 text: s.is_text_subtitle_stream,
-                format: if s
-                    .codec
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("ass") || c.eq_ignore_ascii_case("ssa"))
-                {
-                    Format::Ass
-                } else {
-                    Format::Vtt
-                },
+                format: Format::for_stream(s),
                 file: None,
             }
         })
