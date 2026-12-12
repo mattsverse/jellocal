@@ -66,7 +66,7 @@ jobs:
         with:
           ref: ${{ env.SOURCE_REF }}
           persist-credentials: false
-      # Release jobs install tools from scratch. Only the checksum-verified Windows SDK is cached.
+      # Install release tools from scratch, without restoring shared CI caches.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
@@ -237,6 +237,11 @@ jobs:
   macos-build:
     needs: metadata
     if: needs.metadata.outputs.state != 'published'
+    permissions:
+      contents: read
+      actions: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
       matrix:
@@ -252,12 +257,27 @@ jobs:
         with:
           version: 2026.11.6
           cache: false
-          install_args: rust mr-boxington python
-      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
-        with:
-          backend: local
+          install_args: rust python
       - name: Add Rust target
         run: rustup target add "${{ matrix.target }}"
+      - name: Find dependencies from a successful macOS build
+        id: deps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/macos_deps.py "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+      - name: Download compiled dependencies
+        if: steps.deps.outputs.run != ''
+        id: restore
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.deps.outputs.run }}
+          name: ${{ steps.deps.outputs.name }}
+          path: ${{ runner.temp }}/deps
+      - name: Restore Cargo target directory
+        if: steps.restore.outcome == 'success'
+        run: zstd -dc "$RUNNER_TEMP/deps/target.tar.zst" | tar -xf -
       - &macos-gstreamer
         name: Fetch GStreamer
         run: |
@@ -265,19 +285,36 @@ jobs:
           echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
       - name: Build macOS executable
         env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
           PKG_CONFIG_ALLOW_CROSS: "1"
           JELLOCAL_VERSION: ${{ needs.metadata.outputs.version }}
           JELLOCAL_REPOSITORY: ${{ github.repository }}
         run: |
           export PKG_CONFIG_PATH="$GSTREAMER_ROOT/lib/pkgconfig"
-          cargo build --release --locked --target "${{ matrix.target }}" --target-dir target
+          # Use Cargo directly so only this job's target directory is read or written.
+          "$(rustup which cargo)" build --release --locked --target "${{ matrix.target }}" --target-dir target
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: target/${{ matrix.target }}/release/jellocal
           if-no-files-found: error
           retention-days: 7
+      # Upload after the binary, which cargo clean removes. Never cache Jellocal itself.
+      - name: Pack compiled dependencies
+        if: steps.restore.outcome != 'success'
+        id: pack
+        continue-on-error: true
+        run: |
+          "$(rustup which cargo)" clean --release --target "${{ matrix.target }}" --target-dir target -p jellocal
+          tar -cf - target | zstd -1 -T0 -o "$RUNNER_TEMP/target.tar.zst"
+      - name: Save dependencies for future macOS builds
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.deps.outputs.name }}
+          path: ${{ runner.temp }}/target.tar.zst
+          compression-level: 0
+          retention-days: 14
 
   macos:
     needs: macos-build
