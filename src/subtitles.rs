@@ -1,12 +1,31 @@
-//! Subtitles: the tracks an item has, which one to show, and the timed lines of a text track.
-//!
-//! Text tracks (SRT, ASS, `WebVTT`, embedded or beside the file) are fetched from the server as
-//! `WebVTT` and drawn by the app over the video, the same way on every playback engine. Bitmap
-//! tracks (PGS, DVD) can't be sent as text: the server burns the chosen one into a transcode.
-//! A download keeps its text tracks as `.vtt` files beside the media.
+//! Styled ASS and SSA tracks keep their script for libass. Other text tracks arrive as
+//! `WebVTT`. Bitmap tracks (PGS, DVD) are burned into a transcode by the server.
+
+mod ass;
+pub use ass::Ass;
 
 use crate::jellyfin::MediaSourceInfo;
 use serde::{Deserialize, Serialize};
+
+/// Old download records predate native rendering and always hold `WebVTT`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    #[default]
+    Vtt,
+    /// A fallback where Jellyfin discarded the original ASS glyph positions.
+    ConvertedAss,
+    Ass,
+}
+
+impl Format {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Vtt | Self::ConvertedAss => "vtt",
+            Self::Ass => "ass",
+        }
+    }
+}
 
 /// A subtitle track an item offers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +43,8 @@ pub struct Track {
     pub default: bool,
     /// Text the app draws itself; otherwise bitmaps, which only a transcode can show.
     pub text: bool,
+    #[serde(default)]
+    pub format: Format,
     /// A download's copy of it, a file beside the media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
@@ -52,6 +73,15 @@ pub fn tracks(source: &MediaSourceInfo) -> Vec<Track> {
                 forced: s.is_forced,
                 default: source.default_subtitle_stream_index == Some(s.index),
                 text: s.is_text_subtitle_stream,
+                format: if s
+                    .codec
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("ass") || c.eq_ignore_ascii_case("ssa"))
+                {
+                    Format::Ass
+                } else {
+                    Format::Vtt
+                },
                 file: None,
             }
         })
@@ -155,7 +185,7 @@ pub struct Cues {
 impl Cues {
     /// Reads `WebVTT` or SRT. Styling (`<i>`, `{\an8}`) is dropped; cues that can't be read are
     /// skipped.
-    pub fn parse(source: &str) -> Self {
+    pub fn parse(format: Format, source: &str) -> Self {
         let source = source.trim_start_matches('\u{feff}').replace("\r\n", "\n");
         let source = source.replace('\r', "\n");
         let mut cues = Vec::new();
@@ -174,7 +204,9 @@ impl Cues {
             }
         }
         cues.sort_by(|a, b| a.start.total_cmp(&b.start));
-        remove_letter_effects(&mut cues);
+        if format == Format::ConvertedAss {
+            remove_letter_effects(&mut cues);
+        }
         let longest = cues.iter().map(|c| c.end - c.start).fold(0.0, f64::max);
         Self { cues, longest }
     }
@@ -295,7 +327,7 @@ mod tests {
 
     #[test]
     fn reads_webvtt_cues_without_markup() {
-        let cues = Cues::parse(VTT);
+        let cues = Cues::parse(Format::Vtt, VTT);
         assert_eq!(cues.len(), 3, "{cues:?}");
         assert_eq!(cues.text_at(0.5), None);
         assert_eq!(cues.text_at(1.0).as_deref(), Some("Hello & welcome"));
@@ -318,19 +350,20 @@ mod tests {
             vtt.push(letter);
             vtt.push_str("\n\n");
         }
-        let cues = Cues::parse(&vtt);
+        let cues = Cues::parse(Format::ConvertedAss, &vtt);
         assert_eq!(cues.text_at(3.0).as_deref(), Some(lyric));
         assert_eq!(cues.next_change(1.0), Some(6.0), "ignore animation timing");
     }
 
     #[test]
     fn staggered_letters_do_not_flash_as_the_effect_starts_or_ends() {
-        let cues = Cues::parse(
-            "WEBVTT\n\n00:01.000 --> 00:05.000\nn\n\n\
+        let vtt = "WEBVTT\n\n00:01.000 --> 00:05.000\nn\n\n\
             00:01.100 --> 00:05.100\no\n\n\
             00:01.200 --> 00:05.200\nw\n\n\
-            00:01.100 --> 00:05.100\nYou got me speechless",
-        );
+            00:01.100 --> 00:05.100\nYou got me speechless";
+        let plain = Cues::parse(Format::Vtt, vtt);
+        assert_eq!(plain.len(), 4, "keep every cue in native WebVTT");
+        let cues = Cues::parse(Format::ConvertedAss, vtt);
         assert_eq!(cues.text_at(1.05), None);
         for at in [1.15, 2.0, 5.05] {
             assert_eq!(cues.text_at(at).as_deref(), Some("You got me speechless"));
@@ -341,6 +374,7 @@ mod tests {
     #[test]
     fn short_dialogue_keeps_its_line_breaks() {
         let cues = Cues::parse(
+            Format::ConvertedAss,
             "00:00.000 --> 00:02.000\nえ\n\n00:00.500 --> 00:03.000\n?\n\n00:01.000 --> 00:03.000\nHello",
         );
         assert_eq!(cues.text_at(1.0).as_deref(), Some("え\n?\nHello"));
@@ -349,6 +383,7 @@ mod tests {
     #[test]
     fn consecutive_single_characters_are_not_an_effect() {
         let cues = Cues::parse(
+            Format::ConvertedAss,
             "00:00.000 --> 00:01.000\n3\n\n00:01.000 --> 00:02.000\n2\n\n00:02.000 --> 00:03.000\n1",
         );
         assert_eq!(cues.text_at(0.5).as_deref(), Some("3"));
@@ -360,7 +395,7 @@ mod tests {
     fn reads_srt_with_crlf_and_a_bom() {
         let srt = "\u{feff}1\r\n00:00:02,500 --> 00:00:03,000\r\nOne\r\n\r\n\
             2\r\n00:01:00,000 --> 00:01:01,250\r\nTwo <b>bold</b>\r\n";
-        let cues = Cues::parse(srt);
+        let cues = Cues::parse(Format::Vtt, srt);
         assert_eq!(cues.len(), 2);
         assert_eq!(cues.text_at(2.75).as_deref(), Some("One"));
         assert_eq!(cues.text_at(61.0).as_deref(), Some("Two bold"));
@@ -369,15 +404,16 @@ mod tests {
     #[test]
     fn skips_cues_it_cannot_read() {
         let cues = Cues::parse(
+            Format::Vtt,
             "WEBVTT\n\nxx:00 --> 00:01.000\nbad\n\n00:05.000 --> 00:04.000\nbackwards\n\n00:00.000 --> 00:01.000\n<i></i>\n",
         );
         assert_eq!(cues.len(), 0, "{cues:?}");
-        assert_eq!(Cues::parse("").text_at(0.0), None);
+        assert_eq!(Cues::parse(Format::Vtt, "").text_at(0.0), None);
     }
 
     #[test]
     fn says_when_the_text_next_changes() {
-        let cues = Cues::parse(VTT);
+        let cues = Cues::parse(Format::Vtt, VTT);
         assert_eq!(cues.next_change(0.0), Some(1.0));
         assert_eq!(cues.next_change(1.0), Some(3.5));
         assert_eq!(cues.next_change(3.6), Some(4.0));
@@ -492,6 +528,7 @@ mod tests {
             forced: false,
             default: false,
             text: true,
+            format: Format::Vtt,
             file: None,
         };
         let menu = menu(&[track(2, "English"), track(3, "English"), track(4, "Off")]);

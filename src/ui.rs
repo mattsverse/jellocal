@@ -2977,6 +2977,25 @@ fn player_view(
             SurfaceFit::Fit,
         );
     }
+    let stage_h = if full_screen {
+        window_h
+    } else {
+        (window_h - TITLEBAR_HEIGHT).max(0.0)
+    };
+    if let Some((pixels, [x, y, w, h])) = np
+        .subtitles
+        .ass
+        .as_ref()
+        .and_then(|ass| ass.overlay(window_w, stage_h))
+    {
+        stage = stage.child(
+            el().key("player/ass")
+                .absolute(x, y)
+                .w(w)
+                .h(h)
+                .pixels(pixels),
+        );
+    }
     let overlay_msg = match &status {
         Status::Loading if p.frame_id().is_none() => Some("Loading…".to_owned()),
         Status::Failed(e) if np.retry_seek.is_none() => Some(format!("Couldn't play this: {e}")),

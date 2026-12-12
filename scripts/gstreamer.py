@@ -41,13 +41,12 @@ DOWNLOADS = {
             "05d27c8e9b4374bbcf1788cf1604bb4b1a4bdcbdc13bc37b67d3a225c8aa86a6",
             None,
         ),
-        # Of the development package, only the pkg-config files (which the runtime package leaves
-        # out) and the licenses: the rest is headers and static libraries, over 3 GB that nothing
-        # here uses.
+        # The libass bindings generate their Rust interface from these headers. Skip the
+        # remaining development headers and static libraries (over 3 GB).
         (
             f"{BASE.format('osx')}/gstreamer-1.0-devel-{VERSION}-universal.pkg",
             "54e27ccc9af096f7f12cff32b6111b7f1b867d968cb8888e80719ad46a97c777",
-            ["lib/pkgconfig", "share/licenses"],
+            ["lib/pkgconfig", "include/ass", "share/licenses"],
         ),
     ],
     "windows": [

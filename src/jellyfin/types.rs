@@ -361,6 +361,8 @@ pub struct MediaSourceInfo {
     /// [`MediaSourceInfo::without_subtitles`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub media_streams: Vec<MediaStream>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media_attachments: Vec<MediaAttachment>,
     /// The audio the server plays when none is asked for (the user's language preference, else
     /// the file's default).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,7 +373,27 @@ pub struct MediaSourceInfo {
     pub default_subtitle_stream_index: Option<i32>,
 }
 
+/// Only use attachment indices, never server-supplied paths or filenames.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaAttachment {
+    pub index: i32,
+    pub codec: Option<String>,
+}
+
 impl MediaSourceInfo {
+    pub fn font_indices(&self) -> impl Iterator<Item = i32> + '_ {
+        self.media_attachments
+            .iter()
+            .filter(|a| {
+                a.codec
+                    .as_deref()
+                    .is_some_and(|c| matches!(c, "ttf" | "otf" | "ttc"))
+            })
+            .map(|a| a.index)
+            .take(64)
+    }
+
     /// This source's audio tracks in the file's order (external audio files left out).
     pub fn audio_streams(&self) -> Vec<&MediaStream> {
         let mut audio: Vec<&MediaStream> = self

@@ -96,7 +96,7 @@ fn quick_connect_browse_play_and_download() {
             .call()
             .expect("stream url answers");
         assert!(resp.status().is_success(), "status {}", resp.status());
-        client.report_start(&movie.id, &choice, 0.0, false).unwrap();
+        client.report_start(&movie.id, &choice, 0.0).unwrap();
         client
             .report_progress(&movie.id, &choice, 1.0, false)
             .unwrap();
@@ -562,7 +562,7 @@ fn audio_tracks_stream_and_download() {
     );
     let resp = ureq::get(&choice.url).call().expect("the stream answers");
     assert!(resp.status().is_success());
-    client.report_start(&movie.id, &choice, 0.0, false).unwrap();
+    client.report_start(&movie.id, &choice, 0.0).unwrap();
     client.report_stopped(&movie.id, &choice, 1.0).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
@@ -675,10 +675,8 @@ fn subtitles_stream_burn_in_and_download() {
         (english, "English line one"),
         (german, "Deutsche Zeile one"),
     ] {
-        let vtt = client
-            .fetch_text(&client.subtitle_url(&movie.id, &source.id, track.index))
-            .unwrap();
-        let cues = Cues::parse(&vtt);
+        let (format, vtt) = client.subtitle(&movie.id, &source.id, track).unwrap();
+        let cues = Cues::parse(format, &vtt);
         assert_eq!(cues.text_at(2.0).as_deref(), Some(line), "{vtt}");
         assert_eq!(
             cues.text_at(12.0).as_deref(),
@@ -754,7 +752,7 @@ fn subtitles_stream_burn_in_and_download() {
     );
     for track in &record.subtitles {
         let file = record.dir(&paths).join(track.file.as_deref().unwrap());
-        let cues = Cues::parse(&std::fs::read_to_string(&file).unwrap());
+        let cues = Cues::parse(track.format, &std::fs::read_to_string(&file).unwrap());
         assert!(cues.text_at(2.0).is_some(), "{}", file.display());
     }
     let store = test_store(&paths);
@@ -762,7 +760,10 @@ fn subtitles_stream_burn_in_and_download() {
     let mut index = store.downloads(&paths).unwrap();
     index.remove(&paths, &store, &record.key()).unwrap();
     for name in record.files() {
-        assert!(!record.dir(&paths).join(name).exists(), "{name} is deleted");
+        assert!(
+            !record.dir(&paths).join(&name).exists(),
+            "{name} is deleted"
+        );
     }
     client.logout().unwrap();
 }
@@ -862,7 +863,7 @@ fn next_episode_and_track() {
         .stream_url(last_of_season, &info, Quality::Original, None)
         .unwrap();
     client
-        .report_start(&last_of_season.id, &choice, 0.0, false)
+        .report_start(&last_of_season.id, &choice, 0.0)
         .unwrap();
     client
         .report_stopped(&last_of_season.id, &choice, 20.0)

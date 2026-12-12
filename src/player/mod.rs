@@ -151,7 +151,14 @@ impl MediaPlayer {
 
     /// The frame on screen, including a held picture during a stream change.
     pub fn frame_id(&self) -> Option<u64> {
-        self.inner.surface().latest().map(|frame| frame.id)
+        self.picture().map(|(id, _)| id)
+    }
+
+    pub fn picture(&self) -> Option<(u64, [u32; 2])> {
+        self.inner
+            .surface()
+            .latest()
+            .map(|frame| (frame.id, frame.size))
     }
 
     /// Draws the video into `el`.

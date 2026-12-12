@@ -667,27 +667,61 @@ impl Client {
         self.post(&format!("/Items/{item_id}/PlaybackInfo"), &query, body)
     }
 
-    /// Where a text subtitle track of `item_id`'s `media_source_id` is fetched as `WebVTT`, whatever
-    /// its own format (embedded or a file beside the media).
-    pub fn subtitle_url(&self, item_id: &str, media_source_id: &str, index: i32) -> String {
-        format!(
-            "{}/Videos/{}/{}/Subtitles/{index}/Stream.vtt?{}",
-            self.base,
-            urlencoding::encode(item_id),
-            urlencoding::encode(media_source_id),
-            self.token_query()
-        )
+    /// Keep positioning, styles and effects for libass. Older servers may only offer `WebVTT`.
+    pub fn subtitle(
+        &self,
+        item: &str,
+        source: &str,
+        track: &crate::subtitles::Track,
+    ) -> ApiResult<(crate::subtitles::Format, String)> {
+        use crate::subtitles::Format;
+        let fetch = |format: Format| -> ApiResult<String> {
+            let path = format!(
+                "/Videos/{}/{}/Subtitles/{}/Stream.{}",
+                urlencoding::encode(item),
+                urlencoding::encode(source),
+                track.index,
+                format.extension()
+            );
+            Ok(self
+                .agent
+                .get(self.url(&path))
+                .header("Authorization", self.auth_header())
+                .call()?
+                .body_mut()
+                .read_to_string()?)
+        };
+        if track.format == Format::Ass
+            && let Ok(script) = fetch(Format::Ass)
+            && script
+                .lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("[Events]"))
+        {
+            return Ok((Format::Ass, script));
+        }
+        let fallback = if track.format == Format::Ass {
+            Format::ConvertedAss
+        } else {
+            Format::Vtt
+        };
+        fetch(fallback).map(|text| (fallback, text))
     }
 
-    /// The text at `url` (a subtitle file).
-    pub fn fetch_text(&self, url: &str) -> ApiResult<String> {
+    pub fn subtitle_font(&self, item: &str, source: &str, index: i32) -> ApiResult<Vec<u8>> {
+        let path = format!(
+            "/Videos/{}/{}/Attachments/{index}",
+            urlencoding::encode(item),
+            urlencoding::encode(source)
+        );
         Ok(self
             .agent
-            .get(url)
+            .get(self.url(&path))
             .header("Authorization", self.auth_header())
             .call()?
             .body_mut()
-            .read_to_string()?)
+            .with_config()
+            .limit(32 * 1024 * 1024)
+            .read_to_vec()?)
     }
 
     fn token_query(&self) -> String {
@@ -966,11 +1000,10 @@ impl Client {
         item_id: &str,
         choice: &StreamChoice,
         position: f64,
-        paused: bool,
     ) -> ApiResult<()> {
         self.post_no_content(
             "/Sessions/Playing",
-            Self::progress_body(item_id, choice, position, paused),
+            Self::progress_body(item_id, choice, position, false),
         )
     }
 
