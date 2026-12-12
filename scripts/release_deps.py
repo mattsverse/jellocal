@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tomllib
 
+ROOT = Path(__file__).resolve().parent.parent
+
 
 def toolchain(target):
     commands = [["rustc", "-vV"]]
@@ -32,8 +34,8 @@ def toolchain(target):
 
 def artifact_name(target, deployment, tools):
     # release-please bumps Jellocal's own version in both files. We always rebuild it.
-    manifest = tomllib.loads(Path("Cargo.toml").read_text())
-    lock = tomllib.loads(Path("Cargo.lock").read_text())
+    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
     del manifest["package"]["version"]
     for package in lock["package"]:
         if package["name"] == "jellocal" and "source" not in package:
@@ -46,7 +48,7 @@ def artifact_name(target, deployment, tools):
     else:
         platform = "linux"
     if platform != "linux":
-        digest.update(Path("scripts/gstreamer.py").read_bytes())
+        digest.update((ROOT / "scripts/gstreamer.py").read_bytes())
     return f"{platform}-deps-v1-{target}-{digest.hexdigest()}"
 
 

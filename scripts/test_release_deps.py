@@ -57,3 +57,38 @@ class ReleaseDependencyTests(unittest.TestCase):
         self.assertNotEqual(initial, key(sdk="b"))
         gst.return_value = b"changed"
         self.assertNotEqual(initial, key())
+
+    @patch("release_deps.subprocess.check_output")
+    def test_linux_tracks_system_libraries_and_separates_architectures(self, output):
+        target = "x86_64-unknown-linux-gnu"
+        packages = {"libgstreamer1.0-dev": "1.0"}
+
+        def version(command, **kwargs):
+            if command[0] == "dpkg-query":
+                self.assertIn("libass-dev", command)
+                self.assertIn("libgstreamer1.0-dev", command)
+                return packages["libgstreamer1.0-dev"]
+            return command[0]
+
+        output.side_effect = version
+        tools = release_deps.toolchain(target)
+        key = release_deps.artifact_name(target, None, tools)
+        self.assertNotEqual(key, release_deps.artifact_name("aarch64-unknown-linux-gnu", None, tools))
+        packages["libgstreamer1.0-dev"] = "1.1"
+        self.assertNotEqual(key, release_deps.artifact_name(target, None, release_deps.toolchain(target)))
+
+    @patch.dict(os.environ, XWIN_SDK_SHA256="first")
+    @patch("release_deps.subprocess.check_output", return_value="1.0")
+    @patch("release_deps.Path.read_bytes", return_value=b"gstreamer")
+    def test_windows_tracks_verified_sdk_cross_compiler_and_gstreamer(self, gst, output):
+        target = "x86_64-pc-windows-msvc"
+
+        def key():
+            return release_deps.artifact_name(target, None, release_deps.toolchain(target))
+
+        initial = key()
+        output.assert_any_call(["cargo-xwin", "--version"], text=True)
+        with patch.dict(os.environ, XWIN_SDK_SHA256="second"):
+            self.assertNotEqual(initial, key())
+        gst.return_value = b"changed"
+        self.assertNotEqual(initial, key())

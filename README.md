@@ -209,11 +209,15 @@ The macOS bundle and the Windows archive need `GSTREAMER_ROOT` set to the GStrea
 Release CI builds the Apple silicon and Intel executables in parallel on macOS. A third Mac
 combines them with `lipo` and checks the universal app before signing it.
 
-For up to 14 days, each architecture can reuse compiled Cargo dependencies from a successful
-scheduled nightly or release-please push on `main`. Dry runs use only manual Release runs on
-the selected branch. The [dependency lookup](scripts/macos_deps.py) matches the Rust and Apple
-toolchains, deployment target, GStreamer setup and Cargo dependencies. Changing Jellocal’s
-version alone keeps the same key. The build always recompiles Jellocal itself.
+Each Linux, Windows and macOS release target can reuse compiled Cargo dependencies for up to
+14 days. The [dependency lookup](scripts/release_deps.py) matches the target, Rust and native
+toolchains, and Cargo dependencies. It also checks the system development libraries on Linux,
+the verified SDK and CRT digest on Windows, and the GStreamer setup on Windows and macOS.
+Jellocal is rebuilt every time, so bumping its version alone keeps the same key.
+
+Published builds only reuse artifacts from successful scheduled nightlies and release-please
+pushes on `main`. Dry runs use manual Release runs on the selected branch. The dependency
+archives exclude the app and packaged files and stay separate from the published assets.
 
 CI cross-compiles the Windows executable on Linux with `cargo-xwin`. To reproduce the ZIP, install
 the system packages and the pinned version of `innex` from the Windows build step in

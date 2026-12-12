@@ -197,6 +197,7 @@ jobs:
       - &find-deps
         name: Find dependencies from a successful release build
         id: deps
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release_deps.py "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
@@ -238,11 +239,10 @@ jobs:
             dist/jellocal_*
           if-no-files-found: error
           retention-days: 7
-
       # Upload after the binary, which cargo clean removes. Never cache Jellocal itself.
       - &pack-deps
         name: Pack compiled dependencies
-        if: steps.restore.outcome != 'success'
+        if: steps.deps.outputs.name != '' && steps.restore.outcome != 'success'
         id: pack
         continue-on-error: true
         run: |
