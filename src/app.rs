@@ -2029,6 +2029,8 @@ impl App {
     /// [`play`](Self::play) from `at` seconds (`Some(0.0)`: from the start), or from where it
     /// was left. Where it gets to is saved when it stops, as for any playback.
     pub fn play_at(&mut self, item: &BaseItem, at: Option<f64>) {
+        // The player covers the page showing.
+        self.nav.left();
         let item = self.best_item(item);
         let waker = self.waker.clone();
         let speed = self.starting_speed(&item);

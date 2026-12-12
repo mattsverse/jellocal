@@ -591,7 +591,10 @@ fn card_keyed(
                 // A click focuses the card too: it's the one to come back to.
                 s.nav.note_focus(tx);
                 if resume {
-                    s.play(&item);
+                    // From where the card says, which the server just told: details kept from
+                    // an earlier visit to its page may be older.
+                    let at = details::resume_position(&item, s.playable_download(&item));
+                    s.play_at(&item, at);
                 } else {
                     s.open(&item);
                 }

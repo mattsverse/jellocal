@@ -83,12 +83,17 @@ impl Nav {
     }
 
     pub fn push(&mut self, page: Page) {
-        // Rows that moved while the page showed were scrolled from there: the offset it's left
-        // at is good. (Unless it's still waiting for its list, which will move them again.)
-        if let Some(left) = self.stack.last().filter(|e| !e.waiting.get()) {
-            left.relisted.set(false);
-        }
+        self.left();
         self.stack.push(Entry::new(page));
+    }
+
+    /// Notes that the page showing is being covered (by another page, or the player). Rows that
+    /// moved while it showed were scrolled from there, so the offset it's left at is good,
+    /// unless it's still waiting for its list, which will move them again.
+    pub fn left(&self) {
+        if let Some(entry) = self.stack.last().filter(|e| !e.waiting.get()) {
+            entry.relisted.set(false);
+        }
     }
 
     /// Notes that a key is leaving what shows (the player, a page), so the page that comes back
@@ -588,6 +593,8 @@ mod tests {
         above: bool,
         /// Whether the cards page last drew that row.
         above_drawn: Cell<bool>,
+        /// The page hidden, as the player hides it, without a page of its own.
+        covered: bool,
     }
 
     impl S {
@@ -674,6 +681,7 @@ mod tests {
         let view = page_view(view, nav, loading, S::nav, |s: &mut S, tx: &mut Tx| {
             s.nav().arrive(tx, true);
         });
+        let view = (!s.covered).then_some(view);
         col()
             .w_full()
             .h_full()
@@ -685,7 +693,7 @@ mod tests {
                 false
             })
             .child(row().child(button("header")))
-            .child(view)
+            .children(view)
     }
 
     fn button(key: &str) -> El {
@@ -1084,6 +1092,37 @@ mod tests {
         let scrolled = rt.state.nav().scroll().get();
         press(&mut rt, Key::Enter);
         press(&mut rt, Key::Escape);
+        assert!(
+            (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
+            "scrolled as far as before: {} then {scrolled}",
+            rt.state.nav().scroll().get()
+        );
+    }
+
+    #[test]
+    fn a_row_added_while_home_shows_keeps_its_offset_under_the_player() {
+        let mut rt = run(S::default(), cards);
+        rt.update(|s, _| s.above = true);
+        for _ in 0..9 {
+            press(&mut rt, Key::Down);
+        }
+        rt.wheel(100.0, 150.0, -150.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let scrolled = rt.state.nav().scroll().get();
+        // Played from Home: the player covers it, then closes.
+        rt.update(|s, _| {
+            s.nav().left();
+            s.covered = true;
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.covered = false);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
         assert!(
             (rt.state.nav().scroll().get() - scrolled).abs() < 0.5,
             "scrolled as far as before: {} then {scrolled}",
