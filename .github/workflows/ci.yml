@@ -33,6 +33,8 @@ env:
   # Backtraces keep their line numbers, and the cached target tree is ~40% smaller than with full
   # debug info (the GitHub cache holds 10 GB for every OS together).
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # mbx drops incremental state before saving, so the next runner can't use it.
+  CARGO_INCREMENTAL: "0"
 
 defaults:
   run:
@@ -59,14 +61,15 @@ jobs:
           # Info.plist on macOS, and scripts/gstreamer.py on macOS and Windows). The hooks' tools
           # and the website's bun stay local.
           install_args: rust mr-boxington python
-      # Uses the mbx that mise installed (no `version`), and keeps the cache in the GitHub cache.
-      # It saves only after a push to main; PRs and the merge queue restore without saving.
-      # mise.toml's mr_boxington option sends plain `cargo` through mbx.
-      # v2: the build changed (no separate clippy tree, less debug info), and v1's Windows tree had
-      # grown to 24 GB on disk from artifacts no build uses any more.
+      # The default key includes the commit SHA. Keep one baseline per toolchain and dependency
+      # set so source-only merges skip repacking the entire target tree. Only main saves it.
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        id: rust-cache
+        env:
+          PREFIX: mbx-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}-
         with:
-          cache-generation: v2
+          cache-key: ${{ env.PREFIX }}${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ env.PREFIX }}
       # GStreamer, which the app plays with everywhere: on macOS and Windows the official binaries
       # releases ship (scripts/gstreamer.py), cached until the script changes; Linux has the
       # system's.
@@ -80,8 +83,21 @@ jobs:
         if: runner.os != 'Linux'
         id: gstreamer-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        # Windows installs several GB of static libraries, symbols and headers. Cache only
+        # the dynamic runtime, MSVC import libraries and files our build and tests read.
+        env:
+          WINDOWS_FILES: |
+            ${{ env.GSTREAMER_ROOT }}/bin/*.dll
+            ${{ env.GSTREAMER_ROOT }}/bin/pkg-config.exe
+            ${{ env.GSTREAMER_ROOT }}/include/ass
+            ${{ env.GSTREAMER_ROOT }}/lib/*.lib
+            ${{ env.GSTREAMER_ROOT }}/lib/pkgconfig
+            ${{ env.GSTREAMER_ROOT }}/lib/gio/modules/*.dll
+            ${{ env.GSTREAMER_ROOT }}/lib/gstreamer-1.0/*.dll
+            ${{ env.GSTREAMER_ROOT }}/libexec/gstreamer-1.0/gst-plugin-scanner.exe
+            ${{ env.GSTREAMER_ROOT }}/share/licenses
         with:
-          path: ${{ env.GSTREAMER_ROOT }}
+          path: ${{ runner.os == 'Windows' && env.WINDOWS_FILES || env.GSTREAMER_ROOT }}
           key: gstreamer-${{ runner.os }}-${{ hashFiles('scripts/gstreamer.py') }}
       - name: Fetch GStreamer
         if: runner.os != 'Linux' && steps.gstreamer-cache.outputs.cache-hit != 'true'
@@ -149,4 +165,8 @@ jobs:
           bash scripts/bundle-macos.sh --dev
           codesign --verify --deep --strict --verbose=2 dist/Jellocal.app
           python scripts/gstreamer.py check --exe dist/Jellocal.app/Contents/MacOS/jellocal
+      # Never carry Jellocal's own executables or test harness into a later source revision.
+      - name: Keep only dependencies in the Rust cache
+        if: steps.rust-cache.outputs.cache-save-eligible == 'true' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo clean --package jellocal
 
