@@ -89,6 +89,25 @@ class CheckTests(unittest.TestCase):
 
 
 class PluginTests(unittest.TestCase):
+    def test_windows_extraction_includes_build_inputs_and_every_packaged_plugin(self):
+        paths = [
+            r"lib\gstreamer-1.0.lib",
+            r"lib/pkgconfig\gstreamer-1.0.pc",
+            r"include/ass\ass.h",
+            r"include\ass\ass_types.h",
+            r"bin\ass-9.dll",
+            r"share/licenses/libass\COPYING",
+            *gstreamer.LOADED["windows"],
+            gstreamer.SCANNER["windows"],
+            *(f"lib/gstreamer-1.0\\gst{name}.dll"
+              for name in gstreamer.PLUGINS["common"] + gstreamer.PLUGINS["windows"]),
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertRegex("{app}/" + path, gstreamer.WINDOWS_FILES)
+        for path in (r"{app}/bin\ass-9.pdb", r"{app}/lib\libass.a", r"{tmp}\setup.dll"):
+            self.assertNotRegex(path, gstreamer.WINDOWS_FILES)
+
     def test_each_plugin_is_listed_once(self):
         for system in ("macos", "windows"):
             names = gstreamer.PLUGINS["common"] + gstreamer.PLUGINS[system]

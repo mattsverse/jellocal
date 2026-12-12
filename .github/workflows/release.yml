@@ -1,4 +1,5 @@
 name: Release
+run-name: ${{ inputs.tag && format('Release {0}', inputs.tag) || format('Test release builds on {0}', github.ref_name) }}
 
 on:
   workflow_call:
@@ -25,13 +26,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to build or retry (for example v0.1.0 or v0.1.1-nightly.202611180300)
+        description: Existing tag to publish or retry. Leave empty to test the selected ref without publishing.
         type: string
-        required: true
+        required: false
 
 # Serialize releases so two tags cannot race on the same draft.
 concurrency:
-  group: jellocal-release
+  group: ${{ inputs.tag && 'jellocal-release' || format('test-release-{0}', github.ref) }}
   cancel-in-progress: false
 
 permissions:
@@ -44,6 +45,7 @@ env:
   # the first cargo command; on Windows that built cargo-nextest from source (~6 min).
   MISE_AUTO_INSTALL: "false"
   RELEASE_TAG: ${{ inputs.tag }}
+  SOURCE_REF: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
   CARGO_TERM_COLOR: always
 
 defaults:
@@ -62,9 +64,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ env.SOURCE_REF }}
           persist-credentials: false
-      # Release jobs skip caches so a poisoned cache can't reach shipped binaries.
+      # Install release tools from scratch, without restoring shared CI caches.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
@@ -76,6 +78,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "version=$(python3 scripts/release.py version)" >> "$GITHUB_OUTPUT"
+            echo "state=test" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           version="$(python3 scripts/release.py version --tag "$RELEASE_TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           # A nightly is a pre-release of the next patch; its notes start at the release before it.
@@ -100,49 +107,103 @@ jobs:
     needs: metadata
     if: needs.metadata.outputs.state != 'published'
     name: build (${{ matrix.target }})
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-26.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-26.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-26.04, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ env.SOURCE_REF }}
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
           cache: false
-          # nfpm builds the Linux packages; python runs scripts/gstreamer.py on Windows.
-          install_args: ${{ runner.os == 'Windows' && 'rust mr-boxington python' || 'rust mr-boxington python nfpm' }}
-      # mise.toml sends cargo through mbx. The local backend keeps its cache on this fresh runner,
-      # never restoring or saving one, so no cache from outside the job can reach the binaries.
-      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
-        with:
-          backend: local
+          install_args: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'rust python github:rust-cross/cargo-xwin' || 'rust python nfpm' }}
       - uses: ./.github/actions/install-system-deps
-      - name: Add Rust target
-        run: rustup target add "${{ matrix.target }}"
-      # The GStreamer the Windows app plays with and carries, downloaded fresh (no cache) and
-      # checked against the hashes pinned in scripts/gstreamer.py. package.sh builds against it.
-      - name: Fetch GStreamer (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.target != 'x86_64-pc-windows-msvc'
+      - name: Add Rust target and use the pinned toolchain directly
         run: |
-          root='C:/gstreamer'
-          python scripts/gstreamer.py fetch --dest "$root"
-          echo "GSTREAMER_ROOT=$root" >> "$GITHUB_ENV"
-          if [ -e "$root/bin/pkg-config.exe" ]; then
-            echo "PKG_CONFIG=$root/bin/pkg-config.exe" >> "$GITHUB_ENV"
-          else
-            choco install -y --no-progress pkgconfiglite
-            echo 'PKG_CONFIG=C:/ProgramData/chocolatey/bin/pkg-config.exe' >> "$GITHUB_ENV"
-          fi
-      # On Linux this also builds the .deb and .rpm packages.
+          rustup target add "${{ matrix.target }}"
+          # Keep package.sh and cargo-xwin on the same local target tree, bypassing mise's mbx wrapper.
+          dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
+      - name: Set up Windows cross-compilation and fetch MSVC GStreamer
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        # innex v0.7.6 extracts Inno Setup 6.7. Skip its release LTO on this disposable runner.
+        env:
+          XWIN_CACHE_DIR: ${{ runner.temp }}/msvc
+          XWIN_ARCH: x86_64
+          XWIN_SDK_VERSION: "10.0.26100"
+          XWIN_CRT_VERSION: "14.44.17.14"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          # Keep Microsoft's development files on this runner, outside all caches and artifacts.
+          # xwin uses Rayon to fetch independent packages while we prepare GStreamer.
+          RAYON_NUM_THREADS=16 cargo xwin cache xwin &
+          sdk=$!
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm lld pkg-config cmake ninja-build nasm
+          cargo install --locked --git https://github.com/russellbanks/inno \
+            --rev 28093a681b94c74d24eb3ca9ca5b420a75f2b74c innex --root "$RUNNER_TEMP/tools"
+          export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+          cargo fetch --locked --target "${{ matrix.target }}" &
+          crates=$!
+          python scripts/gstreamer.py fetch --windows --dest "$RUNNER_TEMP/gstreamer"
+          wait "$crates"
+          wait "$sdk"
+          echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
+          echo "XWIN_CACHE_DIR=$XWIN_CACHE_DIR" >> "$GITHUB_ENV"
+      - name: Verify the Windows SDK and MSVC runtime
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          cd "$XWIN_CACHE_DIR/xwin"
+          # Include symlink targets and paths, ignoring extraction times and runner ownership.
+          digest=$(LC_ALL=C tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner \
+            --mtime=@0 --mode='u=rwX,go=rX' -cf - crt sdk | sha256sum)
+          echo "$digest"
+          [[ "${digest%% *}" == 339e2c4487f408bc057d4ff03273396b07690f7466439019742e8aa0ab8b26a1 ]] || {
+            echo "::error::Unexpected Windows SDK or CRT contents. Check the SDK and CRT versions in release.yml."
+            exit 1
+          }
+          echo "XWIN_SDK_SHA256=${digest%% *}" >> "$GITHUB_ENV"
+      - &find-deps
+        name: Find dependencies from a successful release build
+        id: deps
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_deps.py "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+      - &download-deps
+        name: Download compiled dependencies
+        if: steps.deps.outputs.run != ''
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.deps.outputs.run }}
+          name: ${{ steps.deps.outputs.name }}
+          path: ${{ runner.temp }}/deps
+      - &restore-deps
+        name: Restore Cargo target directory
+        id: restore
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        run: |
+          # A failed restore must leave Cargo with a clean build directory.
+          zstd -dc "$RUNNER_TEMP/deps/target.tar.zst" | tar -xf - -C "$RUNNER_TEMP/deps"
+          mv "$RUNNER_TEMP/deps/target" target
+      # For Linux targets this also builds the .deb and .rpm packages.
       - name: Build and package
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -151,12 +212,6 @@ jobs:
           JELLOCAL_VERSION: ${{ needs.metadata.outputs.version }}
           JELLOCAL_REPOSITORY: ${{ github.repository }}
         run: bash scripts/package.sh "${{ matrix.target }}"
-      # The packaged app, with only the GStreamer it carries in reach, plays what it must.
-      - name: Check the packaged GStreamer (Windows)
-        if: runner.os == 'Windows'
-        env:
-          VERSION: ${{ needs.metadata.outputs.version }}
-        run: python scripts/gstreamer.py check --exe "target/package/jellocal-$VERSION-${{ matrix.target }}/jellocal.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
@@ -166,44 +221,141 @@ jobs:
             dist/jellocal_*
           if-no-files-found: error
           retention-days: 7
+      # Upload after the binary, which cargo clean removes. Never cache Jellocal itself.
+      - &pack-deps
+        name: Pack compiled dependencies
+        if: steps.deps.outputs.name != '' && steps.restore.outcome != 'success'
+        id: pack
+        continue-on-error: true
+        run: |
+          "$(rustup which cargo)" clean --release --target "${{ matrix.target }}" --target-dir target -p jellocal
+          # Include host build scripts and target libraries, leaving out target/package.
+          tar -cf - target/release "target/${{ matrix.target }}/release" | zstd -1 -T0 -o "$RUNNER_TEMP/target.tar.zst"
+      - &save-deps
+        name: Save dependencies for future release builds
+        if: steps.pack.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.deps.outputs.name }}
+          path: ${{ runner.temp }}/target.tar.zst
+          compression-level: 0
+          retention-days: 14
 
-  macos:
-    needs: metadata
-    if: needs.metadata.outputs.state != 'published'
-    runs-on: macos-15
-    timeout-minutes: 120
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
+  # Test the actual release ZIP on a fresh Windows runner with no GStreamer installation.
+  windows-check:
+    needs: [metadata, build]
+    runs-on: windows-2025
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ env.SOURCE_REF }}
           persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.6
           cache: false
-          install_args: rust mr-boxington python
-      # See the build job: a local cache only, never restored or saved.
-      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+          install_args: python
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          backend: local
-      - name: Add Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      # The GStreamer the app plays with and carries, downloaded fresh (no cache) and checked
-      # against the hashes pinned in scripts/gstreamer.py. bundle-macos.sh builds against it.
+          name: release-x86_64-pc-windows-msvc
+          path: dist
+      - name: Check the packaged GStreamer
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          name="jellocal-$VERSION-x86_64-pc-windows-msvc"
+          python -m zipfile -e "dist/$name.zip" unpacked
+          python scripts/gstreamer.py check --exe "unpacked/$name/jellocal.exe"
+
+  macos-build:
+    needs: metadata
+    if: needs.metadata.outputs.state != 'published'
+    permissions:
+      contents: read
+      actions: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.6
+          cache: false
+          install_args: rust python
+      - name: Add Rust target
+        run: rustup target add "${{ matrix.target }}"
+      - *find-deps
+      - *download-deps
+      - *restore-deps
+      - name: Fetch Rust crates and GStreamer in parallel
+        run: |
+          "$(rustup which cargo)" fetch --locked --target "${{ matrix.target }}" &
+          crates=$!
+          python3 scripts/gstreamer.py fetch --dest "$RUNNER_TEMP/gstreamer"
+          wait "$crates"
+          echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
+      - name: Build macOS executable
+        env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          JELLOCAL_VERSION: ${{ needs.metadata.outputs.version }}
+          JELLOCAL_REPOSITORY: ${{ github.repository }}
+        run: |
+          export PKG_CONFIG_PATH="$GSTREAMER_ROOT/lib/pkgconfig"
+          # Use Cargo directly so only this job's target directory is read or written.
+          "$(rustup which cargo)" build --release --locked --target "${{ matrix.target }}" --target-dir target
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/jellocal
+          if-no-files-found: error
+          retention-days: 7
+      - *pack-deps
+      - *save-deps
+
+  macos:
+    needs: macos-build
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.6
+          cache: false
+          install_args: python
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-apple-darwin"
+          path: binaries
       - name: Fetch GStreamer
         run: |
           python3 scripts/gstreamer.py fetch --dest "$RUNNER_TEMP/gstreamer"
           echo "GSTREAMER_ROOT=$RUNNER_TEMP/gstreamer" >> "$GITHUB_ENV"
-      - name: Build universal app
-        env:
-          JELLOCAL_VERSION: ${{ needs.metadata.outputs.version }}
-          JELLOCAL_REPOSITORY: ${{ github.repository }}
-        run: bash scripts/bundle-macos.sh --universal
+      - name: Assemble universal app
+        run: bash scripts/bundle-macos.sh --prebuilt-universal binaries
       - name: Check the packaged GStreamer
         run: python3 scripts/gstreamer.py check --exe dist/Jellocal.app/Contents/MacOS/jellocal
+      - name: Verify the ad hoc signature and archive the test app
+        if: inputs.tag == ''
+        run: |
+          codesign --verify --deep --strict dist/Jellocal.app
+          ditto -c -k --keepParent dist/Jellocal.app dist/Jellocal-test-universal.zip
       - name: Sign, notarize, and create the DMG
+        if: inputs.tag != ''
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -221,7 +373,8 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [metadata, build, macos]
+    if: inputs.tag != ''
+    needs: [metadata, build, windows-check, macos]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -275,7 +428,7 @@ jobs:
   homebrew:
     needs: [metadata, publish]
     if: >-
-      !cancelled() && needs.metadata.result == 'success' && needs.metadata.outputs.nightly != 'true' &&
+      !cancelled() && inputs.tag != '' && needs.metadata.result == 'success' && needs.metadata.outputs.nightly != 'true' &&
       (needs.publish.result == 'success' || needs.metadata.outputs.state == 'published')
     permissions:
       contents: read

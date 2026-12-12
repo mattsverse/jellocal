@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """GStreamer for the macOS and Windows builds, from the official binaries (Python 3.11+).
 
-    gstreamer.py fetch --dest DIR
+    gstreamer.py fetch --dest DIR [--windows]
         Downloads this OS's GStreamer, checks it against the SHA-256 pinned below, and unpacks it
         into DIR (on Windows, installs it there). Build with PKG_CONFIG_PATH=DIR/lib/pkgconfig.
-    gstreamer.py bundle --root DIR --dest DEST [--binary EXE]...
+        With --windows on Linux, extract the MSVC installer with innex for cargo-xwin.
+    gstreamer.py bundle --root DIR --dest DEST [--binary EXE]... [--windows]
         Copies the plugins Jellocal plays with (PLUGINS), and every GStreamer library they and
         each EXE link to, from the GStreamer in DIR into DEST, laid out as GStreamer looks for
         them relative to its own library: plugins in lib/gstreamer-1.0, its plugin scanner in
@@ -57,6 +58,12 @@ DOWNLOADS = {
         ),
     ],
 }
+
+# Inno Setup mixes slashes and backslashes in its destination paths. Extract the MSVC import
+# libraries, pkg-config files, libass headers and runtime, skipping static archives and symbols.
+WINDOWS_FILES = (
+    r"^\{app\}[/\\](.*\.(dll|lib|pc)$|include[/\\]ass[/\\]|libexec[/\\].*\.exe$|share[/\\]licenses[/\\])"
+)
 
 # What the player needs (src/player/gst.rs), and what opens and decodes the formats the device
 # profile lists (src/player/formats.rs). Leaving a plugin out makes the server convert what it
@@ -144,6 +151,11 @@ def fetch(dest, system):
                         if (payload / part).is_dir():
                             subprocess.run(["ditto", payload / part, dest / part], check=True)
                 shutil.rmtree(expanded)
+        elif sys.platform != "win32":
+            # Inno Setup 6.7 is newer than Ubuntu's innoextract.
+            subprocess.run(
+                ["innex", files[0][0], "--extract", dest, "--filter", WINDOWS_FILES], check=True
+            )
         else:
             subprocess.run(
                 [files[0][0], "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", "/ALLUSERS",
@@ -329,13 +341,15 @@ def main():
     copy.add_argument("--root", type=Path, required=True)
     copy.add_argument("--dest", type=Path, required=True)
     copy.add_argument("--binary", action="append", default=[], help="Also copy what this links to")
+    for command in (get, copy):
+        command.add_argument("--windows", action="store_true", help="Target Windows from Linux")
     test = commands.add_parser("check", help="Check that a packaged app plays what it must")
     test.add_argument("--exe", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "fetch":
-        fetch(args.dest, this_os())
+        fetch(args.dest, "windows" if args.windows else this_os())
     elif args.command == "bundle":
-        bundle(args.root, args.dest, args.binary, this_os())
+        bundle(args.root, args.dest, args.binary, "windows" if args.windows else this_os())
     else:
         check(args.exe)
 
