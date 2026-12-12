@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.6.0](https://github.com/mattsverse/jellocal/compare/v0.5.0...v0.6.0) (2026-12-12)
+
+
+### Features
+
+* let users show HDR video at full brightness ([b16ddd1](https://github.com/mattsverse/jellocal/commit/b16ddd10c16c74048596e7217d5f0df6e21ee3b0))
+* play HDR as it is and show hardware-decoded frames without a copy ([55961f8](https://github.com/mattsverse/jellocal/commit/55961f83b4165c29c1a35723fe93504190722ae6))
+* play through GStreamer on macOS and Windows behind a feature ([2012500](https://github.com/mattsverse/jellocal/commit/201250057a659747748bd91913d2ad86c0cdd7d4))
+* **player:** render ASS subtitles with libass and keep one viewing across seeks ([40c7910](https://github.com/mattsverse/jellocal/commit/40c7910686e6963f74273ac61aa65864381f5268))
+* ship GStreamer with the macOS and Windows releases ([70edc3f](https://github.com/mattsverse/jellocal/commit/70edc3f43101c6e0ae4c7b23accaed290d954f7d))
+* tell the server exactly what the GStreamer plugins play ([1732015](https://github.com/mattsverse/jellocal/commit/1732015de2d0b015b57ecb2e9494df496207a47d))
+
+
+### Bug Fixes
+
+* convert music without a video decoder and keep 8-bit limits on downloads ([484131e](https://github.com/mattsverse/jellocal/commit/484131e6a93b66a87d81611653b00d53e04f1023))
+* convert only into formats the installed plugins play ([25dfe6a](https://github.com/mattsverse/jellocal/commit/25dfe6a2eb4d1b5d6041f2b6b487574553ee1924))
+* match retired file names without regard to case on Windows ([f93f579](https://github.com/mattsverse/jellocal/commit/f93f579e3bee99a3d15ff83f76bffd22507a61ad))
+* move the running exe aside on Windows instead of self-replace ([a4a75bc](https://github.com/mattsverse/jellocal/commit/a4a75bc8f36654d29a30375b51b1851c911f8211))
+* pack frames by their own strides and keep their colours right ([f6ec4e2](https://github.com/mattsverse/jellocal/commit/f6ec4e2b430174cdf6b99a0ed46141bdb30b61ab))
+* play Dolby Vision profile 7 from its HDR10 base layer ([38e544f](https://github.com/mattsverse/jellocal/commit/38e544f4871ba39c6511c5cf4f6de614bc4ba868))
+* **player:** keep streaming seeks on target and filter subtitle effects ([dd820ae](https://github.com/mattsverse/jellocal/commit/dd820ae6721228ae5159ea9df9bd88da53d8ecf2))
+* **player:** keep the subtitle box capped so long cues stay centred ([79839e5](https://github.com/mattsverse/jellocal/commit/79839e5a282ee8f0b0abdb088e1aa448ef20946e))
+* **player:** land exactly on a scrub let go while the stream loads ([1fe4cd5](https://github.com/mattsverse/jellocal/commit/1fe4cd5b7517287f867b10dde7b38fde373c33c5))
+* **player:** ship hlsdemux and count only it as HLS support ([c981af5](https://github.com/mattsverse/jellocal/commit/c981af50bf0e4f115c4c7057d8e7001c60f45ce4))
+* **player:** skip an hlsdemux turned off, and tighten the scrub test ([4248965](https://github.com/mattsverse/jellocal/commit/4248965ba3a56f9ed39265e6f8e63cc402384632))
+* **player:** stream conversions as HLS so they can be scrubbed ([25540e1](https://github.com/mattsverse/jellocal/commit/25540e110a9c6e845218ec3a111874a4f468b1e1))
+* **player:** wrap subtitles inside their box ([929855c](https://github.com/mattsverse/jellocal/commit/929855c77da21d79cb8a6a5d1179942639d673f9))
+* retire only the files the last Windows release listed ([eca59f2](https://github.com/mattsverse/jellocal/commit/eca59f2e22539378a59e9fbe26834a0d805104d3))
+* retire the last release's files before putting the new ones in ([b324ffe](https://github.com/mattsverse/jellocal/commit/b324ffe9a1cd5e741e426b041ac7b2118e9b8bb8))
+* **subtitles:** preserve native SSA styles in streams and downloads ([244d090](https://github.com/mattsverse/jellocal/commit/244d09010f64e9249cd9f6830487f8d4d4ca7732))
+* **website:** offer only published releases, and deploy main's site on release ([7520fcf](https://github.com/mattsverse/jellocal/commit/7520fcf97465171245f847594cf52f361c1bce0c))
+
 ## [0.5.0](https://github.com/mattsverse/jellocal/compare/v0.4.0...v0.5.0) (2026-12-06)
 
 
