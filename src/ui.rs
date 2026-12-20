@@ -2758,11 +2758,7 @@ fn collection_download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) 
         } else {
             format!("{downloaded} downloaded")
         };
-        controls = controls.child(
-            text(done_label)
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
+        controls = controls.child(text(done_label).font(type_::LABEL).color(t.text_secondary));
     }
     controls
 }
