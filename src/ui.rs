@@ -1786,8 +1786,16 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     }
     // A series, season, album or artist: a page about it, its list under its own heading.
     let item = s.best_item(parent);
+    let mut below = Vec::new();
+    if matches!(item.kind.as_str(), "Series" | "Season") {
+        below.push(
+            collection_download_control(s, &item, t, dark)
+                .key("actions")
+                .mt(6.0),
+        );
+    }
     let mut sections = vec![
-        item_header(s, &item, Vec::new(), t, scale),
+        item_header(s, &item, below, t, scale),
         col()
             .key("item/children")
             .gap(12.0)
@@ -2692,6 +2700,69 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
             (kit(dark), Placement::BottomStart),
             move |s: &mut App, index| s.set_download_audio(&it, index),
         ));
+    }
+    controls
+}
+
+fn collection_download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
+    let (downloaded, running) = s.collection_download_counts(item);
+    let mut controls = row().gap(8.0).items_center().flex_wrap();
+    let active_online = s.is_online() && s.is_active_server(item);
+    if active_online && !s.can_download() {
+        return text("Downloads are turned off for your account.")
+            .font(type_::LABEL)
+            .color(t.text_secondary);
+    }
+    if active_online {
+        if s.fetching_collection_downloads.contains(&item.id) {
+            controls = controls.child(waiting("Loading episodes…", t, dark));
+        } else {
+            let it = item.clone();
+            let label = if item.kind == "Season" {
+                "Download season"
+            } else {
+                "Download series"
+            };
+            controls = controls
+                .child(
+                    Button::new(label)
+                        .icon(&icons::DOWNLOAD)
+                        .on_press(move |s: &mut App| s.start_collection_download(&it))
+                        .build(kit(dark))
+                        .key("dl-collection-start"),
+                )
+                .child(quality_select(
+                    s,
+                    "dl-quality",
+                    Menu::DownloadQuality,
+                    kit(dark),
+                    SelectAppearance::Inline,
+                ));
+        }
+    }
+    if running > 0 {
+        let it = item.clone();
+        let cancel_label = if running == 1 {
+            "Cancel download".to_owned()
+        } else {
+            format!("Cancel downloads ({running})")
+        };
+        controls = controls.child(
+            button("dl-collection-cancel", &cancel_label, t, false, dark)
+                .on_press(move |s: &mut App| s.cancel_collection_download(&it)),
+        );
+    }
+    if downloaded > 0 {
+        let done_label = if downloaded == 1 {
+            "1 downloaded".to_owned()
+        } else {
+            format!("{downloaded} downloaded")
+        };
+        controls = controls.child(
+            text(done_label)
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
     }
     controls
 }

@@ -474,6 +474,8 @@ pub struct App {
     /// Downloads running (or failed and waiting for a retry). One keeps going when another
     /// server is switched to.
     pub jobs: BTreeMap<DownloadKey, Job>,
+    /// Series or season ids whose episode list is being fetched before queueing downloads.
+    pub fetching_collection_downloads: HashSet<String>,
     /// Cancelled downloads whose thread hasn't stopped yet (it may be waiting on the server).
     /// The same item can't start again until it has, as both would write one file.
     pub stopping: BTreeMap<DownloadKey, Arc<AtomicBool>>,
@@ -596,6 +598,7 @@ impl App {
             clock_minute: 0,
             downloads,
             jobs: BTreeMap::new(),
+            fetching_collection_downloads: HashSet::new(),
             stopping: BTreeMap::new(),
             playing: None,
             opening: None,
@@ -3315,6 +3318,137 @@ impl App {
         best_effort("saving the download", self.store.put_pending(&pending));
         self.downloads.pending.insert(key, pending.clone());
         self.spawn_download(client, pending);
+    }
+
+    /// Whether `episode` belongs to the given series or season.
+    pub fn belongs_to(episode: &BaseItem, collection: &BaseItem) -> bool {
+        if episode.kind != "Episode" {
+            return false;
+        }
+        match collection.kind.as_str() {
+            "Series" => episode.series_id.as_deref() == Some(collection.id.as_str()),
+            "Season" => {
+                episode.season_id.as_deref() == Some(collection.id.as_str())
+                    || (episode.series_id.is_some()
+                        && episode.series_id == collection.series_id
+                        && episode.parent_index_number.is_some()
+                        && episode.parent_index_number == collection.index_number)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `(downloaded_count, running_job_count)` for episodes of `collection` on its server.
+    pub fn collection_download_counts(&self, collection: &BaseItem) -> (usize, usize) {
+        let server_id = self.key_of(collection).server_id;
+        let downloaded = self
+            .downloads
+            .items
+            .iter()
+            .filter(|(k, r)| k.server_id == server_id && Self::belongs_to(&r.item, collection))
+            .count();
+        let running = self
+            .jobs
+            .iter()
+            .filter(|(k, j)| {
+                k.server_id == server_id && j.is_running() && Self::belongs_to(&j.item, collection)
+            })
+            .count();
+        (downloaded, running)
+    }
+
+    /// Fetches every episode of a series or season and queues all that aren't downloaded yet.
+    pub fn start_collection_download(&mut self, item: &BaseItem) {
+        if !matches!(item.kind.as_str(), "Series" | "Season") {
+            return;
+        }
+        if !self.is_active_server(item) {
+            self.toast = Some(format!(
+                "Switch to {} to download this.",
+                self.server_name(&item.server_id)
+            ));
+            return;
+        }
+        if let Some(why) = &self.downloads_error {
+            self.toast = Some(format!("Downloads are unavailable: {why}."));
+            return;
+        }
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            self.toast = Some("Connect to the server to download.".into());
+            return;
+        };
+        if !self.can_download() {
+            self.toast = Some("Downloads are turned off for your account.".into());
+            return;
+        }
+        if !self.fetching_collection_downloads.insert(item.id.clone()) {
+            return;
+        }
+        let collection = item.clone();
+        let collection_id = collection.id.clone();
+        let noun = if collection.kind == "Season" {
+            "season"
+        } else {
+            "series"
+        };
+        let handle = self.handle.clone();
+        let spawned = std::thread::Builder::new()
+            .name("download-list".into())
+            .spawn(move || {
+                let result = client.episodes_of(&collection);
+                handle.update(move |s, _| {
+                    s.fetching_collection_downloads.remove(&collection_id);
+                    match result {
+                        Ok(episodes) => {
+                            let server_id = s.key_of(&collection).server_id;
+                            let mut queued = 0usize;
+                            for mut ep in episodes {
+                                if ep.server_id.is_empty() {
+                                    ep.server_id.clone_from(&server_id);
+                                }
+                                let key = s.key_of(&ep);
+                                let already = s.downloads.get(&key).is_some()
+                                    || s.jobs.get(&key).is_some_and(Job::is_running)
+                                    || s.stopping.contains_key(&key);
+                                if !already {
+                                    s.start_download(&ep);
+                                    queued += 1;
+                                }
+                            }
+                            s.toast = Some(match queued {
+                                0 => format!(
+                                    "Everything in this {noun} is already downloaded or queued."
+                                ),
+                                1 => "Queued 1 episode for download.".to_owned(),
+                                n => format!("Queued {n} episodes for download."),
+                            });
+                        }
+                        Err(e) => {
+                            s.toast = Some(format!("Couldn't load episodes: {e}"));
+                        }
+                    }
+                });
+            });
+        if let Err(e) = spawned {
+            self.fetching_collection_downloads.remove(&item.id);
+            self.toast = Some(format!("Couldn't start the download: {e}"));
+        }
+    }
+
+    /// Cancels every running download that belongs to the given series or season.
+    pub fn cancel_collection_download(&mut self, collection: &BaseItem) {
+        let server_id = self.key_of(collection).server_id;
+        let keys: Vec<DownloadKey> = self
+            .jobs
+            .iter()
+            .filter(|(k, j)| {
+                k.server_id == server_id && j.is_running() && Self::belongs_to(&j.item, collection)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            self.cancel_download(&key);
+        }
     }
 
     /// Picks up the server in use's downloads that were going when the app last quit (or failed
