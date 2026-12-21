@@ -1127,7 +1127,7 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets, width: f32) -> E
             }),
         );
     }
-    let active = s.jobs.values().filter(|j| j.is_running()).count();
+    let active = s.jobs.values().filter(|j| j.is_running()).count() + s.download_queue.len();
     let dl_label = if active > 0 {
         format!("Downloads · {active} active")
     } else {
@@ -2658,6 +2658,10 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
             )
         };
     }
+    if s.download_queue.contains(&key) {
+        return button("dl-cancel", "Cancel download", t, false, dark)
+            .on_press(move |s: &mut App| s.cancel_download(&key));
+    }
     if !s.is_online() || !s.is_active_server(item) {
         return el();
     }
@@ -2842,7 +2846,57 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
             );
         }
     }
-    if s.downloads.items.is_empty() && s.jobs.is_empty() {
+    let queued: Vec<_> = s
+        .download_queue
+        .iter()
+        .filter(|k| !s.jobs.contains_key(*k))
+        .filter_map(|k| s.downloads.pending.get(k).map(|p| (k, p)))
+        .collect();
+    if !queued.is_empty() {
+        content = content.child(section("Waiting", t));
+        for (key, pending) in &queued {
+            let it = BaseItem {
+                server_id: key.server_id.clone(),
+                ..pending.item.clone()
+            };
+            content = content.child(
+                row()
+                    .key(format!("queued/{}", key.file_stem()))
+                    .w_full()
+                    .gap(16.0)
+                    .items_center()
+                    .child(poster(
+                        s,
+                        &pending.item,
+                        64.0,
+                        64.0 * poster_size(&pending.item).1 / poster_size(&pending.item).0,
+                        scale,
+                        t,
+                    ))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .child(
+                                text(pending.item.display_title())
+                                    .font(type_::TITLE)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .children(several_servers.then(|| {
+                                text(s.server_name(&key.server_id).to_owned())
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary)
+                                    .wrap_anywhere()
+                            }))
+                            .child(text("Waiting…").font(type_::LABEL).color(t.text_secondary)),
+                    )
+                    .child(download_control(s, &it, t, dark)),
+            );
+        }
+    }
+    if s.downloads.items.is_empty() && s.jobs.is_empty() && queued.is_empty() {
         content = content.child(
             col()
                 .gap(6.0)

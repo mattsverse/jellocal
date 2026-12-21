@@ -3342,7 +3342,7 @@ impl App {
     }
 
     fn running_download_count(&self) -> usize {
-        self.jobs.values().filter(|j| j.is_running()).count()
+        self.jobs.values().filter(|j| j.is_running()).count() + self.stopping.len()
     }
 
     fn drain_download_queue(&mut self) {
@@ -3932,18 +3932,21 @@ impl App {
     /// and won't come back on the next launch. A running one's thread stops in the background.
     pub fn cancel_download(&mut self, key: &DownloadKey) {
         self.download_queue.retain(|k| k != key);
+        let mut thread_running = false;
         if let Some(job) = self.jobs.remove(key) {
             job.cancel.store(true, Ordering::Relaxed);
             if job.is_running() {
                 // Its thread removes the partial file once it notices.
                 self.stopping.insert(key.clone(), job.cancel);
-            } else if let Some(p) = self.downloads.pending.get(key) {
-                // A failed download's thread is done: its partial file can go now.
-                remove_partials(&p.dir, key);
+                thread_running = true;
             }
         }
         // Cancelled for good: it won't come back on the next launch.
-        if self.downloads.pending.remove(key).is_some() {
+        if let Some(p) = self.downloads.pending.remove(key) {
+            if !thread_running && !self.stopping.contains_key(key) {
+                // No worker thread is running (failed or still queued): its partial file can go now.
+                remove_partials(&p.dir, key);
+            }
             best_effort("saving downloads", self.store.delete_pending(key));
         }
         self.drain_download_queue();
