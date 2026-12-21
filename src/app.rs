@@ -28,7 +28,7 @@ use crate::util::best_effort;
 use rune::{AppHandle, FileDialogOptions, ImageCache, TextEdit, Tx, Waker};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -43,6 +43,8 @@ const SEARCH_LIMIT: usize = 100;
 const SIMILAR_LIMIT: usize = 12;
 /// How many titles "Continue watching" shows.
 pub const RESUME_LIMIT: usize = 16;
+/// How many downloads run at the same time; the rest wait in `download_queue`.
+const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
@@ -476,6 +478,11 @@ pub struct App {
     pub jobs: BTreeMap<DownloadKey, Job>,
     /// Series or season ids whose episode list is being fetched before queueing downloads.
     pub fetching_collection_downloads: HashSet<String>,
+    /// Episode ids returned by Jellyfin for a series or season (so specials placed in a regular
+    /// season are counted and cancelled together with it).
+    pub collection_members: HashMap<DownloadKey, HashSet<String>>,
+    /// Downloads waiting for a free slot below `MAX_CONCURRENT_DOWNLOADS`.
+    pub download_queue: VecDeque<DownloadKey>,
     /// Cancelled downloads whose thread hasn't stopped yet (it may be waiting on the server).
     /// The same item can't start again until it has, as both would write one file.
     pub stopping: BTreeMap<DownloadKey, Arc<AtomicBool>>,
@@ -599,6 +606,8 @@ impl App {
             downloads,
             jobs: BTreeMap::new(),
             fetching_collection_downloads: HashSet::new(),
+            collection_members: HashMap::new(),
+            download_queue: VecDeque::new(),
             stopping: BTreeMap::new(),
             playing: None,
             opening: None,
@@ -3273,30 +3282,37 @@ impl App {
     // --- Downloads -----------------------------------------------------------------------------
 
     pub fn start_download(&mut self, item: &BaseItem) {
+        let _ = self.enqueue_download(item);
+    }
+
+    fn enqueue_download(&mut self, item: &BaseItem) -> bool {
         if !self.is_active_server(item) {
             self.toast = Some(format!(
                 "Switch to {} to download this.",
                 self.server_name(&item.server_id)
             ));
-            return;
+            return false;
         }
         if let Some(why) = &self.downloads_error {
             // Not knowing what's downloaded, a new download could overwrite one.
             self.toast = Some(format!("Downloads are unavailable: {why}."));
-            return;
+            return false;
         }
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
             self.toast = Some("Connect to the server to download.".into());
-            return;
+            return false;
         };
         let key = self.key_of(item);
-        if self.jobs.get(&key).is_some_and(Job::is_running) || self.downloads.get(&key).is_some() {
-            return;
+        if self.jobs.get(&key).is_some_and(Job::is_running)
+            || self.downloads.get(&key).is_some()
+            || self.download_queue.contains(&key)
+        {
+            return false;
         }
         if self.stopping.contains_key(&key) {
             self.toast =
                 Some("Still stopping the last download of this. Try again shortly.".into());
-            return;
+            return false;
         }
         // A retry picks up the saved request, so it keeps its quality and its `.part`.
         let pending = self
@@ -3316,8 +3332,42 @@ impl App {
                 }
             });
         best_effort("saving the download", self.store.put_pending(&pending));
-        self.downloads.pending.insert(key, pending.clone());
-        self.spawn_download(client, pending);
+        self.downloads.pending.insert(key.clone(), pending.clone());
+        if self.running_download_count() < MAX_CONCURRENT_DOWNLOADS {
+            self.spawn_download(client, pending);
+        } else {
+            self.download_queue.push_back(key);
+        }
+        true
+    }
+
+    fn running_download_count(&self) -> usize {
+        self.jobs.values().filter(|j| j.is_running()).count()
+    }
+
+    fn drain_download_queue(&mut self) {
+        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
+            return;
+        };
+        let active_server = self.active_server_id().to_owned();
+        while self.running_download_count() < MAX_CONCURRENT_DOWNLOADS {
+            let Some(key) = self.download_queue.pop_front() else {
+                break;
+            };
+            if self.downloads.get(&key).is_some()
+                || self.jobs.get(&key).is_some_and(Job::is_running)
+                || self.stopping.contains_key(&key)
+            {
+                continue;
+            }
+            let Some(pending) = self.downloads.pending.get(&key).cloned() else {
+                continue;
+            };
+            if pending.server_id != active_server {
+                continue;
+            }
+            self.spawn_download(client.clone(), pending);
+        }
     }
 
     /// Whether `episode` belongs to the given series or season.
@@ -3338,23 +3388,53 @@ impl App {
         }
     }
 
-    /// Returns `(downloaded_count, running_job_count)` for episodes of `collection` on its server.
+    fn collection_contains(&self, collection: &BaseItem, episode: &BaseItem) -> bool {
+        let collection_key = self.key_of(collection);
+        if self
+            .collection_members
+            .get(&collection_key)
+            .is_some_and(|ids| ids.contains(&episode.id))
+        {
+            return true;
+        }
+        Self::belongs_to(episode, collection)
+    }
+
+    /// Returns `(downloaded_count, active_or_queued_count)` for episodes of `collection` on its
+    /// server.
     pub fn collection_download_counts(&self, collection: &BaseItem) -> (usize, usize) {
         let server_id = self.key_of(collection).server_id;
         let downloaded = self
             .downloads
             .items
             .iter()
-            .filter(|(k, r)| k.server_id == server_id && Self::belongs_to(&r.item, collection))
+            .filter(|(k, r)| {
+                k.server_id == server_id && self.collection_contains(collection, &r.item)
+            })
             .count();
         let running = self
             .jobs
             .iter()
             .filter(|(k, j)| {
-                k.server_id == server_id && j.is_running() && Self::belongs_to(&j.item, collection)
+                k.server_id == server_id
+                    && j.is_running()
+                    && self.collection_contains(collection, &j.item)
             })
             .count();
-        (downloaded, running)
+        let queued = self
+            .download_queue
+            .iter()
+            .filter(|k| {
+                k.server_id == server_id
+                    && !self.jobs.get(*k).is_some_and(Job::is_running)
+                    && self
+                        .downloads
+                        .pending
+                        .get(*k)
+                        .is_some_and(|p| self.collection_contains(collection, &p.item))
+            })
+            .count();
+        (downloaded, running + queued)
     }
 
     /// Fetches every episode of a series or season and queues all that aren't downloaded yet.
@@ -3386,6 +3466,7 @@ impl App {
         }
         let collection = item.clone();
         let collection_id = collection.id.clone();
+        let generation = self.generation();
         let noun = if collection.kind == "Season" {
             "season"
         } else {
@@ -3398,20 +3479,35 @@ impl App {
                 let result = client.episodes_of(&collection);
                 handle.update(move |s, _| {
                     s.fetching_collection_downloads.remove(&collection_id);
+                    if s.generation() != generation || !s.is_active_server(&collection) {
+                        return;
+                    }
+                    if let Some(why) = &s.downloads_error {
+                        s.toast = Some(format!("Downloads are unavailable: {why}."));
+                        return;
+                    }
+                    if !s.is_online() {
+                        s.toast = Some("Connect to the server to download.".into());
+                        return;
+                    }
+                    if !s.can_download() {
+                        s.toast = Some("Downloads are turned off for your account.".into());
+                        return;
+                    }
                     match result {
                         Ok(episodes) => {
-                            let server_id = s.key_of(&collection).server_id;
+                            let collection_key = s.key_of(&collection);
+                            let server_id = collection_key.server_id.clone();
+                            s.collection_members.insert(
+                                collection_key,
+                                episodes.iter().map(|ep| ep.id.clone()).collect(),
+                            );
                             let mut queued = 0usize;
                             for mut ep in episodes {
                                 if ep.server_id.is_empty() {
                                     ep.server_id.clone_from(&server_id);
                                 }
-                                let key = s.key_of(&ep);
-                                let already = s.downloads.get(&key).is_some()
-                                    || s.jobs.get(&key).is_some_and(Job::is_running)
-                                    || s.stopping.contains_key(&key);
-                                if !already {
-                                    s.start_download(&ep);
+                                if s.enqueue_download(&ep) {
                                     queued += 1;
                                 }
                             }
@@ -3435,17 +3531,34 @@ impl App {
         }
     }
 
-    /// Cancels every running download that belongs to the given series or season.
+    /// Cancels every running or queued download that belongs to the given series or season.
     pub fn cancel_collection_download(&mut self, collection: &BaseItem) {
         let server_id = self.key_of(collection).server_id;
-        let keys: Vec<DownloadKey> = self
+        let mut keys: Vec<DownloadKey> = self
             .jobs
             .iter()
             .filter(|(k, j)| {
-                k.server_id == server_id && j.is_running() && Self::belongs_to(&j.item, collection)
+                k.server_id == server_id
+                    && j.is_running()
+                    && self.collection_contains(collection, &j.item)
             })
             .map(|(k, _)| k.clone())
             .collect();
+        for key in &self.download_queue {
+            if key.server_id == server_id
+                && self
+                    .downloads
+                    .pending
+                    .get(key)
+                    .is_some_and(|p| self.collection_contains(collection, &p.item))
+                && !keys.contains(key)
+            {
+                keys.push(key.clone());
+            }
+        }
+        // Remove all matching queued items before cancelling active jobs so draining the queue
+        // doesn't start another episode from the same collection only to cancel it right away.
+        self.download_queue.retain(|k| !keys.contains(k));
         for key in keys {
             self.cancel_download(&key);
         }
@@ -3473,7 +3586,11 @@ impl App {
                 self.downloads.pending.remove(&key);
                 best_effort("saving downloads", self.store.delete_pending(&key));
             } else if !self.jobs.contains_key(&key) && !self.stopping.contains_key(&key) {
-                self.spawn_download(client.clone(), p);
+                if self.running_download_count() < MAX_CONCURRENT_DOWNLOADS {
+                    self.spawn_download(client.clone(), p);
+                } else if !self.download_queue.contains(&key) {
+                    self.download_queue.push_back(key);
+                }
             }
         }
     }
@@ -3771,6 +3888,7 @@ impl App {
             let ended = !matches!(event, downloads::Event::Progress { .. });
             if ended && self.stopping.get(key).is_some_and(|s| Arc::ptr_eq(s, run)) {
                 self.stopping.remove(key);
+                self.drain_download_queue();
             }
             return;
         }
@@ -3784,6 +3902,7 @@ impl App {
             downloads::Event::Finished(record) => {
                 self.jobs.remove(key);
                 self.downloads.pending.remove(key);
+                self.download_queue.retain(|k| k != key);
                 let name = record.item.name.clone();
                 let saved = self.store.finish_download(&record);
                 self.downloads.items.insert(key.clone(), *record);
@@ -3791,16 +3910,20 @@ impl App {
                     Ok(()) => format!("“{name}” is available offline"),
                     Err(e) => format!("Downloaded, but the index couldn't be saved: {e}"),
                 });
+                self.drain_download_queue();
             }
             downloads::Event::Failed(e) => {
                 if let Some(job) = self.jobs.get_mut(key) {
                     job.error = Some(e);
                 }
+                self.drain_download_queue();
             }
             downloads::Event::Cancelled => {
                 self.jobs.remove(key);
                 self.downloads.pending.remove(key);
+                self.download_queue.retain(|k| k != key);
                 best_effort("saving downloads", self.store.delete_pending(key));
+                self.drain_download_queue();
             }
         }
     }
@@ -3808,6 +3931,7 @@ impl App {
     /// Stops a download, or clears a failed one, and forgets it: it goes from the list at once
     /// and won't come back on the next launch. A running one's thread stops in the background.
     pub fn cancel_download(&mut self, key: &DownloadKey) {
+        self.download_queue.retain(|k| k != key);
         if let Some(job) = self.jobs.remove(key) {
             job.cancel.store(true, Ordering::Relaxed);
             if job.is_running() {
@@ -3822,6 +3946,7 @@ impl App {
         if self.downloads.pending.remove(key).is_some() {
             best_effort("saving downloads", self.store.delete_pending(key));
         }
+        self.drain_download_queue();
     }
 
     pub fn delete_download(&mut self, key: &DownloadKey) {
