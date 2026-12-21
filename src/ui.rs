@@ -1127,7 +1127,11 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets, width: f32) -> E
             }),
         );
     }
-    let active = s.jobs.values().filter(|j| j.is_running()).count() + s.download_queue.len();
+    let active = s.jobs.values().filter(|j| j.is_running()).count()
+        + s.download_queue
+            .iter()
+            .filter(|k| !s.jobs.contains_key(*k))
+            .count();
     let dl_label = if active > 0 {
         format!("Downloads · {active} active")
     } else {

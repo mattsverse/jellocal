@@ -3587,6 +3587,7 @@ impl App {
                 best_effort("saving downloads", self.store.delete_pending(&key));
             } else if !self.jobs.contains_key(&key) && !self.stopping.contains_key(&key) {
                 if self.running_download_count() < MAX_CONCURRENT_DOWNLOADS {
+                    self.download_queue.retain(|k| k != &key);
                     self.spawn_download(client.clone(), p);
                 } else if !self.download_queue.contains(&key) {
                     self.download_queue.push_back(key);
