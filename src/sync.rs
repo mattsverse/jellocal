@@ -46,7 +46,8 @@ pub fn decide(local: &DownloadRecord, server: &UserItemData) -> Decision {
             Decision::Push
         };
     }
-    if !same && server_at > local.position_at {
+    // A tie goes to the server: its position was changed (cleared, say) without being played.
+    if !same && server_at >= local.position_at {
         return Decision::Adopt {
             position: server_position,
             played: server.played,
@@ -159,6 +160,15 @@ mod tests {
             older,
             Decision::Nothing,
             "an older server state doesn't overwrite"
+        );
+        assert_eq!(
+            decide(&local(100.0, T_SECS, false), &server(0.0, false, Some(T))),
+            Decision::Adopt {
+                position: 0.0,
+                played: false,
+                at: T_SECS
+            },
+            "cleared on another device, which keeps when it was last played"
         );
     }
 }
