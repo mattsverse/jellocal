@@ -82,6 +82,15 @@ pub enum Menu {
         id: String,
         point: rune::PointerPress,
     },
+    /// The context menu of one of Home's movie, episode or song cards.
+    Card {
+        /// The card's key, which gets focus back.
+        card: String,
+        item: Box<BaseItem>,
+        /// Whether it's a "Continue watching" card.
+        resume: bool,
+        point: rune::PointerPress,
+    },
     /// The player's chapters.
     Chapters,
     /// How a library is sorted.
@@ -1770,6 +1779,84 @@ impl App {
         )
     }
 
+    /// Whether `item` was last watched (or listened) to the end: as its download has it, which
+    /// is kept in step with the server, else as the server said.
+    pub fn is_watched(&self, item: &BaseItem) -> bool {
+        self.download_of(item)
+            .map_or_else(|| item.played(), |r| r.played)
+    }
+
+    /// Whether `item` can be marked watched now: on its server, or on its download, which tells
+    /// the server when it's next in reach.
+    pub fn can_mark(&self, item: &BaseItem) -> bool {
+        self.client_for(item).is_some() || self.download_of(item).is_some()
+    }
+
+    /// Marks `item` watched or not. Either way it starts over next time and leaves "Continue
+    /// watching": at once here, then on its server.
+    pub fn set_watched(&mut self, item: &BaseItem, played: bool) {
+        let at = store::now_secs();
+        let key = self.key_of(item);
+        let recorded = if let Some(rec) = self.downloads.items.get_mut(&key) {
+            rec.position = 0.0;
+            rec.played = played;
+            rec.position_at = at;
+            // Until the server has heard, below or at the next sync.
+            rec.pending_sync = true;
+            start_over(&mut rec.item, played);
+            self.save_download(&key);
+            true
+        } else {
+            false
+        };
+        if self.is_active_server(item) {
+            if let Some(d) = self.details.get_mut(&item.id) {
+                start_over(d, played);
+            }
+            if let Loadable::Ready(items) = &mut self.resume {
+                items.retain(|i| i.id != item.id);
+            }
+        }
+        let Some(client) = self.client_for(item) else {
+            return;
+        };
+        // A list asked for before this would bring the card back.
+        self.resume_asked += 1;
+        let handle = self.handle.clone();
+        let generation = self.generation();
+        let item = item.clone();
+        spawn("set-watched", move || {
+            let res = client.set_user_data(&item.id, 0.0, played, at);
+            handle.update(move |s, _| {
+                if res.is_ok()
+                    && let Some(rec) = s
+                        .downloads
+                        .items
+                        .get_mut(&key)
+                        // Unless it changed again meanwhile.
+                        .filter(|r| r.position_at == at && r.played == played)
+                {
+                    rec.pending_sync = false;
+                    s.save_download(&key);
+                }
+                if s.generation() != generation {
+                    return;
+                }
+                if let Err(e) = res {
+                    eprintln!("jellocal: couldn't mark {} watched or not: {e}", item.id);
+                    // A download keeps the change for the next sync; anything else goes back to
+                    // what the server says.
+                    if !recorded {
+                        s.toast = Some(format!("Couldn't update {}. {e}", item.name));
+                        s.details.remove(&item.id);
+                        s.load_detail(&item);
+                    }
+                }
+                s.refresh_played_listings();
+            });
+        });
+    }
+
     pub fn load_folder(&mut self, parent: &BaseItem) {
         let view = self.view_of(parent);
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
@@ -2511,7 +2598,7 @@ impl App {
 
     /// Whether `item` can start now: downloaded (and its drive plugged in), or the server is
     /// reachable to stream it.
-    fn can_play_now(&self, item: &BaseItem) -> bool {
+    pub fn can_play_now(&self, item: &BaseItem) -> bool {
         self.client_for(item).is_some()
             || self
                 .downloads
@@ -3705,6 +3792,13 @@ fn settle(asked: Speed, status: &Status, playing_at: Speed) -> Settled {
 /// time (so every twenty seconds of the media at 2×), or after a seek of that much.
 fn progress_due(time: f64, last_report: f64, speed: Speed) -> bool {
     (time - last_report).abs() >= PROGRESS_REPORT_SECS * f64::from(speed.factor())
+}
+
+/// Puts `item` back to its start, watched or not.
+fn start_over(item: &mut BaseItem, played: bool) {
+    let ud = item.user_data.get_or_insert_with(Default::default);
+    ud.playback_position_ticks = 0;
+    ud.played = played;
 }
 
 /// Whether `item`, a folder, opens to a page about it above its list (a series' seasons, an

@@ -920,6 +920,25 @@ fn next_episode_and_track() {
             .all(|i| i.id != last_of_season.id),
         "finished, it leaves Continue watching"
     );
+    // Left partway again, then marked unwatched, as Home's menu does.
+    client
+        .set_user_data(&last_of_season.id, 20.0, false, now)
+        .unwrap();
+    client
+        .set_user_data(&last_of_season.id, 0.0, false, now)
+        .unwrap();
+    let after = client
+        .user_data(std::slice::from_ref(&last_of_season.id))
+        .unwrap();
+    assert!(!after[0].played(), "marked unwatched");
+    assert!(
+        client
+            .resume(crate::app::RESUME_LIMIT)
+            .unwrap()
+            .iter()
+            .all(|i| i.id != last_of_season.id),
+        "at its start, it's out of Continue watching"
+    );
 
     let album = library(&client, "music")
         .into_iter()
