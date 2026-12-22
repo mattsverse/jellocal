@@ -1245,8 +1245,6 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
         _ => {}
     }
     if !s.downloads.items.is_empty() {
-        let mut recent: Vec<_> = s.downloads.items.values().collect();
-        recent.sort_by_key(|r| std::cmp::Reverse(r.completed_at));
         content = content
             .child(
                 row()
@@ -1261,14 +1259,236 @@ fn home(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                         },
                     )),
             )
-            .child(grid(
-                recent
-                    .into_iter()
-                    .take(12)
-                    .map(|r| card(s, &r.item, scale, t, dark)),
-            ));
+            .child(grid(recent_downloads(s).into_iter().map(|item| {
+                with_card_menu(card(s, item, scale, t, dark), s, item, false)
+            })));
     }
+    card_menu(s, dark);
     scroll_page(s, content)
+}
+
+/// Home's "Downloaded": the latest downloads.
+fn recent_downloads(s: &App) -> Vec<&BaseItem> {
+    let mut recent: Vec<_> = s.downloads.items.values().collect();
+    recent.sort_by_key(|r| std::cmp::Reverse(r.completed_at));
+    recent.into_iter().take(12).map(|r| &r.item).collect()
+}
+
+/// Opens `item`'s menu from its `card` on Home, by a right-click or the Menu key; `resume` for a
+/// "Continue watching" card.
+fn with_card_menu(card: El, s: &App, item: &BaseItem, resume: bool) -> El {
+    let key = if resume {
+        resume_key(s, item)
+    } else {
+        card_key(s, item)
+    };
+    let item = item.clone();
+    card.on_secondary_press(move |s: &mut App, point, _| {
+        s.menu = Some(Menu::Card {
+            card: key.clone(),
+            item: Box::new(item.clone()),
+            resume,
+            point,
+        });
+    })
+}
+
+/// The keys of Home's movie, episode and song cards, in order.
+fn item_cards(s: &App) -> Vec<String> {
+    let resume = s.continue_watching().unwrap_or_default();
+    resume
+        .iter()
+        .map(|i| resume_key(s, i))
+        .chain(recent_downloads(s).into_iter().map(|i| card_key(s, i)))
+        .collect()
+}
+
+/// A choice in the menu of Home's `card`: does `act`, and when that takes the card away, moves
+/// focus to the one after it (or before, for the last).
+fn card_action(
+    label: impl Into<String>,
+    key: &str,
+    card: &str,
+    act: impl Fn(&mut App) + 'static,
+) -> MenuItem {
+    let card = card.to_owned();
+    MenuItem::new(label)
+        .key(format!("card-menu/{key}"))
+        .on_select_tx(move |s: &mut App, tx| {
+            s.menu = None;
+            // Where to come back to, if this leaves Home.
+            s.nav.note_control(&card);
+            let before = item_cards(s);
+            act(s);
+            let after = item_cards(s);
+            if after.contains(&card) {
+                return;
+            }
+            let at = before.iter().position(|k| *k == card).unwrap_or(0);
+            let (earlier, later) = before.split_at(at);
+            if let Some(next) = later
+                .iter()
+                .chain(earlier.iter().rev())
+                .find(|k| after.contains(k))
+            {
+                tx.focus_when_shown(next.clone(), tx.focus_visible());
+            }
+        })
+}
+
+/// The open context menu of one of Home's movie, episode or song cards. Drawn apart from its
+/// card, which a refresh may take away while the menu is open.
+fn card_menu(s: &App, dark: bool) {
+    let Some(Menu::Card {
+        card,
+        item,
+        resume,
+        point,
+    }) = &s.menu
+    else {
+        return;
+    };
+    // As pressing each card would play or open it.
+    let item = if *resume {
+        (**item).clone()
+    } else {
+        s.best_item(item)
+    };
+    let mut menu = KitMenu::new("home/card-menu")
+        .label(item.display_title())
+        .at(point.x, point.y)
+        .focus_return(card.clone())
+        .open(true)
+        .on_close(|s: &mut App| s.menu = None);
+
+    if s.can_play_now(&item) {
+        let at = details::resume_position(&item, s.playable_download(&item));
+        let label = at.map_or_else(
+            || "Play".to_owned(),
+            |at| format!("Resume from {}", format_time(at)),
+        );
+        let it = item.clone();
+        menu = menu.item(card_action(label, "play", card, move |s| {
+            s.play_at(&it, at);
+        }));
+        if at.is_some() {
+            let it = item.clone();
+            menu = menu.item(card_action(
+                "Play from start",
+                "play-start",
+                card,
+                move |s| {
+                    s.play_at(&it, Some(0.0));
+                },
+            ));
+        }
+        menu = menu.separator();
+    }
+
+    let it = item.clone();
+    menu = menu.item(card_action("Go to details", "details", card, move |s| {
+        s.open(&it);
+    }));
+    if let Some(series) = series_of(&item).filter(|_| s.is_online() && s.is_active_server(&item)) {
+        menu = menu.item(card_action("Go to series", "series", card, move |s| {
+            s.open(&series);
+        }));
+    }
+
+    if s.can_mark(&item) {
+        let watched = s.is_watched(&item);
+        let label = match (item.is_audio(), watched) {
+            (false, false) => "Mark as watched",
+            (false, true) => "Mark as unwatched",
+            (true, false) => "Mark as played",
+            (true, true) => "Mark as unplayed",
+        };
+        let it = item.clone();
+        menu = menu
+            .separator()
+            .item(card_action(label, "watched", card, move |s| {
+                s.set_watched(&it, !watched);
+            }));
+        if *resume {
+            let it = item.clone();
+            menu = menu.item(
+                card_action("Remove from Continue watching", "forget", card, move |s| {
+                    s.set_watched(&it, watched);
+                })
+                .description("Clears your place on every device"),
+            );
+        }
+    }
+
+    let downloads = download_actions(s, &item, card);
+    if !downloads.is_empty() {
+        menu = menu.separator();
+        for action in downloads {
+            menu = menu.item(action);
+        }
+    }
+    with_layer(|layer| menu.build_overlay(kit(dark), layer));
+}
+
+/// The series `item`, an episode, is from: enough of it to open its page, which fetches the rest.
+fn series_of(item: &BaseItem) -> Option<BaseItem> {
+    let id = item.series_id.clone().filter(|_| item.kind == "Episode")?;
+    Some(BaseItem {
+        id,
+        server_id: item.server_id.clone(),
+        name: item.series_name.clone().unwrap_or_default(),
+        kind: "Series".to_owned(),
+        is_folder: true,
+        ..BaseItem::default()
+    })
+}
+
+/// What the menu of Home's `card` offers for `item`'s download, as its page does (see
+/// [`download_control`]).
+fn download_actions(s: &App, item: &BaseItem, card: &str) -> Vec<MenuItem> {
+    let key = s.key_of(item);
+    if s.downloads.get(&key).is_some() {
+        return vec![
+            card_action("Remove download", "dl-delete", card, move |s| {
+                s.delete_download(&key);
+            })
+            .danger(true),
+        ];
+    }
+    let it = item.clone();
+    if let Some(job) = s.jobs.get(&key) {
+        if job.is_running() {
+            return vec![card_action(
+                "Cancel download",
+                "dl-cancel",
+                card,
+                move |s| {
+                    s.cancel_download(&key);
+                },
+            )];
+        }
+        let mut actions = Vec::new();
+        if s.is_active_server(item) {
+            let key = key.clone();
+            actions.push(card_action("Retry download", "dl-retry", card, move |s| {
+                s.jobs.remove(&key);
+                s.start_download(&it);
+            }));
+        }
+        actions.push(card_action(
+            "Remove failed download",
+            "dl-discard",
+            card,
+            move |s| s.cancel_download(&key),
+        ));
+        return actions;
+    }
+    if !s.is_online() || !s.is_active_server(item) || !s.can_download() {
+        return Vec::new();
+    }
+    vec![card_action("Download", "dl-start", card, move |s| {
+        s.start_download(&it);
+    })]
 }
 
 /// The switch reveals hidden cards in their original places so they can be opened or restored.
@@ -1382,7 +1602,11 @@ fn continue_watching(s: &App, t: &Theme, dark: bool, scale: f32) -> Option<El> {
         None => return None,
         Some(items) if items.is_empty() => return None,
         Some(items) => nav::stop_at_ends(
-            strip(items.iter().map(|i| resume_card(s, i, scale, t, dark))),
+            strip(
+                items
+                    .iter()
+                    .map(|i| with_card_menu(resume_card(s, i, scale, t, dark), s, i, true)),
+            ),
             items.first().map(|i| resume_key(s, i)),
             items.last().map(|i| resume_key(s, i)),
         ),
@@ -3872,7 +4096,11 @@ mod tests {
     }
 
     fn visibility(rt: &mut Runtime<App>, card: &str, action: &str) {
-        let (x, y) = rt.find(card).expect("library card");
+        let key = card.to_owned();
+        rt.update(move |_, tx| tx.scroll_into_view(key));
+        rt.frame(0.0);
+        rt.settle_all();
+        let (x, y) = rt.find(card).expect("card");
         rt.secondary_down(x, y);
         rt.secondary_up(x, y);
         rt.frame(0.0);
@@ -3881,6 +4109,149 @@ mod tests {
         rt.click_by_role("menuitem", action);
         rt.settle_all();
         assert!(rt.state.menu.is_none(), "the context menu closes");
+    }
+
+    fn movie(id: &str, position: i64) -> BaseItem {
+        BaseItem {
+            id: id.into(),
+            server_id: "server".into(),
+            name: id.into(),
+            kind: "Movie".into(),
+            media_type: Some("Video".into()),
+            run_time_ticks: Some(6_000_000_000),
+            user_data: Some(crate::jellyfin::UserItemData {
+                playback_position_ticks: position,
+                ..Default::default()
+            }),
+            ..BaseItem::default()
+        }
+    }
+
+    /// Home online, its server answering nothing, with `ids` left a minute in.
+    fn watching(paths: Paths, ids: &[&str]) -> Runtime<App> {
+        let mut rt = home_with(paths, &["movies"]);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new("http://127.0.0.1:1".into(), "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.state.resume = Loadable::Ready(ids.iter().map(|id| movie(id, 600_000_000)).collect());
+        rt.frame(0.0);
+        rt.settle_all();
+        rt
+    }
+
+    fn download(rt: &mut Runtime<App>, id: &str, position: f64) -> crate::store::DownloadKey {
+        let rec = crate::store::DownloadRecord {
+            item: movie(id, (position * crate::jellyfin::TICKS_PER_SECOND) as i64),
+            server_id: "server".into(),
+            file: format!("{id}.mp4"),
+            size: 1,
+            image: None,
+            position,
+            completed_at: 1,
+            quality: Quality::Original,
+            dir: None,
+            played: false,
+            position_at: 1,
+            pending_sync: false,
+            audio: None,
+            subtitles: Vec::new(),
+            segments: Vec::new(),
+        };
+        let path = rec.path(&rt.state.paths);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+        rt.state.store.put_download(&rec).unwrap();
+        let key = rec.key();
+        rt.state.downloads.items.insert(key.clone(), rec);
+        rt.frame(0.0);
+        rt.settle_all();
+        key
+    }
+
+    #[test]
+    fn marking_a_started_film_watched_takes_it_off_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().to_owned(),
+        };
+        let mut rt = watching(paths, &["one", "two", "three"]);
+        visibility(&mut rt, "resume/server_two", "Mark as watched");
+        assert!(rt.find("resume/server_two").is_none(), "it leaves the row");
+        assert!(rt.find("resume/server_one").is_some(), "the others stay");
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("resume/server_three"),
+            "focus moves to the next card"
+        );
+        visibility(
+            &mut rt,
+            "resume/server_three",
+            "Remove from Continue watching",
+        );
+        assert!(rt.find("resume/server_three").is_none(), "removed");
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("resume/server_one"),
+            "from the last card, focus moves to the one before"
+        );
+    }
+
+    #[test]
+    fn a_download_is_marked_offline_and_left_to_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().to_owned(),
+        };
+        let mut rt = home_with(paths.clone(), &[]);
+        rt.state.connection = Connection::Offline("unplugged".into());
+        let key = download(&mut rt, "film", 60.0);
+        assert!(rt.find("resume/server_film").is_some(), "left partway");
+
+        visibility(&mut rt, "card/server_film", "Mark as watched");
+        assert!(rt.find("resume/server_film").is_none(), "finished");
+        let saved = rt.state.store.downloads(&paths).unwrap();
+        let rec = saved.get(&key).unwrap();
+        assert!(rec.played && rec.pending_sync, "saved for the next sync");
+        assert!(rec.position.abs() < f64::EPSILON, "starts over");
+
+        visibility(&mut rt, "card/server_film", "Mark as unwatched");
+        assert!(!rt.state.is_watched(&movie("film", 0)), "and back");
+        visibility(&mut rt, "card/server_film", "Remove download");
+        assert!(rt.find("card/server_film").is_none(), "removed");
+    }
+
+    #[test]
+    fn a_started_film_opens_its_page_from_its_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().to_owned(),
+        };
+        let mut rt = watching(paths, &["one"]);
+        // From the keyboard, as a controller's X does too.
+        rt.update(|_, tx| tx.focus("resume/server_one", true));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::ContextMenu,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.click_by_role("menuitem", "Go to details");
+        rt.settle_all();
+        assert!(
+            matches!(rt.state.page(), Page::Detail(item) if item.id == "one"),
+            "its page opens"
+        );
+        assert!(rt.state.menu.is_none(), "the menu closes");
+        rt.state.back();
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("resume/server_one"),
+            "back on the card it was opened from"
+        );
     }
 
     #[test]

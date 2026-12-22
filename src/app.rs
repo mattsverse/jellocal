@@ -30,8 +30,8 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 200;
@@ -80,6 +80,15 @@ pub enum Menu {
     /// A library card's context menu on Home.
     Library {
         id: String,
+        point: rune::PointerPress,
+    },
+    /// The context menu of one of Home's movie, episode or song cards.
+    Card {
+        /// The card's key, which gets focus back.
+        card: String,
+        item: Box<BaseItem>,
+        /// Whether it's a "Continue watching" card.
+        resume: bool,
         point: rune::PointerPress,
     },
     /// The player's chapters.
@@ -305,6 +314,28 @@ pub enum Onward {
     Leaving { finished: bool, resume: bool },
 }
 
+/// The marks (watched or not) being sent to a server for one item. Each is sent from a thread of
+/// its own, so a quick change of mind could reach the server before what it corrects.
+#[derive(Debug, Default)]
+struct Marks {
+    latest: AtomicU64,
+    sending: Mutex<()>,
+}
+
+impl Marks {
+    /// The turn of a new mark, which any before it give way to.
+    fn next(&self) -> u64 {
+        self.latest.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Sends the mark whose `turn` it is once none is on its way; `None` if a later one has been
+    /// made, which is then the one to send.
+    fn send<T>(&self, turn: u64, send: impl FnOnce() -> T) -> Option<T> {
+        let _sending = self.sending.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.latest.load(Ordering::SeqCst) == turn).then(send)
+    }
+}
+
 pub struct App {
     pub paths: Paths,
     /// The database every record is written through to.
@@ -355,6 +386,8 @@ pub struct App {
     /// How many "Continue watching" lists have been asked for: only the latest one's answer is
     /// kept, so a slow answer from before a watch syncs can't bring back what it changed.
     resume_asked: u64,
+    /// Items marked watched or not from here, so that the last mark made is the one that stays.
+    marks: HashMap<DownloadKey, Arc<Marks>>,
     pub folders: Folders,
     /// How each library of the server in use is sorted and filtered, by id, as read from or
     /// saved to the database.
@@ -485,6 +518,7 @@ impl App {
             home_libraries: session.as_ref().and_then(|s| store.home_libraries(s)),
             resume: Loadable::Loading,
             resume_asked: 0,
+            marks: HashMap::new(),
             folders: Folders::default(),
             views: HashMap::new(),
             filter_options: HashMap::new(),
@@ -1770,6 +1804,92 @@ impl App {
         )
     }
 
+    /// Whether `item` was last watched (or listened) to the end: as its download has it, which
+    /// is kept in step with the server, else as the server said.
+    pub fn is_watched(&self, item: &BaseItem) -> bool {
+        self.download_of(item)
+            .map_or_else(|| item.played(), |r| r.played)
+    }
+
+    /// Whether `item` can be marked watched now: on its server, or on its download, which tells
+    /// the server when it's next in reach.
+    pub fn can_mark(&self, item: &BaseItem) -> bool {
+        self.client_for(item).is_some() || self.download_of(item).is_some()
+    }
+
+    /// Marks `item` watched or not. Either way it starts over next time and leaves "Continue
+    /// watching": at once here, then on its server.
+    pub fn set_watched(&mut self, item: &BaseItem, played: bool) {
+        let at = store::now_secs();
+        // Only newly watched counts as played now: clearing progress mustn't move an old film to
+        // the top of what's sorted by date played.
+        let played_at = (played && !self.is_watched(item)).then_some(at);
+        let key = self.key_of(item);
+        let recorded = if let Some(rec) = self.downloads.items.get_mut(&key) {
+            rec.position = 0.0;
+            rec.played = played;
+            rec.position_at = at;
+            // Until the server has heard, below or at the next sync.
+            rec.pending_sync = true;
+            start_over(&mut rec.item, played);
+            self.save_download(&key);
+            true
+        } else {
+            false
+        };
+        if self.is_active_server(item) {
+            if let Some(d) = self.details.get_mut(&item.id) {
+                start_over(d, played);
+            }
+            if let Loadable::Ready(items) = &mut self.resume {
+                items.retain(|i| i.id != item.id);
+            }
+        }
+        let Some(client) = self.client_for(item) else {
+            return;
+        };
+        // A list asked for before this would bring the card back.
+        self.resume_asked += 1;
+        let handle = self.handle.clone();
+        let generation = self.generation();
+        let item = item.clone();
+        let marks = Arc::clone(self.marks.entry(key.clone()).or_default());
+        let turn = marks.next();
+        spawn("set-watched", move || {
+            let send = || client.set_user_data(&item.id, 0.0, played, played_at);
+            let Some(res) = marks.send(turn, send) else {
+                return;
+            };
+            handle.update(move |s, _| {
+                if res.is_ok()
+                    && let Some(rec) = s
+                        .downloads
+                        .items
+                        .get_mut(&key)
+                        // Unless it changed again meanwhile.
+                        .filter(|r| r.position_at == at && r.played == played)
+                {
+                    rec.pending_sync = false;
+                    s.save_download(&key);
+                }
+                if s.generation() != generation {
+                    return;
+                }
+                if let Err(e) = res {
+                    eprintln!("jellocal: couldn't mark {} watched or not: {e}", item.id);
+                    // A download keeps the change for the next sync; anything else goes back to
+                    // what the server says.
+                    if !recorded {
+                        s.toast = Some(format!("Couldn't update {}. {e}", item.name));
+                        s.details.remove(&item.id);
+                        s.load_detail(&item);
+                    }
+                }
+                s.refresh_played_listings();
+            });
+        });
+    }
+
     pub fn load_folder(&mut self, parent: &BaseItem) {
         let view = self.view_of(parent);
         let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
@@ -2511,7 +2631,7 @@ impl App {
 
     /// Whether `item` can start now: downloaded (and its drive plugged in), or the server is
     /// reachable to stream it.
-    fn can_play_now(&self, item: &BaseItem) -> bool {
+    pub fn can_play_now(&self, item: &BaseItem) -> bool {
         self.client_for(item).is_some()
             || self
                 .downloads
@@ -3707,6 +3827,13 @@ fn progress_due(time: f64, last_report: f64, speed: Speed) -> bool {
     (time - last_report).abs() >= PROGRESS_REPORT_SECS * f64::from(speed.factor())
 }
 
+/// Puts `item` back to its start, watched or not.
+fn start_over(item: &mut BaseItem, played: bool) {
+    let ud = item.user_data.get_or_insert_with(Default::default);
+    ud.playback_position_ticks = 0;
+    ud.played = played;
+}
+
 /// Whether `item`, a folder, opens to a page about it above its list (a series' seasons, an
 /// album's tracks), rather than to the list alone (a library, a plain folder).
 pub fn has_details_page(item: &BaseItem) -> bool {
@@ -3733,7 +3860,15 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settled, Speed, Status, progress_due, settle};
+    use super::{Marks, Settled, Speed, Status, progress_due, settle};
+
+    #[test]
+    fn a_mark_made_later_is_the_one_that_stays() {
+        let marks = Marks::default();
+        let (watched, unwatched) = (marks.next(), marks.next());
+        assert_eq!(marks.send(unwatched, || "sent"), Some("sent"));
+        assert_eq!(marks.send(watched, || "sent"), None, "not over the later");
+    }
 
     #[test]
     fn a_refused_seek_holds_the_picture_until_playback_resumes() {

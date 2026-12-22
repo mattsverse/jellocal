@@ -585,13 +585,14 @@ impl Client {
     }
 
     /// Sets where the user is in `item_id`, whether it's played, and when that happened (so a
-    /// position recorded offline keeps the time it was watched, not when it synced).
+    /// position recorded offline keeps the time it was watched, not when it synced). `None`
+    /// leaves when it was last played alone.
     pub fn set_user_data(
         &self,
         item_id: &str,
         position_secs: f64,
         played: bool,
-        at_unix: u64,
+        at_unix: impl Into<Option<u64>>,
     ) -> ApiResult<()> {
         let user = self.user_id()?;
         self.agent
@@ -601,7 +602,7 @@ impl Client {
             .send_json(json!({
                 "PlaybackPositionTicks": (position_secs.max(0.0) * TICKS_PER_SECOND) as i64,
                 "Played": played,
-                "LastPlayedDate": crate::util::rfc3339(at_unix),
+                "LastPlayedDate": at_unix.into().map(crate::util::rfc3339),
             }))?;
         Ok(())
     }

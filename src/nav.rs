@@ -142,6 +142,12 @@ impl Nav {
         self.note(tx.focused(), in_page);
     }
 
+    /// [`Nav::note_focus`] of the page's control `key`, when what has focus is a menu opened
+    /// from it.
+    pub fn note_control(&mut self, key: &str) {
+        self.note(Some(key), true);
+    }
+
     /// [`Nav::note_focus`] of `key`, inside the page's scroll view or not.
     fn note(&mut self, key: Option<&str>, in_page: bool) {
         let key = WITHIN

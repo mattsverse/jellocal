@@ -125,6 +125,15 @@ with the time it was watched (so Jellyfin shows when it happened, not when it sy
 server one, watched further on another device, becomes the download's resume point. Finishing it
 marks it played.
 
+### Quick actions on Home
+
+Right-click a film, episode or song under Continue watching or Downloaded for its menu: play or
+resume it, start it over, open its page or its series, mark it watched or unwatched, take it off
+Continue watching (which clears your place in it on every device), or download it and remove the
+download. The Menu key, Shift+F10 and X on a
+controller open the same menu on the focused card. A download marked while offline is synced
+the next time its server can be reached.
+
 ### Choosing libraries on Home
 
 Right-click a library on Home and choose **Hide from Home**. You can also focus the card
