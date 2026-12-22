@@ -1411,12 +1411,12 @@ fn card_menu(s: &App, dark: bool) {
             }));
         if *resume {
             let it = item.clone();
-            menu = menu.item(card_action(
-                "Remove from Continue watching",
-                "forget",
-                card,
-                move |s| s.set_watched(&it, watched),
-            ));
+            menu = menu.item(
+                card_action("Remove from Continue watching", "forget", card, move |s| {
+                    s.set_watched(&it, watched);
+                })
+                .description("Clears your place on every device"),
+            );
         }
     }
 

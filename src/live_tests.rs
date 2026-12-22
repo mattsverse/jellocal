@@ -925,12 +925,18 @@ fn next_episode_and_track() {
         .set_user_data(&last_of_season.id, 20.0, false, now)
         .unwrap();
     client
-        .set_user_data(&last_of_season.id, 0.0, false, now)
+        .set_user_data(&last_of_season.id, 0.0, false, None)
         .unwrap();
     let after = client
         .user_data(std::slice::from_ref(&last_of_season.id))
         .unwrap();
     assert!(!after[0].played(), "marked unwatched");
+    let last_played = after[0]
+        .user_data
+        .as_ref()
+        .and_then(|u| u.last_played_date.as_deref())
+        .and_then(crate::util::parse_rfc3339);
+    assert_eq!(last_played, Some(now), "and still last played when it was");
     assert!(
         client
             .resume(crate::app::RESUME_LIMIT)

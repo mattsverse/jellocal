@@ -30,8 +30,8 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 200;
@@ -314,6 +314,28 @@ pub enum Onward {
     Leaving { finished: bool, resume: bool },
 }
 
+/// The marks (watched or not) being sent to a server for one item. Each is sent from a thread of
+/// its own, so a quick change of mind could reach the server before what it corrects.
+#[derive(Debug, Default)]
+struct Marks {
+    latest: AtomicU64,
+    sending: Mutex<()>,
+}
+
+impl Marks {
+    /// The turn of a new mark, which any before it give way to.
+    fn next(&self) -> u64 {
+        self.latest.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Sends the mark whose `turn` it is once none is on its way; `None` if a later one has been
+    /// made, which is then the one to send.
+    fn send<T>(&self, turn: u64, send: impl FnOnce() -> T) -> Option<T> {
+        let _sending = self.sending.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.latest.load(Ordering::SeqCst) == turn).then(send)
+    }
+}
+
 pub struct App {
     pub paths: Paths,
     /// The database every record is written through to.
@@ -364,6 +386,8 @@ pub struct App {
     /// How many "Continue watching" lists have been asked for: only the latest one's answer is
     /// kept, so a slow answer from before a watch syncs can't bring back what it changed.
     resume_asked: u64,
+    /// Items marked watched or not from here, so that the last mark made is the one that stays.
+    marks: HashMap<DownloadKey, Arc<Marks>>,
     pub folders: Folders,
     /// How each library of the server in use is sorted and filtered, by id, as read from or
     /// saved to the database.
@@ -494,6 +518,7 @@ impl App {
             home_libraries: session.as_ref().and_then(|s| store.home_libraries(s)),
             resume: Loadable::Loading,
             resume_asked: 0,
+            marks: HashMap::new(),
             folders: Folders::default(),
             views: HashMap::new(),
             filter_options: HashMap::new(),
@@ -1796,6 +1821,9 @@ impl App {
     /// watching": at once here, then on its server.
     pub fn set_watched(&mut self, item: &BaseItem, played: bool) {
         let at = store::now_secs();
+        // Only newly watched counts as played now: clearing progress mustn't move an old film to
+        // the top of what's sorted by date played.
+        let played_at = (played && !self.is_watched(item)).then_some(at);
         let key = self.key_of(item);
         let recorded = if let Some(rec) = self.downloads.items.get_mut(&key) {
             rec.position = 0.0;
@@ -1825,8 +1853,13 @@ impl App {
         let handle = self.handle.clone();
         let generation = self.generation();
         let item = item.clone();
+        let marks = Arc::clone(self.marks.entry(key.clone()).or_default());
+        let turn = marks.next();
         spawn("set-watched", move || {
-            let res = client.set_user_data(&item.id, 0.0, played, at);
+            let send = || client.set_user_data(&item.id, 0.0, played, played_at);
+            let Some(res) = marks.send(turn, send) else {
+                return;
+            };
             handle.update(move |s, _| {
                 if res.is_ok()
                     && let Some(rec) = s
@@ -3827,7 +3860,15 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settled, Speed, Status, progress_due, settle};
+    use super::{Marks, Settled, Speed, Status, progress_due, settle};
+
+    #[test]
+    fn a_mark_made_later_is_the_one_that_stays() {
+        let marks = Marks::default();
+        let (watched, unwatched) = (marks.next(), marks.next());
+        assert_eq!(marks.send(unwatched, || "sent"), Some("sent"));
+        assert_eq!(marks.send(watched, || "sent"), None, "not over the later");
+    }
 
     #[test]
     fn a_refused_seek_holds_the_picture_until_playback_resumes() {
