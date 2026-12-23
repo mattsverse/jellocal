@@ -87,7 +87,7 @@
  "code": {
   "note": "Lines without tests; packages from others, linked or run at build time, by target",
   "blood": {
-   "blood_lines": 12424,
+   "blood_lines": 12467,
    "c_and_objc_lines": 3914,
    "packages": 14
   },

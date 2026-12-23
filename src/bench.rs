@@ -18,10 +18,11 @@ use std::time::Duration;
 
 /// Fast enough to see a step finish within a frame; it stops once the scene is ready.
 const STEP: Duration = Duration::from_millis(4);
-/// One frame at 120 Hz, and how far each moves the page.
+/// One frame at 120 Hz.
 const FRAME: Duration = Duration::from_micros(8_333);
-const SCROLL_STEP: f64 = 24.0;
 const SCROLL_SECS: f64 = 5.0;
+/// Points a second: by the clock, so every build scrolls as far however often it's called.
+const SCROLL_SPEED: f64 = 2880.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scene {
@@ -37,7 +38,7 @@ enum Step {
     Connecting,
     Opened,
     Playing,
-    Scrolling { since: f64, at: f64, frames: u32 },
+    Scrolling { since: f64 },
     Done,
 }
 
@@ -74,14 +75,13 @@ impl Bench {
         };
         let next = match &mut self.step {
             Step::Done => return false,
-            Step::Scrolling { since, at, frames } => {
+            Step::Scrolling { since } => {
                 if now - *since >= SCROLL_SECS {
-                    mark(&format!("scrolled {frames}"));
+                    mark("scrolled");
                     Step::Done
                 } else {
-                    *at += SCROLL_STEP;
-                    *frames += 1;
-                    tx.scroll_to_instant_f64(nav::page_key(s.page()), 0.0, *at);
+                    let at = (now - *since) * SCROLL_SPEED;
+                    tx.scroll_to_instant_f64(nav::page_key(s.page()), 0.0, at);
                     tx.wake_after(FRAME);
                     // As a wheel does: the page moves without the view running again.
                     return false;
@@ -129,11 +129,7 @@ impl Bench {
                     }
                     Scene::Scroll => {
                         mark("ready");
-                        Step::Scrolling {
-                            since: now,
-                            at: 0.0,
-                            frames: 0,
-                        }
+                        Step::Scrolling { since: now }
                     }
                     _ => {
                         mark("ready");

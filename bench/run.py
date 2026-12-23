@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measures builds of the app side by side: launch, memory, CPU, frames.
+"""Measures builds of the app side by side: launch, memory, CPU.
 
     bench/run.py --out results.json --runs 5 rust=path/to/jellocal blood=path/to/other
 
@@ -78,7 +78,7 @@ def line_until(proc, sel, prefix, deadline, log):
             raise RuntimeError(f"it quit ({proc.wait()}):\n" + "".join(log[-15:]))
         log.append(line)
         if line.startswith(f"bench: {prefix}"):
-            return at, line.split()[1:]
+            return at
 
 
 def run(binary, scene, profile, gst, quick=False, patience=20):
@@ -92,13 +92,12 @@ def run(binary, scene, profile, gst, quick=False, patience=20):
     try:
         with selectors.DefaultSelector() as sel:
             sel.register(proc.stderr, selectors.EVENT_READ)
-            ready, _ = line_until(proc, sel, "ready", start + patience, log)
+            ready = line_until(proc, sel, "ready", start + patience, log)
             out = {"ready_ms": (ready - start) * 1000, "ready_cpu_s": sample(proc.pid)["cpu"]}
             time.sleep(settle)
             a = sample(proc.pid)
             if window is None:
-                _, words = line_until(proc, sel, "scrolled", time.perf_counter() + 20, log)
-                out["frames"] = int(words[1])
+                line_until(proc, sel, "scrolled", time.perf_counter() + 20, log)
             else:
                 time.sleep(window)
             b = sample(proc.pid)
@@ -107,9 +106,6 @@ def run(binary, scene, profile, gst, quick=False, patience=20):
         proc.wait()
     took = b["at"] - a["at"]
     out |= {"cpu_pct": 100 * (b["cpu"] - a["cpu"]) / took, "mem_mb": b["mem"], "peak_mb": b["peak"], "rss_mb": b["rss"]}
-    if "frames" in out:
-        out["fps"] = out["frames"] / took
-        out["cpu_ms_per_frame"] = 1000 * (b["cpu"] - a["cpu"]) / max(out["frames"], 1)
     if MAC:
         out["minstr_per_s"] = (b["instructions"] - a["instructions"]) / took / 1e6
     return out

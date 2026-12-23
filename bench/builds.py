@@ -11,11 +11,13 @@ import argparse, json, os, pathlib, platform, resource, shutil, statistics, subp
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("kind", choices=["rust", "blood"])
 ap.add_argument("source", type=pathlib.Path)
-ap.add_argument("target", type=pathlib.Path)
+ap.add_argument("target", type=pathlib.Path, help="where builds go, in a folder of their own (jellocal-KIND)")
 ap.add_argument("--clean", action="store_true")
 ap.add_argument("--dev", action="store_true", help="unoptimized, as while working on it")
 ap.add_argument("--runs", type=int, default=3)
 a = ap.parse_args()
+# --clean empties it, and TARGET may have other things in it.
+a.target = a.target / f"jellocal-{a.kind}"
 env = {k: v for k, v in os.environ.items() if k == "CARGO_HOME" or not k.startswith(("RUSTC_W", "CARGO_"))}
 KB = 1 if platform.system() == "Linux" else 1024
 if a.kind == "rust":
