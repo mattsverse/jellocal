@@ -87,14 +87,18 @@ priv fn fetch_item(a: Account, req: DownloadRequest, cancelled: () -> bool, prog
     let file = jstore.media_file_in(req.dir, key, from.ext)
     let target = Target { part: "$file.part", name: "${jstore.file_stem(key)}.${jstore.sanitize(from.ext)}", ext: from.ext.clone(), file }
     std.sys.Fs.make_dir_all(req.dir) catch { e => fail Stop.Failed("Couldn't use the downloads folder ${req.dir}: $e") }
-    let size = fetch_media(a, from, target.part, cancelled, progress)?
+    let size = fetch_media(a, from, target.part, target.file, cancelled, progress)?
     finish(a, req, target, size, Pick { source, kept, audio })?
 }
 
-/// Downloads `from` into `part`, resuming what's there of an original file. Returns its size.
-priv fn fetch_media(a: Account, from: DownloadSource, part: str, cancelled: () -> bool, progress: (u64, Option<u64>) -> ()) -> u64
+/// Downloads `from` into `part`, resuming what's there of an original file, which will be `file`.
+/// Returns its size.
+priv fn fetch_media(a: Account, from: DownloadSource, part: str, file: str, cancelled: () -> bool, progress: (u64, Option<u64>) -> ()) -> u64
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let converted = from.size is .None
+    // Whole and renamed, but the app quit before that was written down: asked for again from its end,
+    // the server says whether that's all of it.
+    if !converted && !jstore.is_file(part) && jstore.is_file(file) { let _ = try std.sys.Fs.rename(file, part) }
     let existing: u64 = if converted { 0 } else { size_of_file(part) }
     let (head, body) = open_from(a, from.url, existing) catch { e => fail Stop.Failed(e.message()) }
     if head.status == 416 && existing > 0 {
@@ -229,13 +233,13 @@ priv fn kept_streams(source: jf.Source, converted: bool, quality: jf.Quality, au
     kept
 }
 
-/// Turns a complete `.part` into the download: renames it, fixes it up, and fetches what goes with it.
+/// Turns a complete `.part` into the download: fixes it up, fetches what goes with it, and last renames
+/// it, so quitting meanwhile leaves something to go on with.
 priv fn finish(a: Account, req: DownloadRequest, target: Target, size: u64, move pick: Pick) -> jf.DownloadRecord
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
-    std.sys.Fs.rename(target.part, target.file) catch { e => fail Stop.Failed("$e") }
     // Apple's players show no picture for HEVC tagged `hev1`, which a remux from Matroska gives.
     if std.os.target() is .MacOs && target.ext is "mp4" | "m4v" | "mov" {
-        tag_hevc_for_apple(target.file) catch { e => note("tagging HEVC for Apple failed: $e") }
+        tag_hevc_for_apple(target.part) catch { e => note("tagging HEVC for Apple failed: $e") }
     }
 
     // Its details as the server has them now, to keep with it: the download may have started before
@@ -259,6 +263,7 @@ priv fn finish(a: Account, req: DownloadRequest, target: Target, size: u64, move
     let played = item.played()
     let position_at: u64 = 0
     if item.user_data is .Some(u) && u.last_played_date is .Some(when) { position_at = jf.parse_rfc3339(when) ?? 0 }
+    std.sys.Fs.rename(target.part, target.file) catch { e => fail Stop.Failed("$e") }
     jf.DownloadRecord {
         item
         server_id: req.server_id.clone()

@@ -228,3 +228,26 @@ test "stray partials go and wanted ones stay" {
         assert left == ["s_done.mp4", "s_keep.mp4", "s_keep.mp4.part"]
     }
 }
+
+test "a download moved as the app quit is found where it went" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        let a = movie("s", "a")
+        a.subtitles = [jf.SubTrack { index: 2, label: "English", text: true, file: .Some("s_a.sub2.srt") }]
+        put(mut store, paths, a)?
+        write_atomic(std.path.join(paths.media_dir(), "s_a.sub2.srt"), "words")?
+        // Its folder was changed and its film moved, but not its subtitles, and nothing wrote that down.
+        let there = dir.join("there")?
+        store.save_settings(jf.Settings { download_dir: .Some(there.clone()), ..store.settings() })?
+        move_file(record_path(a, paths), std.path.join(there, a.file))?
+        for _i in 0..2 {
+            let index = store.downloads(paths)?
+            assert index.local_path(paths, record_key(a)) == Option<str>.Some(std.path.join(there, "s_a.mp4"))
+            assert is_file(std.path.join(there, "s_a.sub2.srt")) && !is_file(std.path.join(paths.media_dir(), "s_a.sub2.srt"))
+        }
+    }
+}

@@ -60,7 +60,7 @@ pub enum Job {
 /// Whether quitting waits for it.
 pub fn Job.must_be_done(j: Job) -> bool {
     match j {
-        .Turnover { stop: .Some(_), .. } | .Sync { .. } | .KeepToken { .. } | .DropToken { .. } => true
+        .Turnover { stop: .Some(_), .. } | .Sync { .. } | .MoveDownloads { .. } | .KeepToken { .. } | .DropToken { .. } => true
         _ => false
     }
 }

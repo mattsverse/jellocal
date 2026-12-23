@@ -144,6 +144,19 @@ test "a range past the end is the whole file, or a stale one" {
     }
 }
 
+test "a whole file whose record was never saved isn't downloaded again" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        seed_part(root, "srv_i1.mp4", "0123456789ab")?
+        let ran = run_against(root, [reply("200 OK", ORIGINAL), "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", reply("200 OK", DETAILS), reply("200 OK", NO_SEGMENTS)])?
+        assert ran.end is .Finished(rec) && rec.size == 12
+        assert ran.heard[1].contains("Range: bytes=12-") && read_media(root, "srv_i1.mp4") == "0123456789ab"
+        assert std.sys.Fs.list("$root/media")?.len() == 1
+    }
+}
+
 test "a dropped connection keeps what arrived" {
     provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("jnet")?

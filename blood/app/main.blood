@@ -376,7 +376,11 @@ priv fn leave(mut s: App, mut store: jstore.Store, asks: std.sync.Channel<Ask>, 
     let jobs = std.mem.take(mut s.outbox)
     for job in move jobs { queued.push(Ask { account: s.account.clone(), generation: s.generation, job: move job }) }
     let left: u64 = 0
-    for ask in move queued { if ask.job.must_be_done() && asks.try_send(move ask).is_ok() { left += 1 } }
+    for ask in move queued {
+        // `moving` says when a move is over.
+        let counted = !(ask.job is .MoveDownloads { .. })
+        if ask.job.must_be_done() && asks.try_send(move ask).is_ok() && counted { left += 1 }
+    }
     let until = std.sys.Clock.now() + LAST_WORDS_NS
     while left > 0 || (s.moving is .Some(_)) {
         let now = std.sys.Clock.now()

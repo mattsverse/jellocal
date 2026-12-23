@@ -467,6 +467,7 @@ pub fn Store.downloads(mut s: Store, paths: Paths) -> DownloadIndex needs { std.
         FROM downloads
         """, [])?
     let gone: Vec<jf.DownloadKey> = []
+    let target = paths.downloads_dir(s.settings())
     for i in 0..rows.len() {
         let rec = jf.DownloadRecord {
             server_id: rows.text(i, 0, "server id")?,
@@ -485,6 +486,7 @@ pub fn Store.downloads(mut s: Store, paths: Paths) -> DownloadIndex needs { std.
             position_at: rows.count(i, 13, "position time")?,
             pending_sync: rows.flag(i, 14, "sync mark")?,
         }
+        if find_moved(mut rec, paths, target) { s.put_download(rec)? }
         if unavailable(rec, paths) || is_file(record_path(rec, paths)) {
             index.put(move rec)
         } else {
