@@ -40,7 +40,8 @@ priv fn run_app() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, ui.W
     s.utc_offset = WakeSys.utc_offset()
     s.account.device_id = store.device_id() ?? "jellocal"
     s.account.device_name = std.sys.Env.var("HOSTNAME") ?? "Desktop"
-    s.downloads = store.downloads(paths) ?? jstore.DownloadIndex {}
+    let known = false
+    s.downloads = try { let d = store.downloads(paths)?; known = store.is_on_disk(); move d } catch { _ => jstore.DownloadIndex {} }
     s.keep_saved()
     see_disk(mut s)
     s.updater.repository = std.sys.Env.var("JELLOCAL_REPOSITORY") ?? ""
@@ -51,7 +52,8 @@ priv fn run_app() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, ui.W
     if std.sys.Env.var("JELLOCAL_LOOK") is .Some(look) { s.dark = look != "light" }
     reload_sessions(mut s, mut store)
     resume_session(mut s, mut store)
-    s.clean_partials()
+    // Without the real list of unfinished downloads, theirs would look like strays.
+    if known { s.clean_partials() }
     s.bench = Bench.named(std.sys.Env.var("JELLOCAL_BENCH") ?? "")
     let cancelled: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let fetches: std.sync.Channel<Fetch> = std.sync.Channel.unbounded<Fetch>()
@@ -122,8 +124,9 @@ priv fn run_app() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, ui.W
         hdr.hide()
         jsystem.clear_now_playing()
         r.close()
-        // Closing the queue ends each worker once it's done with the job it has.
-        s.stop()
+        leave(mut s, mut store, asks, answers)
+        // Nothing waits for the pictures and downloads under way: a download goes on at the next start.
+        std.sys.Process.exit(0)
         std.sync.Channel.close(asks)
         std.sync.Channel.close(fetches)
         Vec.drain_with(move crew) { move t => std.tasks.Task.join_ok(move t) }
@@ -358,6 +361,31 @@ priv fn forget_account(mut s: App, mut store: jstore.Store, id: str, tell: bool)
 priv fn hand_out(mut s: App, asks: std.sync.Channel<Ask>) {
     let jobs = std.mem.take(mut s.outbox)
     for job in move jobs { let _ = asks.try_send(Ask { account: s.account.clone(), generation: s.generation, job: move job }) }
+}
+
+/// How long quitting waits for the server and the secret store to hear the last of it.
+const LAST_WORDS_NS: u64 = 3_000_000_000
+
+/// Closes what's playing as the app quits, saves where it got to, and sees that what mustn't be lost is
+/// done: the server told, a token kept or dropped, downloads moved.
+priv fn leave(mut s: App, mut store: jstore.Store, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jplayer.Native } {
+    let queued: Vec<Ask> = []
+    let _ = asks.drain(mut queued)
+    s.stop()
+    keep(mut s, mut store)
+    let jobs = std.mem.take(mut s.outbox)
+    for job in move jobs { queued.push(Ask { account: s.account.clone(), generation: s.generation, job: move job }) }
+    let left: u64 = 0
+    for ask in move queued { if ask.job.must_be_done() && asks.try_send(move ask).is_ok() { left += 1 } }
+    let until = std.sys.Clock.now() + LAST_WORDS_NS
+    while left > 0 || (s.moving is .Some(_)) {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let answer = answers.recv_timeout(until - now) catch { _ => return }
+        if answer.done is .Stopped | .Synced(_) | .TokenKept { .. } | .TokenDropped(_) { left = if left > 0 { left - 1 } else { 0 } }
+        s.land(move answer)
+        keep(mut s, mut store)
+    }
 }
 
 /// Queues downloads, and tells their workers which to stop.

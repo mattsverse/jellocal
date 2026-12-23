@@ -12,10 +12,12 @@ pub struct Bench {
     pub scene: Scene = Scene.None
     pub step: Step = Step.Connecting
     pub since: u64 = 0
-    pub frames: u64 = 0
+    /// How far the scroll has come, in points.
+    pub at: f32 = 0.0
 }
 
-const SCROLL_STEP: f32 = 24.0
+/// Points a second: by the clock, so every build scrolls as far however often it's called.
+const SCROLL_SPEED: f32 = 2880.0
 const SCROLL_NS: u64 = 5_000_000_000
 
 pub fn Bench.named(name: str) -> Bench {
@@ -68,9 +70,10 @@ pub fn App.look(mut s: App, now: u64) -> Option<str> {
             return .Some("ready")
         }
         .Scrolling => {
-            if now - s.bench.since >= SCROLL_NS { s.bench.step = Step.Done; return .Some("scrolled ${s.bench.frames}") }
-            s.bench.frames += 1
-            let _ = s.list.scroll_by(SCROLL_STEP)
+            if now - s.bench.since >= SCROLL_NS { s.bench.step = Step.Done; return .Some("scrolled") }
+            let to = ((now - s.bench.since) / 1_000).to_f32() / 1_000_000.0 * SCROLL_SPEED
+            let _ = s.list.scroll_by(to - s.bench.at)
+            s.bench.at = to
         }
         .Playing => if s.playing is .Some(p) && p.is_running() && (p.frame is .Some(_)) { s.bench.step = Step.Done; return .Some("ready") }
         .Done => {}

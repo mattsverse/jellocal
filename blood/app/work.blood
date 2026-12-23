@@ -57,6 +57,14 @@ pub enum Job {
     Cues { id: str, source: str, track: jf.SubTrack, dir: str, file: Option<str>, fonts: Vec<i32>, key: jf.DownloadKey }
 }
 
+/// Whether quitting waits for it.
+pub fn Job.must_be_done(j: Job) -> bool {
+    match j {
+        .Turnover { stop: .Some(_), .. } | .Sync { .. } | .KeepToken { .. } | .DropToken { .. } => true
+        _ => false
+    }
+}
+
 /// What to stream, and how.
 pub struct StreamWish {
     pub item: jf.Item = jf.Item {}

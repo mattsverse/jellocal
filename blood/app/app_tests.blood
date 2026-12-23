@@ -221,3 +221,32 @@ test "what's pressed before the player's formats are known waits for them, and n
         assert g.s.play is .None && !g.s.outbox.is_empty() && g.s.formats.hls
     }
 }
+
+test "quitting keeps where a download got to, and hands on only what mustn't be lost" {
+    provide { std.sys.Host, jplayer.Native } {
+        let root = "/tmp/jellocal-leave-${jstore.now_secs()}"
+        let paths = jstore.Paths { root: root.clone() }
+        let store = jstore.Store.open(paths) catch { _ => { assert false; return } }
+        assert (try { std.sys.Fs.make_dir_all("$root/media")?; std.sys.write_text("$root/media/f1.mkv", "film")? }).is_ok()
+        let g = Rig.new()
+        g.s.paths = paths.clone()
+        assert (try { store.save_session(account("srv"))? }).is_ok()
+        g.s.put_record(saved_film(1, 42.0))
+        g.s.outbox.clear()
+        let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded<Ask>()
+        let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded<Answer>()
+        let account_ = g.s.account.clone()
+        for job in [Job.Libraries, Job.Turnover { stop: .Some(Stop { id: "f1", choice: jnet.StreamChoice {}, position: 42.0, watched_all: false }), start: .None }] {
+            let _ = asks.try_send(Ask { account: account_.clone(), generation: 0, job: job.clone() })
+        }
+        let _ = answers.try_send(Answer { generation: g.s.generation, done: Done.Stopped })
+        leave(mut g.s, mut store, asks, answers)
+        assert asks.len() == 1
+        let kept = store.downloads(paths) ?? jstore.DownloadIndex {}
+        assert kept.items.len() == 1 && kept.items[0].position == 42.0
+        store.close()
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move answers)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
