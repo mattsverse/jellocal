@@ -2169,7 +2169,7 @@ impl App {
     pub fn poster_path(&self, item: &BaseItem) -> Option<PathBuf> {
         if let Some(name) = self.download_of(item).and_then(|r| r.image.clone()) {
             let path = self.paths.images_dir().join(name);
-            if path.is_file() {
+            if self.artwork.is_here(&path) {
                 return Some(path);
             }
         }
