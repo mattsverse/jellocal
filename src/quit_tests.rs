@@ -311,7 +311,7 @@ fn quitting_as_items_follow_each_other_reports_each_in_order() {
         // Anything late would come now.
         std::thread::sleep(Duration::from_millis(300));
         let heard = lock(&heard).clone();
-        let reports: Vec<_> = heard
+        let mut reports: Vec<_> = heard
             .iter()
             .filter_map(|(request, _)| {
                 [STARTED, PROGRESS, STOPPED]
@@ -319,6 +319,12 @@ fn quitting_as_items_follow_each_other_reports_each_in_order() {
                     .find(|report| request.starts_with(report))
             })
             .collect();
+        // The seek's progress may get its turn before the next item, but only while its own plays.
+        assert!(
+            !reports.windows(2).any(|two| two == [STOPPED, PROGRESS]),
+            "no progress after a stop: {reports:?}"
+        );
+        reports.retain(|report| *report != PROGRESS);
         assert_eq!(reports, [STOPPED, STARTED, STOPPED, STARTED, STOPPED]);
     });
 }
