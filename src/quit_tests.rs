@@ -284,3 +284,29 @@ fn a_stuck_progress_report_leaves_time_for_the_stop() {
         assert_heard(&heard);
     });
 }
+
+#[test]
+fn quitting_as_one_item_follows_another_ends_on_a_stop() {
+    let (base, heard) = server(true);
+    while_playing(base, |rt, _| {
+        stick_progress(rt, &heard);
+        let item = rt.state.playing.as_ref().unwrap().item.clone();
+        lock(&heard).clear();
+        // Its start waits behind the stop of the one before, itself behind the progress.
+        rt.state.play_at(&item, Some(PLACE));
+        rt.request_quit(QuitReason::SessionEnd);
+        // Anything late would come now.
+        std::thread::sleep(Duration::from_millis(300));
+        let heard = lock(&heard).clone();
+        let reports: Vec<_> = heard
+            .iter()
+            .filter(|(request, _)| request.starts_with("POST /Sessions/Playing"))
+            .map(|(request, _)| request.starts_with(STOPPED))
+            .collect();
+        assert_eq!(
+            reports,
+            [true, true],
+            "both stops, no late start: {heard:?}"
+        );
+    });
+}

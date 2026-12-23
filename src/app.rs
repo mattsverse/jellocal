@@ -255,7 +255,7 @@ pub struct NowPlaying {
     /// `GStreamer`, a stream the server can't seek in), so it's kept for later items only once it
     /// plays at it (see [`settle`]).
     pub asked_speed: Option<Speed>,
-    /// Its progress and its stop, in order: progress landing late would undo the stop.
+    /// Its start, progress and stop, in order: one landing late would undo the stop.
     reports: Arc<Marks>,
     /// None while a replacement stream has yet to report its first confirmed position.
     last_report: Option<f64>,
@@ -440,7 +440,8 @@ pub struct App {
     pub playing: Option<NowPlaying>,
     /// What the server should hear before the app quits (see `on_quit`).
     quit_report: Option<Report>,
-    /// Disconnects once the last stop's report is through, for a quit right after it to wait.
+    /// Disconnects once the last stop's report (and the start of what followed) is through, for a
+    /// quit right after it to wait.
     last_stop: Option<Receiver<()>>,
     pub quitting: Quitting,
     /// A starting stream, so a second click doesn't open two.
@@ -2468,19 +2469,21 @@ impl App {
             .clone()
             .filter(|_| self.is_online())
             .zip(choice.clone());
+        let reports = Arc::<Marks>::default();
         if stopped.is_some() || started.is_some() {
             let id = item.id.clone();
+            let (reports, turn) = (Arc::clone(&reports), reports.next());
             // In order: the server forgets the session's item on a stop, so the stop of the one
             // before must land first.
-            spawn("report-start", move || {
+            self.spawn_stop("report-start", move || {
                 if let Some(stopped) = stopped {
                     stopped();
                 }
-                if let Some((client, choice)) = started {
-                    best_effort(
-                        "reporting playback start",
-                        client.report_start(&id, &choice, start),
-                    );
+                if let Some((client, choice)) = started
+                    && let Some(sent) =
+                        reports.send(turn, || client.report_start(&id, &choice, start))
+                {
+                    best_effort("reporting playback start", sent);
                 }
             });
         }
@@ -2496,7 +2499,7 @@ impl App {
             seek_started: None,
             seek_loading: false,
             asked_speed: None,
-            reports: Arc::default(),
+            reports,
             last_report: Some(start),
             last_time: start,
             last_status: None,
@@ -2892,29 +2895,40 @@ impl App {
 
     pub fn stop_playback(&mut self) {
         if let Some(report) = self.end_playback() {
-            let (sending, sent) = channel::<()>();
-            self.last_stop = Some(sent);
-            spawn("report-stop", move || {
-                report();
-                drop(sending);
-            });
+            self.spawn_stop("report-stop", report);
         }
+    }
+
+    /// Runs `report`, which quitting then waits for (see `last_stop`).
+    fn spawn_stop(&mut self, name: &str, report: impl FnOnce() + Send + 'static) {
+        let (sending, sent) = channel::<()>();
+        self.last_stop = Some(sent);
+        spawn(name, move || {
+            report();
+            drop(sending);
+        });
     }
 
     /// The app is quitting, whatever asked it to: saves where playback got to. The server hears
     /// from [`report_quit`](Self::report_quit), which Rune calls next, except when the system is
     /// ending the session: then this is all that runs, so it waits here.
     pub fn on_quit(&mut self) {
-        self.quit_report = self.end_playback().or_else(|| {
-            let sent = self.last_stop.take()?;
-            // Nothing to wait for once it's through.
-            (sent.try_recv() == Err(TryRecvError::Empty)).then(|| {
-                Box::new(move || {
-                    // Nothing comes; this ends when it disconnects.
-                    for () in sent {}
-                }) as Report
-            })
-        });
+        // An earlier stop still on its way goes first.
+        let earlier = self
+            .last_stop
+            .take()
+            .filter(|sent| sent.try_recv() == Err(TryRecvError::Empty));
+        let report = self.end_playback();
+        self.quit_report = match earlier {
+            None => report,
+            Some(earlier) => Some(Box::new(move || {
+                // Nothing comes; this ends when it disconnects.
+                for () in earlier {}
+                if let Some(report) = report {
+                    report();
+                }
+            })),
+        };
         if rune::session_ending()
             && let Some(report) = self.quit_report.take()
         {
