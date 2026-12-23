@@ -18,7 +18,8 @@ const PLACE: f64 = 5.0;
 /// The request lines and bodies a server was sent.
 type Heard = Arc<Mutex<Vec<(String, String)>>>;
 
-/// A server that takes every request and, when it `answers`, says there's nothing to say.
+/// A server that takes every request and, when it `answers`, says there's nothing to say, except
+/// to a progress report, which it leaves waiting.
 fn server(answers: bool) -> (String, Heard) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -48,6 +49,13 @@ fn server(answers: bool) -> (String, Heard) {
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             lock(&log).push((request, String::from_utf8(body).unwrap()));
+            if lock(&log).last().unwrap().0.contains("/Playing/Progress") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(10));
+                    drop(socket);
+                });
+                continue;
+            }
             write!(
                 socket,
                 "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
@@ -241,5 +249,22 @@ fn a_download_started_offline_tells_the_server_of_itself_alone() {
         let asked = |id: &str| heard.iter().any(|(request, _)| request.contains(id));
         assert!(asked("song"), "its own place in {heard:?}");
         assert!(!asked("other"), "no other's in {heard:?}");
+    });
+}
+
+#[test]
+fn a_stuck_progress_report_leaves_time_for_the_stop() {
+    let (base, heard) = server(true);
+    while_playing(base, |rt, _| {
+        // Far enough that progress is due.
+        rt.state.jump_to(PLACE + 11.0);
+        let since = Instant::now();
+        while !lock(&heard).iter().any(|(r, _)| r.contains("/Progress")) {
+            assert!(since.elapsed() < Duration::from_secs(10), "progress sent");
+            rt.frame(0.02);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        rt.request_quit(QuitReason::SessionEnd);
+        assert_heard(&heard);
     });
 }
