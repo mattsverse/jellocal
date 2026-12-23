@@ -224,7 +224,7 @@ impl Nav {
         }
         match &entry.focus {
             Some(focus) => {
-                tx.focus(focus.clone(), ring);
+                tx.focus_when_shown(focus.clone(), ring);
                 // Into view, in its row too (a strip that scrolls sideways, whose offset isn't
                 // kept). Rune reveals before it restores offsets, so the page's own offset,
                 // when restored, still wins.
@@ -647,11 +647,11 @@ mod tests {
                         .children(s.aside.then(|| button("aside"))),
                 )
         } else if page == &Page::Home {
-            row()
-                .w_full()
-                .flex_wrap()
-                .gap(10.0)
-                .children((0..40).map(|i| {
+            row().key("grid").w_full().gap(10.0).virtual_grid(
+                40,
+                (100.0, 100.0),
+                |_: &S, i| format!("card/{i}").into(),
+                |_: &S, i| {
                     el().key(format!("card/{i}"))
                         .size(100.0, 100.0)
                         .focusable(true)
@@ -661,7 +661,8 @@ mod tests {
                             s.opened += 1;
                             s.nav().push(Page::Downloads);
                         })
-                }))
+                },
+            )
         } else {
             col().child(button("other"))
         };
