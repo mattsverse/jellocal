@@ -1,0 +1,417 @@
+/// One player's pipeline: `playbin` decodes and plays the sound, and video frames arrive at an `appsink`
+/// as NV12 or 10-bit P010, the layouts decoders give, for frames.blood to turn into BGRA, the one Blood
+/// UI samples. A thread of its own listens to the bus and keeps the status current. Every new frame and
+/// status wakes the UI.
+///
+/// The functions marked `@c_fn` run on GStreamer's threads. None outlives its player: [[stop]] waits for
+/// them all.
+namespace jplayer
+
+// What a player's threads tell each other, in its flags.
+/// Its tracks are known and it can seek, from then on.
+priv const PREROLLED: u32 = 1
+priv const WANT_PLAYING: u32 = 2
+/// From the sink's flush until the first new picture.
+priv const WAITING: u32 = 4
+/// One of this pipeline's own, not a held picture.
+priv const HAS_FRAME: u32 = 8
+priv const KEEP_HDR: u32 = 16
+priv const STOP: u32 = 32
+// Set for good when it's made.
+priv const AUDIO_ONLY: u32 = 64
+priv const FULL_HDR: u32 = 128
+priv const IS_HLS: u32 = 256
+
+/// A player pinned: it can't go while this is used.
+@derive(Copy)
+priv struct Live { at: u64, pipe: Pipe }
+
+priv fn live_at(at: u64) -> Live needs { Native } {
+    let pipe = Pipe {}
+    Native.pipe(at, mut pipe)
+    Live { at, pipe }
+}
+
+priv fn is_set(l: Live, flag: u32) -> bool needs { Native } { Native.flags(l.at) & flag != 0 }
+
+priv fn Live.say(l: Live, status: u32, error: str) needs { Native } {
+    Native.say(l.at, status, error)
+    Native.wake()
+}
+
+/// Reads and changes the owed seeks with their lock held.
+priv fn owed<R>(l: Live, change: (mut Playback) -> R) -> R needs { Native } {
+    let p = Playback {}
+    Native.lock(l.at, mut p)
+    let r = change(mut p)
+    Native.unlock(l.at, p)
+    r
+}
+
+/// Seeks now. False when the pipeline refuses, as a stream the server can't seek in does.
+priv fn Live.seek_now(l: Live, seconds: f64, rate: f64, exact: bool) -> bool needs { Native } {
+    // A streaming Matroska demuxer can accept a seek even when its HTTP source can't read ranges. In that
+    // case the clock just continues from the old position.
+    let query = Native.new_seeking(FORMAT_TIME)
+    let seekable: i32 = 1
+    if Native.query(l.pipe.playbin, query) != 0 { Native.parse_seeking(query, 0, mut seekable, 0, 0) }
+    Native.unref_mini(query)
+    if seekable == 0 { return false }
+    // Flushing, and exact or to a keyframe.
+    let flags: u32 = if exact { 1 | 2 } else { 1 | 4 }
+    let at = (std.num.max(seconds, 0.0) * 1e9).to_i64()
+    Native.seek(l.pipe.playbin, rate, FORMAT_TIME, flags, 1, at, 0, -1) != 0
+}
+
+priv fn seek_in(l: Live, seconds: f64, exact: bool) needs { Native } {
+    if l.pipe.playbin == 0 { return }
+    owed(l) { mut p => seek_to(mut p, seconds, exact, { at, rate, exactly => l.seek_now(at, rate, exactly) }) }
+}
+
+/// False for a stream that can't be seeked in.
+priv fn set_rate(l: Live, rate: f64) -> bool needs { Native } {
+    owed(l) { mut p => play_at(mut p, rate, { last_seek => l.where_to_change_rate(last_seek) }, { at, rate, exactly => l.seek_now(at, rate, exactly) }) }
+}
+
+/// Straight after a seek the pipeline can't say where it is until that lands, and where it lands is where
+/// it is.
+priv fn Live.where_to_change_rate(l: Live, last_seek: f64) -> Option<f64> needs { Native } {
+    if Native.status(l.at) >= ENDED { return .None }
+    .Some(position_of(l) ?? last_seek)
+}
+
+/// The position, when the pipeline can say: not while a seek lands.
+priv fn position_of(l: Live) -> Option<f64> needs { Native } {
+    let playbin = l.pipe.playbin
+    if playbin == 0 { return .None }
+    // A flushing seek takes the pipeline back through PAUSED. Querying the audio clock during that
+    // transition can block or still give the old position. On macOS it can also block for half a second
+    // after PLAYING: wait for this pipeline's first picture.
+    let pending = STATE_VOID_PENDING
+    let _ = Native.get_state(playbin, 0, mut pending, 0)
+    if pending != STATE_VOID_PENDING { return .None }
+    if Native.flags(l.at) & (AUDIO_ONLY | HAS_FRAME) == 0 && int_of(playbin, c"n-video") > 0 { return .None }
+    let at: i64 = -1
+    if Native.query_position(playbin, FORMAT_TIME, mut at) == 0 || at < 0 { return .None }
+    .Some(at.to_f64() / 1e9)
+}
+
+/// Whichever of the UI and the bus thread takes the pending track applies it.
+priv fn apply_pending_audio(l: Live) needs { Native } {
+    let nth = Native.swap_audio(l.at, -1)
+    if nth >= 0 && nth < int_of(l.pipe.playbin, c"n-audio") { set_int(l.pipe.playbin, c"current-audio", nth) }
+}
+
+// ---- Building it ----
+
+/// A new player's memory, published as a handle. It has opened `source`, or says in its status why not.
+/// `flags` are those it starts with; `before` is a player whose picture it holds, or 0.
+priv fn open_player(source: Source, flags: u32, silent: bool, playback: Playback, before: u64) -> u64 needs { Native } {
+    let held = Native.pin(before, A_PLAYER)
+    let at = Native.player_new(held)
+    if at != 0 {
+        let all = flags
+        if flags & FULL_HDR != 0 && (held == 0 || Native.flags(held) & (FULL_HDR | KEEP_HDR) != FULL_HDR) { all |= KEEP_HDR }
+        let shown = RawFrame {}
+        if Native.latest(Native.surface(at), mut shown, 0) != 0 { all |= WAITING }
+        Native.raise(at, all)
+        owed(live_at(at)) { mut p => p = playback }
+    }
+    if held != 0 { Native.unpin(held) }
+    if at == 0 { return 0 }
+    if build(at, source, Native.flags(at), silent) is .Some(why) {
+        stop(at)
+        Native.say(at, FAILED, why)
+        Native.wake()
+    }
+    Native.publish(at, A_PLAYER, Native.player_destroy())
+}
+
+/// The URI playbin takes, or why there's none.
+priv fn uri_of(source: Source) -> Result<str, str> needs { Native } {
+    match source {
+        .Url(url) => .Ok(url.clone())
+        .File(path) => {
+            let error: u64 = 0
+            let uri = Native.file_uri(c_text(path), mut error)
+            if uri == 0 {
+                let (_, why) = take_error(error)
+                return .Err(if why == "" { CANT_OPEN } else { why })
+            }
+            // Paths come longer than the text of errors, so it's measured first.
+            let one: Vec<u8> = [0]
+            let len = Native.copy_text(mut one, uri, 1)
+            let bytes: Vec<u8> = Vec.filled(len + 1, 0)
+            let _ = Native.copy_text(mut bytes, uri, len + 1)
+            Native.free(uri)
+            .Ok(std.text.from_utf8_lossy(bytes.view_of()[0..len]))
+        }
+    }
+}
+
+priv const CANT_OPEN: str = "Couldn't open this media"
+
+/// Builds the pipeline and starts opening `source`. What to tell the user when it can't.
+priv fn build(at: u64, source: Source, flags: u32, silent: bool) -> Option<str> needs { Native } {
+    if start_gstreamer() is .Some(why) { return .Some("GStreamer isn't available: $why") }
+    let uri = match uri_of(source) { .Ok(uri) => uri.clone(), .Err(why) => return .Some(why.clone()) }
+    let pipe = Pipe { playbin: Native.make(c"playbin", 0) }
+    if pipe.playbin == 0 { return .Some("GStreamer's playbin is missing. Install the GStreamer base plugins.") }
+    let playbin = Native.ref_sink(pipe.playbin)
+    Native.set_pipe(at, pipe)
+    set_text(playbin, c"uri", uri)
+    // playbin's defaults without `text`: the app draws the chosen subtitles itself, so the file's own
+    // subtitle track mustn't be drawn into the picture as well.
+    Native.set_arg(playbin, c"flags", c"video+audio+soft-volume+deinterlace+soft-colorbalance")
+    let _ = Native.connect(playbin, c"element-setup", Native.element_setup(), at, 0, 0)
+    // Keeps the pitch when the speed changes: playbin alone would resample the sound, raising it at 2x and
+    // lowering it at 0.5x. `scaletempo` comes with the good plugins.
+    let tempo = Native.make(c"scaletempo", 0)
+    if tempo != 0 { set_object(playbin, c"audio-filter", tempo) }
+    if silent {
+        let sink = Native.make(c"fakesink", 0)
+        if sink != 0 {
+            Native.set_arg(sink, c"sync", c"true")
+            set_object(playbin, c"audio-sink", sink)
+        }
+    }
+    if flags & AUDIO_ONLY != 0 {
+        let sink = Native.make(c"fakesink", 0)
+        if sink != 0 { set_object(playbin, c"video-sink", sink) }
+    } else {
+        pipe.sink = Native.make(c"appsink", 0)
+        if pipe.sink == 0 { return .Some("GStreamer's appsink is missing. Install the GStreamer base plugins.") }
+        let _ = Native.ref_sink(pipe.sink)
+        Native.set_pipe(at, pipe)
+        take_only(pipe.sink, sink_caps(.None))
+        Native.set_arg(pipe.sink, c"max-buffers", c"2")
+        Native.set_arg(pipe.sink, c"drop", c"true")
+        let pad = Native.get_pad(pipe.sink, c"sink")
+        let _ = Native.add_probe(pad, PROBE_DOWNSTREAM | PROBE_FLUSH, Native.on_flush(), at, 0)
+        Native.unref(pad)
+        Native.set_sink_calls(pipe.sink, SinkCalls { preroll: Native.on_preroll(), sample: Native.on_sample() }, at, 0)
+        set_object(playbin, c"video-sink", pipe.sink)
+    }
+    pipe.bus = Native.get_bus(playbin)
+    Native.set_pipe(at, pipe)
+    // Preroll paused first so a resume position can be applied before any sound plays. What the bus hears
+    // before its thread starts waits in it.
+    if Native.set_state(playbin, STATE_PAUSED) == STATE_CHANGE_FAILURE {
+        let message = Native.pop_filtered(pipe.bus, 0, MESSAGE_ERROR)
+        if message == 0 { return .Some(CANT_OPEN) }
+        let error: u64 = 0
+        Native.parse_error(message, mut error, 0)
+        Native.unref_mini(message)
+        let (_, why) = take_error(error)
+        return .Some(if why == "" { CANT_OPEN } else { "$why${hint_for(why)}" })
+    }
+    pipe.thread = Native.start_thread(c"gst-bus", Native.bus_loop(), at, 0)
+    Native.set_pipe(at, pipe)
+    if pipe.thread == 0 { .Some(CANT_OPEN) } else { .None }
+}
+
+/// Stops the pipeline and lets go of it, for good. No thread is left to call back into the player.
+priv fn stop(at: u64) needs { Native } {
+    let pipe = live_at(at).pipe
+    Native.raise(at, STOP)
+    if pipe.playbin != 0 { let _ = Native.set_state(pipe.playbin, STATE_NULL) }
+    if pipe.thread != 0 {
+        // Going to NULL leaves the bus dropping messages, this one included.
+        Native.set_flushing(pipe.bus, 0)
+        let _ = Native.post(pipe.bus, Native.new_message(0, Native.new_structure(c"jl-stop")))
+        let _ = Native.join_thread(pipe.thread)
+        // The bus thread may have been starting it as we stopped it.
+        let _ = Native.set_state(pipe.playbin, STATE_NULL)
+        Native.set_flushing(pipe.bus, 1)
+    }
+    for object in [pipe.bus, pipe.playbin, pipe.sink] { if object != 0 { Native.unref(object) } }
+    Native.set_pipe(at, Pipe {})
+}
+
+/// The last to let go of a player calls this.
+@c_fn("jb_player_destroy")
+priv fn player_destroy(at: u64) {
+    provide { Native } {
+        stop(at)
+        Native.player_free(at)
+    }
+}
+
+// ---- The bus ----
+
+@c_fn("jb_bus_loop")
+priv fn bus_loop(at: u64) -> u64 {
+    provide { Native } {
+        let l = live_at(at)
+        // Woken for good by `stop`'s own message rather than by looking every so often.
+        while !is_set(l, STOP) {
+            let message = Native.pop_message(l.pipe.bus, FOREVER)
+            if message == 0 { continue }
+            if !is_set(l, STOP) { l.hear(message) }
+            Native.unref_mini(message)
+        }
+    }
+    0
+}
+
+priv fn Live.hear(l: Live, message: u64) needs { Native } {
+    let head = MessageHead {}
+    Native.message_head(message, mut head)
+    if head.kind == MESSAGE_EOS { l.say(ENDED, "") }
+    else if head.kind == MESSAGE_ERROR { l.hear_error(message) }
+    else if head.kind == MESSAGE_ASYNC_DONE { if !is_set(l, PREROLLED) { l.start() } }
+    else if head.kind == MESSAGE_STATE_CHANGED && head.source == l.pipe.playbin {
+        let now: i32 = 0
+        Native.parse_state(message, 0, mut now, 0)
+        if status_reaching(now, is_set(l, PREROLLED), Native.status(l.at)) is .Some(status) { l.say(status, "") }
+    }
+}
+
+priv fn Live.hear_error(l: Live, message: u64) needs { Native } {
+    let error: u64 = 0
+    Native.parse_error(message, mut error, 0)
+    let (raw, text) = take_error(error)
+    let why = if text == "" { "Playback failed" } else { text }
+    if is_set(l, PREROLLED) && raw.code == RESOURCE_ERROR_SEEK && raw.domain == Native.resource_errors() {
+        // Some servers give a length but ignore the range request that follows: the seek was accepted and
+        // its refusal arrives here.
+        owed(l) { mut p =>
+            p.refused_seek = p.last_seek
+            l.say(FAILED, why)
+        }
+    } else {
+        l.say(FAILED, "$why${hint_for(why)}")
+    }
+    let _ = Native.set_state(l.pipe.playbin, STATE_NULL)
+}
+
+/// Prerolled: applies what was asked for while it loaded, then plays if it's to.
+priv fn Live.start(l: Live) needs { Native } {
+    Native.raise(l.at, PREROLLED)
+    apply_pending_audio(l)
+    // A speed set while loading applies with the first seek, made even without a resume position. One the
+    // stream refuses plays at 1x, so the speed shown is the one heard.
+    let refused = owed(l) { mut p => finish_preroll(mut p, { at, rate, exactly => l.seek_now(at, rate, exactly) }) }
+    if refused { Native.wake() }
+    if is_set(l, WANT_PLAYING) { let _ = Native.set_state(l.pipe.playbin, STATE_PLAYING) } else { l.say(PAUSED, "") }
+}
+
+// ---- The elements playbin makes ----
+
+/// Every element playbin adds comes by here before it starts.
+@c_fn("jb_element_setup")
+priv fn element_setup(_playbin: u64, element: u64, at: u64) { provide { Native } { set_up(element, at) } }
+
+priv fn set_up(element: u64, at: u64) needs { Native } {
+    let factory = Native.get_factory(element)
+    if factory == 0 { return }
+    let flags = Native.flags(at)
+    if flags & IS_HLS != 0 && is_named(factory, c"tsdemux") {
+        // Jellyfin remuxes into MPEG-TS with a five-second mux delay. Using the transport clock (PCR) makes
+        // the sinks wait that long at startup and after each seek. Let tsdemux align the presentation
+        // timestamps with HLS.
+        Native.set_arg(element, c"ignore-pcr", c"true")
+    }
+    if flags & AUDIO_ONLY != 0 || Native.is_type(factory, DECODERS | VIDEO_ELEMENTS) == 0 { return }
+    let pad = Native.get_pad(element, c"sink")
+    if pad == 0 { return }
+    let _ = Native.add_probe(pad, PROBE_DOWNSTREAM, Native.on_coded_caps(), at, 0)
+    Native.unref(pad)
+}
+
+priv fn is_named(factory: u64, name: std.ffi.CStr) -> bool needs { Native } {
+    let own = Native.get_name(factory)
+    let same = Native.compare_text(own, name) == 0
+    Native.free(own)
+    same
+}
+
+/// Has the sink take only the format matching the depth of the video being decoded. A hardware decoder
+/// picks from its own list, NV12 first, whatever the stream: offered both, it would cut 10-bit HDR to 8
+/// bits. So the moment a video decoder learns what it's decoding, before it chooses its output, the sink
+/// is narrowed to P010 or NV12 (both when the stream doesn't say, as software decoders choose by depth
+/// themselves).
+@c_fn("jb_on_coded_caps")
+priv fn on_coded_caps(_pad: u64, info: u64, at: u64) -> i32 {
+    provide { Native } {
+        let event = Native.probe_event(info)
+        if event != 0 && Native.event_type(event) == EVENT_CAPS {
+            let coded: u64 = 0
+            Native.event_caps(event, mut coded)
+            take_only(live_at(at).pipe.sink, sink_caps(is_ten_bit(coded)))
+        }
+    }
+    PROBE_OK
+}
+
+/// Whether the coded video `caps` describe is deeper than 8 bits, as parsers say it; `.None` when they
+/// don't.
+priv fn is_ten_bit(caps: u64) -> Option<bool> needs { Native } {
+    if caps == 0 || Native.count_caps(caps) == 0 { return .None }
+    let first = Native.first_caps(caps, 0)
+    let bits: u32 = 0
+    if Native.get_uint(first, c"bit-depth-luma", mut bits) != 0 { return .Some(bits > 8) }
+    let profile = Native.get_text(first, c"profile")
+    if profile != 0 && Native.find_text(profile, -1, c"10") != 0 { .Some(true) } else { .None }
+}
+
+/// The caps the sink takes for video that deep, NUL and all.
+priv fn sink_caps(ten_bit: Option<bool>) -> [u8] {
+    match ten_bit {
+        .None => b"video/x-raw, format=(string){ NV12, P010_10LE }\0"
+        .Some(true) => b"video/x-raw, format=(string)P010_10LE\0"
+        .Some(false) => b"video/x-raw, format=(string)NV12\0"
+    }
+}
+
+priv fn take_only(sink: u64, caps: [u8]) needs { Native } {
+    let made = Native.new_caps(caps)
+    Native.set_sink_caps(sink, made)
+    Native.unref_mini(made)
+}
+
+// ---- Frames ----
+
+/// FLUSH_STOP is serialized with samples: a last frame already in flight when the user clicked can't clear
+/// the wait for the next segment.
+@c_fn("jb_on_flush")
+priv fn on_flush(_pad: u64, info: u64, at: u64) -> i32 {
+    provide { Native } {
+        let event = Native.probe_event(info)
+        if event != 0 && Native.event_type(event) == EVENT_FLUSH_STOP {
+            Native.raise(at, WAITING)
+            Native.wake()
+        }
+    }
+    PROBE_OK
+}
+
+/// Paused seeks only deliver a preroll. When playing, the same frame arrives as a regular sample, so it's
+/// left to that callback.
+@c_fn("jb_on_preroll")
+priv fn on_preroll(sink: u64, at: u64) -> i32 {
+    provide { Native } {
+        let flags = Native.flags(at)
+        if flags & WANT_PLAYING != 0 { return FLOW_OK }
+        // The first preroll before a queued seek is from the start of the file. Even while paused, wait for
+        // the seek's own.
+        if flags & PREROLLED == 0 && owed(live_at(at), { mut p => p.start >= 0.0 }) { return FLOW_OK }
+        show(at, Native.pull_preroll(sink))
+    }
+}
+
+@c_fn("jb_on_sample")
+priv fn on_sample(sink: u64, at: u64) -> i32 { provide { Native } { show(at, Native.pull_sample(sink)) } }
+
+priv fn show(at: u64, sample: u64) -> i32 needs { Native } {
+    if sample == 0 { return FLOW_EOS }
+    let raw = RawFrame {}
+    let made = picture_from(Native.converter(at), sample, Native.flags(at) & KEEP_HDR != 0, mut raw)
+    Native.unref_mini(sample)
+    if made == 0 { return FLOW_ERROR }
+    Native.show(Native.surface(at), made, raw)
+    Native.raise(at, HAS_FRAME)
+    Native.lower(at, WAITING)
+    Native.wake()
+    FLOW_OK
+}

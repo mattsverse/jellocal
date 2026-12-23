@@ -1,0 +1,175 @@
+/// Game controllers: each press becomes the key it stands for, so a controller goes wherever the
+/// keyboard does. The d-pad or left stick are the arrows (repeating while held), A is Return, B is
+/// Escape, X (or View) is the Menu key, Y is Search, Start is Space, and the bumpers are Shift+←
+/// and Shift+→ (chapters in the player). Pure: [[System.poll]] feeds it.
+namespace jsystem
+
+/// How long a direction is held before it repeats, then how often it does, in nanoseconds: about
+/// what a keyboard's key repeat does.
+priv const REPEAT_DELAY: u64 = 400_000_000
+priv const REPEAT_EVERY: u64 = 100_000_000
+
+/// How far the stick tips before it points somewhere, and how far back it comes before it stops,
+/// so a stick resting near the line doesn't flicker on and off.
+priv const STICK_ON: f64 = 0.6
+priv const STICK_OFF: f64 = 0.4
+
+/// The app's key a controller's button or direction stands for.
+@derive(Copy, Eq, Show)
+pub enum PadKey {
+    Up
+    Down
+    Left
+    Right
+    /// A.
+    Return
+    /// B.
+    Escape
+    /// X or View: the Menu key.
+    Menu
+    /// Y: what ⌘F or Ctrl+F does.
+    Search
+    /// Start.
+    Space
+    /// The left bumper: Shift+←. Paging (Page Up/Down) would scroll the page from under a focused
+    /// card that A could still press.
+    ShiftLeft
+    /// The right bumper: Shift+→.
+    ShiftRight
+}
+
+/// A button, by where it is: `South` is an Xbox controller's A, `West` its X.
+@derive(Copy, Eq, Show)
+priv enum Button { Up, Down, Left, Right, South, East, West, North, Start, Select, LeftBumper, RightBumper }
+
+@derive(Copy, Eq, Show)
+priv enum Axis { X, Y }
+
+/// What a controller did, as far as moving around the app goes.
+@derive(Copy)
+priv enum Input {
+    Press(Button)
+    Release(Button)
+    /// The left stick, from -1 to 1; up is positive.
+    Stick(Axis, f64)
+    /// A controller went away: whatever it held is let go.
+    Gone
+}
+
+@derive(Copy, Eq, Show)
+priv enum Dir { Up, Down, Left, Right }
+
+priv fn dir_key(dir: Dir) -> PadKey {
+    match dir {
+        .Up => .Up
+        .Down => .Down
+        .Left => .Left
+        .Right => .Right
+    }
+}
+
+priv fn dir_of(button: Button) -> Option<Dir> {
+    match button {
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        _ => .None
+    }
+}
+
+/// The key a (non-direction) button stands for.
+priv fn button_key(button: Button) -> Option<PadKey> {
+    match button {
+        .South => .Some(.Return)
+        .East => .Some(.Escape)
+        .West | .Select => .Some(.Menu)
+        .North => .Some(.Search)
+        .Start => .Some(.Space)
+        .LeftBumper => .Some(.ShiftLeft)
+        .RightBumper => .Some(.ShiftRight)
+        .Up | .Down | .Left | .Right => .None
+    }
+}
+
+/// The direction held, and when it next repeats.
+@derive(Copy)
+priv struct Held { dir: Dir, at: u64 }
+
+/// Turns a controller's input into keys, at `now` nanoseconds: a direction from the d-pad, else the
+/// stick, sends its arrow at once and again while held.
+priv struct Pad {
+    /// The d-pad directions held, in the order they were pressed: the last one counts.
+    dpad: Vec<Dir> = []
+    x: f64 = 0.0
+    y: f64 = 0.0
+    stick: Option<Dir> = .None
+    held: Option<Held> = .None
+}
+
+priv fn pad_input(mut pad: Pad, input: Input, now: u64) -> Option<PadKey> {
+    match input {
+        .Press(button) => {
+            let .Some(dir) = dir_of(button) else { return button_key(button) }
+            pad.dpad.retain { d => d != dir }
+            pad.dpad.push(dir)
+        }
+        .Release(button) => {
+            if dir_of(button) is .Some(dir) { pad.dpad.retain { d => d != dir } }
+        }
+        .Stick(axis, value) => {
+            if axis == .X { pad.x = value } else { pad.y = value }
+            pad.stick = stick_dir(pad.x, pad.y, pad.stick)
+        }
+        .Gone => {
+            pad = Pad {}
+            return .None
+        }
+    }
+    steer(mut pad, now)
+}
+
+/// The arrow for a direction that just started; a held one waits for [[pad_tick]].
+priv fn steer(mut pad: Pad, now: u64) -> Option<PadKey> {
+    let count = pad.dpad.len()
+    let wanted: Option<Dir> = if count > 0 { .Some(pad.dpad[count - 1]) } else { pad.stick }
+    let .Some(dir) = wanted else {
+        pad.held = .None
+        return .None
+    }
+    let going = if pad.held is .Some(held) { held.dir == dir } else { false }
+    if going { return .None }
+    pad.held = .Some(Held { dir, at: now + REPEAT_DELAY })
+    .Some(dir_key(dir))
+}
+
+/// The held direction's arrow again, once it's due.
+priv fn pad_tick(mut pad: Pad, now: u64) -> Option<PadKey> {
+    let .Some(held) = pad.held else { return .None }
+    if now < held.at { return .None }
+    pad.held = .Some(Held { dir: held.dir, at: now + REPEAT_EVERY })
+    .Some(dir_key(held.dir))
+}
+
+/// How far the stick tips towards `dir`.
+priv fn along(dir: Dir, x: f64, y: f64) -> f64 {
+    match dir {
+        .Up => y
+        .Down => 0.0 - y
+        .Left => 0.0 - x
+        .Right => x
+    }
+}
+
+/// Where the stick points, given where it pointed (`was`): it keeps pointing there until it comes
+/// back past [[STICK_OFF]]; otherwise its stronger axis, once past [[STICK_ON]].
+priv fn stick_dir(x: f64, y: f64, was: Option<Dir>) -> Option<Dir> {
+    if was is .Some(dir) && along(dir, x, y) >= STICK_OFF { return was }
+    let sideways = std.num.max(x, 0.0 - x) >= std.num.max(y, 0.0 - y)
+    let dir: Dir = if sideways {
+        if x > 0.0 { .Right } else { .Left }
+    } else {
+        if y > 0.0 { .Up } else { .Down }
+    }
+    if along(dir, x, y) >= STICK_ON { .Some(dir) } else { .None }
+}

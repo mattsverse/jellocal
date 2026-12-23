@@ -1,0 +1,10 @@
+/// Release versions, tracks and notes (../../src/updates): which release is newer than the running
+/// version, what changed since, and how this copy was installed. Pure rules over text and bytes; the
+/// app does the asking.
+///
+/// It can't download or install an update. A build from source never replaces itself with a release,
+/// in the Rust app either, and every Blood build is one.
+Package {
+    name: "jupdate"
+    deps: [Dep { name: "jf", source: .Path { path: "../jf" } }]
+}

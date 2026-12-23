@@ -1,0 +1,154 @@
+/// What the installed GStreamer plugins play, in Jellyfin's names: the containers its demuxers and
+/// parsers open and the codecs its decoders decode. The device profile lists exactly these, so a
+/// file needing a missing plugin is converted by the server instead of failing to play.
+///
+/// Each name is checked against the sink caps of the plugins in GStreamer's registry, so a hardware
+/// decoder (`vtdec`, VA-API, NVDEC) counts as much as `gst-libav`.
+namespace jplayer
+
+/// Containers, with the caps a demuxer or parser for them takes.
+priv const CONTAINERS: [(str, str); 27] = [
+    ("mkv", "video/x-matroska"),
+    ("mka", "audio/x-matroska"),
+    ("webm", "video/webm"),
+    ("mp4", "video/quicktime"),
+    ("m4v", "video/quicktime"),
+    ("mov", "video/quicktime"),
+    ("m4a", "video/quicktime"),
+    ("m4b", "video/quicktime"),
+    ("3gp", "video/quicktime"),
+    ("avi", "video/x-msvideo"),
+    ("ts", "video/mpegts"),
+    ("m2ts", "video/mpegts"),
+    ("mpegts", "video/mpegts"),
+    ("wmv", "video/x-ms-asf"),
+    ("asf", "video/x-ms-asf"),
+    ("wma", "video/x-ms-asf"),
+    ("flv", "video/x-flv"),
+    ("ogg", "application/ogg"),
+    ("ogv", "application/ogg"),
+    ("oga", "application/ogg"),
+    ("opus", "application/ogg"),
+    ("wav", "audio/x-wav"),
+    ("aiff", "audio/x-aiff"),
+    ("aif", "audio/x-aiff"),
+    ("mp3", "audio/mpeg, mpegversion=(int)1"),
+    ("aac", "audio/mpeg, mpegversion=(int)4"),
+    ("flac", "audio/x-flac"),
+]
+
+/// Video codecs, with the caps a decoder for them takes.
+priv const VIDEO: [(str, str); 12] = [
+    ("h264", "video/x-h264"),
+    ("hevc", "video/x-h265"),
+    ("av1", "video/x-av1"),
+    ("vp9", "video/x-vp9"),
+    ("vp8", "video/x-vp8"),
+    ("mpeg2video", "video/mpeg, mpegversion=(int)2, systemstream=(boolean)false"),
+    ("mpeg1video", "video/mpeg, mpegversion=(int)1, systemstream=(boolean)false"),
+    ("mpeg4", "video/mpeg, mpegversion=(int)4, systemstream=(boolean)false"),
+    ("vc1", "video/x-wmv, wmvversion=(int)3, format=(string)WVC1"),
+    ("wmv3", "video/x-wmv, wmvversion=(int)3, format=(string)WMV3"),
+    ("theora", "video/x-theora"),
+    ("mjpeg", "image/jpeg"),
+]
+
+/// Video codecs with a 10-bit variant some decoders refuse (`openh264dec` takes no High 10), with
+/// the caps of that variant. A codec whose decoders all refuse it is listed 8-bit only.
+priv const TEN_BIT_VIDEO: [(str, str); 3] = [
+    ("h264", "video/x-h264, profile=(string)high-10"),
+    ("hevc", "video/x-h265, profile=(string)main-10"),
+    ("vp9", "video/x-vp9, profile=(string)2"),
+]
+
+/// Audio codecs, with the caps a decoder for them takes.
+priv const AUDIO: [(str, str); 13] = [
+    ("aac", "audio/mpeg, mpegversion=(int)4"),
+    ("mp3", "audio/mpeg, mpegversion=(int)1, layer=(int)3"),
+    ("mp2", "audio/mpeg, mpegversion=(int)1, layer=(int)2"),
+    ("flac", "audio/x-flac"),
+    ("opus", "audio/x-opus"),
+    ("vorbis", "audio/x-vorbis"),
+    ("ac3", "audio/x-ac3"),
+    ("eac3", "audio/x-eac3"),
+    ("dts", "audio/x-dts"),
+    ("truehd", "audio/x-true-hd"),
+    ("alac", "audio/x-alac"),
+    ("wmav2", "audio/x-wma, wmaversion=(int)2"),
+    ("wmapro", "audio/x-wma, wmaversion=(int)3"),
+]
+
+/// PCM needs no decoder: demuxers give it as raw audio.
+priv const PCM: [str; 5] = ["pcm_s16le", "pcm_s24le", "pcm_s16be", "pcm_s24be", "pcm_f32le"]
+
+@derive(Eq)
+pub struct Formats {
+    pub containers: Vec<str> = []
+    pub video: Vec<str> = []
+    pub audio: Vec<str> = []
+    /// Of `video`, the codecs no installed decoder takes in 10 bits.
+    pub eight_bit_only: Vec<str> = []
+    /// Whether `hlsdemux` and an MPEG-TS demuxer are installed, to play (and seek in) the server's
+    /// conversions as HLS. Only the legacy `hlsdemux` counts: `hlsdemux2` takes the same streams but
+    /// needs `playbin3`, and the player is a `playbin`.
+    pub hls: bool = false
+}
+
+// GstElementFactoryListType's bits, and the direction of a pad that takes.
+priv const DECODERS: u64 = 1
+priv const DEMUXERS_AND_PARSERS: u64 = 96
+priv const VIDEO_ELEMENTS: u64 = 562_949_953_421_312
+priv const TAKES: i32 = 2
+/// The least rank `playbin` plugs in: one turned off with a rank of NONE isn't.
+priv const RANK_MARGINAL: u32 = 64
+
+/// What this machine's plugins play. Only PCM when GStreamer isn't available. It asks GStreamer's
+/// registry each time: keep the answer.
+pub fn installed() -> Formats needs { Native } {
+    if start_gstreamer() is .Some(why) {
+        Native.log("GStreamer isn't available, so nothing plays directly: $why")
+        return detect({ _ => false }, { _ => false }, false)
+    }
+    let openers = Native.factories(DEMUXERS_AND_PARSERS, RANK_MARGINAL)
+    let decoders = Native.factories(DECODERS, RANK_MARGINAL)
+    let found = detect({ caps => any_takes(openers, caps) }, { caps => any_takes(decoders, caps) }, has_hlsdemux())
+    Native.free_factories(openers)
+    Native.free_factories(decoders)
+    found
+}
+
+/// Whether one of `factories` has a sink for `caps`.
+priv fn any_takes(factories: u64, caps: str) -> bool needs { Native } {
+    let wanted = caps_of(caps)
+    if wanted == 0 { return false }
+    let taking = Native.taking(factories, wanted, TAKES, 0)
+    Native.unref_mini(wanted)
+    if taking == 0 { return false }
+    Native.free_factories(taking)
+    true
+}
+
+priv fn has_hlsdemux() -> bool needs { Native } {
+    let factory = Native.find_factory(c"hlsdemux")
+    if factory == 0 { return false }
+    let rank = Native.rank_of(factory)
+    Native.unref(factory)
+    rank >= RANK_MARGINAL
+}
+
+priv fn pick(table: [(str, str)], has: str -> bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in table { if has(row.1) { names.push(row.0.clone()) } }
+    names
+}
+
+/// The formats `opens` (a container's caps) and `decodes` (a codec's caps) say are installed, with
+/// `hlsdemux` there or not.
+priv fn detect(opens: str -> bool, decodes: str -> bool, hlsdemux: bool) -> Formats {
+    let audio = pick(AUDIO, decodes)
+    for name in PCM { audio.push(name.clone()) }
+    let video = pick(VIDEO, decodes)
+    let eight_bit_only: Vec<str> = []
+    for row in TEN_BIT_VIDEO { if video.contains(row.0) && !decodes(row.1) { eight_bit_only.push(row.0.clone()) } }
+    Formats { containers: pick(CONTAINERS, opens), video, audio, eight_bit_only, hls: hlsdemux && opens("video/mpegts") }
+}

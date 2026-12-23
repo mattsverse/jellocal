@@ -1,0 +1,581 @@
+/// Everything kept on disk: the servers signed in to, settings and downloads.
+///
+/// The records live in one SQLite database (`jellocal.db` in the data folder), the one the Rust
+/// app writes: the same migrations, applied in order when the app starts and counted in SQLite's
+/// `user_version`, and the same JSON in the columns that hold it. Access tokens belong in the OS
+/// credential store; `Session.token_fallback` is a column for where there isn't one.
+namespace jstore
+
+/// The database behind the app's records. Lives on the UI thread; every call is quick. Linear: a
+/// caller keeps it in a local beside the app's state, and gives it to `Store.close` at the end.
+pub linear struct Store {
+    priv db: bsqlite.Database
+    /// Whether it's the file on disk, not the in-memory fallback.
+    priv on_disk: bool
+}
+
+/// How long a call waits for another instance's write, as the Rust app's SQLite does.
+priv const BUSY_MS: i64 = 5000
+
+/// Opens (or creates) the database in `paths`, bringing its schema up to date.
+///
+/// bsqlite reads the whole file as it opens, checking its structure: of the 0.5 ms this takes with 50
+/// downloads (0.9 ms with 500), 0.2 ms (0.6 ms) is that check, and up to 0.9 MB of what it allocates.
+/// `open_rw_trusted` skips it, but would then write to a damaged file, so it isn't worth it.
+///
+/// On Windows bsqlite gives a database to one opener at a time: another copy of the app has it, when
+/// this fails with [`Error.is_in_use`].
+pub fn Store.open(paths: Paths) -> Store needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = paths.database()
+    try {
+        std.sys.Fs.make_dir_all(paths.root)?
+        // Only this user can read it: it can hold a token where there's no credential store.
+        restrict_to_owner(path)?
+    } catch { e => fail Error.File(e) }
+    let key = hash_key()?
+    let db = try { bsqlite.Database.open_rw_with_key(path, key)? } catch { e => fail Error.Database(e) }
+    let store = Store { db, on_disk: true }
+    errdefer Store.close(move store)
+    store.db.set_busy_timeout(std.time.millis(BUSY_MS))
+    // WAL: a crash mid-write never loses what was committed before it.
+    store.run_script("PRAGMA journal_mode=WAL")?
+    store.prepare()?
+    // The index SQLite keeps beside the log holds page numbers only, but SQLite restricts it too.
+    try { restrict_existing("$path-shm")? } catch { e => fail Error.File(e) }
+    move store
+}
+
+/// A database that lives only as long as the app: the fallback when the file can't be opened, and
+/// for tests.
+pub fn Store.in_memory() -> Store needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let db = try { bsqlite.Database.open_memory_rw()? } catch { e => fail Error.Database(e) }
+    let store = Store { db, on_disk: false }
+    errdefer Store.close(move store)
+    store.prepare()?
+    move store
+}
+
+/// Folds the log into the database, as SQLite's last connection does when it closes, and closes
+/// it. Whether the log could be folded in doesn't matter: it's read again the next time.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, on_disk } = move s
+    if on_disk { let _ = try db.exec("PRAGMA wal_checkpoint(TRUNCATE)") }
+    bsqlite.Database.close(move db)
+}
+
+/// Whether it's the database file, not the in-memory fallback for when that can't open.
+pub fn Store.is_on_disk(s: Store) -> bool { s.on_disk }
+
+priv const OWNER_ONLY: u32 = 384 // 0600
+
+/// Makes `path` (created empty if it isn't there), and the WAL beside it, readable and writable by
+/// its owner only. bsqlite would create the WAL readable by everyone, where SQLite copies the
+/// database's permissions; an empty one made here is used as it is.
+priv fn restrict_to_owner(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    restrict(path)?
+    restrict("$path-wal")?
+    // Left by a crash, it keeps the permissions it was made with.
+    restrict_existing("$path-shm")?
+}
+
+priv fn restrict_existing(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { restrict(path)? }
+}
+
+priv fn restrict(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, OWNER_ONLY)?
+    defer std.sys.close_quiet(move fd)
+    // Windows keeps a user's app data to that user already.
+    if !(std.os.target() is .Windows) { std.sys.set_file_mode(fd, OWNER_ONLY)? }
+}
+
+/// Seeds the engine's hash tables, whose keys come from servers.
+priv fn hash_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Error } {
+    try { std.crypto.SipKey.random()? } catch { std.os.Errno { .. } => fail Error.NoRandom }
+}
+
+priv fn Store.prepare(mut s: Store) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    s.run_script("PRAGMA foreign_keys=ON")?
+    s.migrate()?
+    if s.rows("SELECT 1 FROM app_state WHERE id = 1", [])?.is_empty() {
+        let id = try { std.Uuid.v4()? } catch { std.os.Errno { .. } => fail Error.NoRandom }
+        // OR IGNORE: another instance may just have done the same.
+        s.run("INSERT OR IGNORE INTO app_state (id, device_id) VALUES (1, ?1)", [text(id.text())])?
+    }
+}
+
+/// Applies the migrations the database hasn't had, all or none.
+priv fn Store.migrate(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    if s.schema_version()? == MIGRATIONS.len().to_i64() { return }
+    s.atomically { mut s =>
+        // Read again under the write lock: another instance may just have applied them.
+        let done = s.schema_version()?
+        for i in done.to_u64()..MIGRATIONS.len() { s.run_script(MIGRATIONS[i])? }
+        s.run_script("PRAGMA user_version=${MIGRATIONS.len()}")?
+    }?
+}
+
+priv fn Store.schema_version(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    // Prepared: bsqlite's `query` takes no pragmas.
+    let answer = Rows { set: try { s.db.returning("PRAGMA user_version")? } catch { e => fail Error.Database(e) } }
+    let version = answer.int(0, 0, "schema version")?
+    if version < 0 || version > MIGRATIONS.len().to_i64() { fail Error.TooNew { version } }
+    version
+}
+
+// --- Statements ------------------------------------------------------------------------------------
+
+/// Runs SQL of our own that takes no values.
+priv fn Store.run_script(mut s: Store, sql: str) needs { std.sys.Fs } fails { Error } {
+    let _ = try { s.db.exec(sql)? } catch { e => fail Error.Database(e) }
+}
+
+/// Runs one statement with `values` bound to its parameters.
+priv fn Store.run(mut s: Store, sql: str, values: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let _ = try { s.db.exec_params(sql, values)? } catch { e => fail Error.Database(e) }
+}
+
+/// What a query answers, with `values` bound to its parameters.
+priv fn Store.rows(mut s: Store, sql: str, values: [bsqlite.OwnedVal]) -> Rows needs { std.sys.Fs } fails { Error } {
+    Rows { set: try { s.db.query_params(sql, values)? } catch { e => fail Error.Database(e) } }
+}
+
+/// Runs `body` in one transaction, taking the write lock first so nothing another instance does can
+/// come between what it reads and what it writes. A failure undoes all of it.
+priv fn Store.atomically(mut s: Store, body: (mut Store) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+    s.run_script("BEGIN IMMEDIATE")?
+    let open = true
+    defer { if open { let _ = try s.db.exec("ROLLBACK") } }
+    body(mut s)?
+    s.run_script("COMMIT")?
+    open = false
+}
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(b) }
+
+priv fn opt_text(s: Option<str>) -> bsqlite.OwnedVal {
+    if s is .Some(v) { text(v) } else { bsqlite.OwnedVal.Null }
+}
+
+priv fn opt_int(n: Option<i32>) -> bsqlite.OwnedVal {
+    if n is .Some(v) { bsqlite.OwnedVal.Int(v.to_i64()) } else { bsqlite.OwnedVal.Null }
+}
+
+/// SQLite's integers are signed: a size or time past them can't be saved, rather than wrapping.
+priv fn count(n: u64, column: str) -> bsqlite.OwnedVal fails { Error } {
+    if n > std.i64.MAX.to_u64() { fail Error.Unreadable { column: column.clone() } }
+    bsqlite.OwnedVal.Int(n.to_i64())
+}
+
+/// A query's answer. Each reader names its column, for the error when it holds something else.
+priv struct Rows { set: bsqlite.RowSet }
+
+priv fn Rows.len(r: Rows) -> u64 { r.set.len() }
+priv fn Rows.is_empty(r: Rows) -> bool { r.set.is_empty() }
+
+priv fn Rows.text(r: Rows, row: u64, col: u64, name: str) -> str fails { Error } {
+    if r.set.cell(row, col) is .Some(v) && v.as_str() is .Some(s) { return s }
+    fail Error.Unreadable { column: name.clone() }
+}
+
+priv fn Rows.opt_text(r: Rows, row: u64, col: u64, name: str) -> Option<str> fails { Error } {
+    if r.is_null(row, col) { .None } else { .Some(r.text(row, col, name)?) }
+}
+
+priv fn Rows.is_null(r: Rows, row: u64, col: u64) -> bool {
+    if r.set.cell(row, col) is .Some(v) { v.is_null() } else { false }
+}
+
+priv fn Rows.int(r: Rows, row: u64, col: u64, name: str) -> i64 fails { Error } {
+    if r.set.cell(row, col) is .Some(v) && v.as_i64() is .Some(n) { return n }
+    fail Error.Unreadable { column: name.clone() }
+}
+
+priv fn Rows.count(r: Rows, row: u64, col: u64, name: str) -> u64 fails { Error } {
+    let n = r.int(row, col, name)?
+    if n < 0 { fail Error.Unreadable { column: name.clone() } }
+    n.to_u64()
+}
+
+priv fn Rows.opt_i32(r: Rows, row: u64, col: u64, name: str) -> Option<i32> fails { Error } {
+    if r.is_null(row, col) { return .None }
+    let n = r.int(row, col, name)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail Error.Unreadable { column: name.clone() } }
+    .Some(n.to_i32())
+}
+
+priv fn Rows.flag(r: Rows, row: u64, col: u64, name: str) -> bool fails { Error } { r.int(row, col, name)? != 0 }
+
+priv fn Rows.real(r: Rows, row: u64, col: u64, name: str) -> f64 fails { Error } {
+    if r.set.cell(row, col) is .Some(v) {
+        if v.as_f64() is .Some(x) { return x }
+        if v.as_i64() is .Some(n) { return n.to_f64() }
+    }
+    fail Error.Unreadable { column: name.clone() }
+}
+
+/// A column holding a value as JSON.
+priv fn Rows.json<T: std.Json>(r: Rows, row: u64, col: u64, name: str) -> T fails { Error } {
+    let raw = r.text(row, col, name)?
+    try { std.json.decode<T>(raw)? } catch { std.json.Bad { .. } => fail Error.Unreadable { column: name.clone() } }
+}
+
+/// A quality is saved as the bare name serde gives it (`720p-4`, not `"720p-4"`).
+priv fn Rows.quality(r: Rows, row: u64, col: u64) -> jf.Quality fails { Error } {
+    let raw = r.text(row, col, "quality")?
+    try { std.json.decode<jf.Quality>(std.json.encode(raw))? } catch {
+        std.json.Bad { .. } => fail Error.Unreadable { column: "quality" }
+    }
+}
+
+priv fn quality_text(q: jf.Quality) -> bsqlite.OwnedVal {
+    let json = std.json.encode(q)
+    text(json[1..json.len() - 1])
+}
+
+/// Seconds since 1970.
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+}
+
+// --- This install ----------------------------------------------------------------------------------
+
+/// This install's id, sent to every server.
+pub fn Store.device_id(mut s: Store) -> str needs { std.sys.Fs } fails { Error } {
+    s.rows("SELECT device_id FROM app_state WHERE id = 1", [])?.text(0, 0, "device id")?
+}
+
+/// The saved settings; the defaults when there are none or they can't be read.
+pub fn Store.settings(mut s: Store) -> jf.Settings needs { std.sys.Fs } {
+    let saved = try { s.rows("SELECT settings FROM app_state WHERE id = 1", [])?.text(0, 0, "settings")? }
+    let .Ok(json) = saved else { return jf.Settings {} }
+    decode_settings(json) ?? jf.Settings {}
+}
+
+pub fn Store.save_settings(mut s: Store, settings: jf.Settings) needs { std.sys.Fs } fails { Error } {
+    s.run("UPDATE app_state SET settings = ?1 WHERE id = 1", [text(encode_settings(settings))])?
+}
+
+// --- Libraries -------------------------------------------------------------------------------------
+
+/// The account's Home selection. Until the first hide all libraries are shown.
+pub fn Store.home_libraries(mut s: Store, session: jf.Session) -> Option<jf.HomeLibraries> needs { std.sys.Fs, std.sys.Stdio } {
+    match (try s.read_home_libraries(session)) {
+        .Ok(home) => home
+        .Err(e) => {
+            note_failure("reading the Home selection", e)
+            .None
+        }
+    }
+}
+
+priv fn Store.read_home_libraries(mut s: Store, session: jf.Session) -> Option<jf.HomeLibraries> needs { std.sys.Fs } fails { Error } {
+    let rows = s.rows("SELECT selection FROM home_libraries WHERE server_id = ?1 AND user_id = ?2",
+        [text(session.server_id), text(session.user_id)])?
+    if rows.is_empty() { return .None }
+    .Some(as_set_of_libraries(rows.json<jf.HomeLibraries>(0, 0, "Home selection")?))
+}
+
+/// Changes the account's Home selection to what `change` makes of the saved one, and answers it.
+/// Two instances' edits can't lose each other: it's read and written in one transaction.
+pub fn Store.update_home_libraries(
+    mut s: Store,
+    session: jf.Session,
+    change: (move Option<jf.HomeLibraries>) -> jf.HomeLibraries,
+) -> jf.HomeLibraries needs { std.sys.Fs } fails { Error } {
+    let home = jf.HomeLibraries {}
+    s.atomically { mut s =>
+        home = as_set_of_libraries(change(s.read_home_libraries(session)?))
+        s.run("INSERT OR REPLACE INTO home_libraries (server_id, user_id, selection) VALUES (?1, ?2, ?3)",
+            [text(session.server_id), text(session.user_id), text(std.json.encode(home))])?
+    }?
+    home
+}
+
+/// Sorted with no repeats, as the Rust app's set is.
+priv fn as_set_of_libraries(move home: jf.HomeLibraries) -> jf.HomeLibraries {
+    home.selected.sort()
+    home.selected.dedup()
+    home
+}
+
+/// How `library_id` on `server_id` was last sorted and filtered; `None` when it never was, or was
+/// saved in a shape this version can't read.
+pub fn Store.library_view(mut s: Store, server_id: str, library_id: str) -> Option<jf.ListView> needs { std.sys.Fs } fails { Error } {
+    let rows = s.rows("SELECT view FROM library_views WHERE server_id = ?1 AND library_id = ?2",
+        [text(server_id), text(library_id)])?
+    if rows.is_empty() { return .None }
+    (try std.json.decode<jf.ListView>(rows.text(0, 0, "view")?)).ok()
+}
+
+pub fn Store.save_library_view(mut s: Store, server_id: str, library_id: str, view_: jf.ListView) needs { std.sys.Fs } fails { Error } {
+    s.run("INSERT OR REPLACE INTO library_views (server_id, library_id, view) VALUES (?1, ?2, ?3)",
+        [text(server_id), text(library_id), text(std.json.encode(view_))])?
+}
+
+// --- Servers and sign-ins --------------------------------------------------------------------------
+
+/// Every signed-in account, the most recently used first.
+pub fn Store.sessions(mut s: Store) -> Vec<jf.Session> needs { std.sys.Fs } fails { Error } {
+    let rows = s.rows("""
+        SELECT s.id, s.url, s.name, a.user_id, a.user_name, a.can_download, a.token_fallback
+        FROM accounts a JOIN servers s ON s.id = a.server_id
+        ORDER BY a.last_used_at DESC, s.name
+        """, [])?
+    let out: Vec<jf.Session> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(jf.Session {
+            server_id: rows.text(i, 0, "server id")?,
+            server_url: rows.text(i, 1, "server address")?,
+            server_name: rows.text(i, 2, "server name")?,
+            user_id: rows.text(i, 3, "user id")?,
+            user_name: rows.text(i, 4, "user name")?,
+            can_download: rows.flag(i, 5, "download permission")?,
+            token_fallback: rows.opt_text(i, 6, "sign-in")?,
+        })
+    }
+    out
+}
+
+/// The account in use, if any, by its server's id.
+pub fn Store.active_server(mut s: Store) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = s.rows("SELECT active_server FROM app_state WHERE id = 1", [])?
+    if rows.is_empty() { return .None }
+    rows.opt_text(0, 0, "server in use")?
+}
+
+/// Saves a sign-in (a new one, or a server's details changing) and makes it the one in use.
+pub fn Store.save_session(mut s: Store, session: jf.Session) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let now = count(now_secs(), "time")?
+    s.atomically { mut s =>
+        s.run("""
+            INSERT INTO servers (id, url, name) VALUES (?1, ?2, ?3)
+            ON CONFLICT (id) DO UPDATE SET url = excluded.url, name = excluded.name
+            """, [text(session.server_id), text(session.server_url), text(session.server_name)])?
+        // The time is worked out in a SELECT, not in VALUES, where bsqlite takes no subquery. Its
+        // WHERE keeps SQLite from reading ON CONFLICT as part of a join.
+        s.run("""
+            INSERT INTO accounts (server_id, user_id, user_name, can_download, token_fallback, last_used_at)
+            SELECT ?1, ?2, ?3, ?4, ?5, MAX(?6, COALESCE(MAX(last_used_at), 0) + 1) FROM accounts WHERE true
+            ON CONFLICT (server_id) DO UPDATE SET
+                user_id = excluded.user_id, user_name = excluded.user_name,
+                can_download = excluded.can_download, token_fallback = excluded.token_fallback,
+                last_used_at = excluded.last_used_at
+            """, [
+            text(session.server_id),
+            text(session.user_id),
+            text(session.user_name),
+            flag(session.can_download),
+            opt_text(session.token_fallback),
+            now.clone(),
+        ])?
+        s.run("UPDATE app_state SET active_server = ?1 WHERE id = 1", [text(session.server_id)])?
+    }?
+}
+
+/// Makes `server_id`'s account the one in use.
+pub fn Store.set_active(mut s: Store, server_id: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let now = count(now_secs(), "time")?
+    s.atomically { mut s =>
+        s.run("""
+            UPDATE accounts SET last_used_at = MAX(?2, (SELECT MAX(last_used_at) + 1 FROM accounts))
+            WHERE server_id = ?1
+            """, [text(server_id), now.clone()])?
+        s.run("UPDATE app_state SET active_server = ?1 WHERE id = 1", [text(server_id)])?
+    }?
+}
+
+pub fn Store.set_can_download(mut s: Store, server_id: str, can: bool) needs { std.sys.Fs } fails { Error } {
+    s.run("UPDATE accounts SET can_download = ?2 WHERE server_id = ?1", [text(server_id), flag(can)])?
+}
+
+/// Forgets the account on `server_id` (it stops being the one in use, if it was). The server and
+/// its downloads stay.
+pub fn Store.forget_session(mut s: Store, server_id: str) needs { std.sys.Fs } fails { Error } {
+    s.run("DELETE FROM accounts WHERE server_id = ?1", [text(server_id)])?
+}
+
+/// What to call every server known here, by id, to say where a download came from: its name, or
+/// its address when it has none. Where labels are cut short, what tells servers apart comes first:
+/// the address when another server has the same name, and the start of the id when the address is
+/// the same too (a reinstall).
+pub fn Store.server_names(mut s: Store) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let rows = s.rows("SELECT id, name, url FROM servers ORDER BY id", [])?
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    let hosts: Vec<str> = []
+    for i in 0..rows.len() {
+        ids.push(rows.text(i, 0, "server id")?)
+        names.push(rows.text(i, 1, "server name")?)
+        hosts.push(host_of(rows.text(i, 2, "server address")?))
+    }
+    let labels: Vec<str> = []
+    for i in 0..ids.len() {
+        labels.push(if names[i].is_empty() {
+            hosts[i].clone()
+        } else if times(names, names[i]) > 1 {
+            "${hosts[i]} · ${names[i]}"
+        } else {
+            names[i].clone()
+        })
+    }
+    let out: Map<str, str> = Map.new()
+    for i in 0..ids.len() {
+        let label = if times(labels, labels[i]) > 1 { "#${first_chars(ids[i], 6)} ${labels[i]}" } else { labels[i].clone() }
+        out.insert(ids[i].clone(), label)
+    }
+    out
+}
+
+priv fn times(all: Vec<str>, one: str) -> u64 {
+    let n: u64 = 0
+    for x in all { if x == one { n += 1 } }
+    n
+}
+
+priv fn first_chars(s: str, n: u64) -> str {
+    let out: str = ""
+    let left = n
+    for c in s.chars() {
+        if left == 0 { break }
+        std.text.push_scalar(mut out, c)
+        left -= 1
+    }
+    out
+}
+
+/// An address without its scheme or trailing slashes.
+priv fn host_of(url: str) -> str {
+    let start = if (try url.find("://")) is .Ok(at) { at + 3 } else { 0 }
+    let end = url.len()
+    while end > start && url.byte(end - 1) == '/' { end -= 1 }
+    url[start..end].clone()
+}
+
+// --- Downloads -------------------------------------------------------------------------------------
+
+/// Every download, finished and pending. A finished one whose file was deleted outside the app is
+/// no longer an offline copy and is forgotten; one whose whole folder is missing (an unplugged
+/// drive) is kept for when it's back.
+pub fn Store.downloads(mut s: Store, paths: Paths) -> DownloadIndex needs { std.sys.Fs } fails { Error } {
+    let index = DownloadIndex {}
+    let rows = s.rows("""
+        SELECT server_id, item, file, dir, size, image, quality, audio, subtitles, segments,
+               completed_at, position, played, position_at, pending_sync
+        FROM downloads
+        """, [])?
+    let gone: Vec<jf.DownloadKey> = []
+    for i in 0..rows.len() {
+        let rec = jf.DownloadRecord {
+            server_id: rows.text(i, 0, "server id")?,
+            item: rows.json<jf.Item>(i, 1, "item")?,
+            file: rows.text(i, 2, "file name")?,
+            dir: rows.opt_text(i, 3, "folder")?,
+            size: rows.count(i, 4, "size")?,
+            image: rows.opt_text(i, 5, "picture")?,
+            quality: rows.quality(i, 6)?,
+            audio: rows.opt_i32(i, 7, "audio track")?,
+            subtitles: rows.json<Vec<jf.SubTrack>>(i, 8, "subtitles")?,
+            segments: rows.json<Vec<jf.Segment>>(i, 9, "segments")?,
+            completed_at: rows.count(i, 10, "completion time")?,
+            position: rows.real(i, 11, "position")?,
+            played: rows.flag(i, 12, "played mark")?,
+            position_at: rows.count(i, 13, "position time")?,
+            pending_sync: rows.flag(i, 14, "sync mark")?,
+        }
+        if unavailable(rec, paths) || is_file(record_path(rec, paths)) {
+            index.put(move rec)
+        } else {
+            gone.push(record_key(rec))
+        }
+    }
+    for key in gone { s.delete_download(key)? }
+
+    let rows = s.rows("SELECT server_id, item, quality, dir, audio, language FROM pending_downloads ORDER BY queued_at", [])?
+    for i in 0..rows.len() {
+        index.put_pending(jf.PendingDownload {
+            server_id: rows.text(i, 0, "server id")?,
+            item: rows.json<jf.Item>(i, 1, "item")?,
+            quality: rows.quality(i, 2)?,
+            dir: rows.text(i, 3, "folder")?,
+            audio: rows.opt_i32(i, 4, "audio track")?,
+            language: rows.opt_text(i, 5, "language")?,
+        })
+    }
+    index
+}
+
+/// An item as it's saved: without the addresses that only the server may know. A transcoding
+/// address carries the access token, and a stream's path is a file on the server.
+priv fn item_json(item: jf.Item) -> str {
+    let kept = item.clone()
+    for source in mut kept.media_sources {
+        source.transcoding_url = .None
+        for stream in mut source.media_streams { stream.path = .None }
+    }
+    std.json.encode(kept)
+}
+
+/// Saves a finished download, or the changes to one (its position, its folder).
+pub fn Store.put_download(mut s: Store, rec: jf.DownloadRecord) needs { std.sys.Fs } fails { Error } {
+    s.run("""
+        INSERT OR REPLACE INTO downloads
+            (server_id, item_id, item, file, dir, size, image, quality, audio, subtitles,
+             segments, completed_at, position, played, position_at, pending_sync)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        """, [
+        text(rec.server_id),
+        text(rec.item.id),
+        text(item_json(rec.item)),
+        text(rec.file),
+        opt_text(rec.dir),
+        count(rec.size, "size")?,
+        opt_text(rec.image),
+        quality_text(rec.quality),
+        opt_int(rec.audio),
+        text(std.json.encode(rec.subtitles)),
+        text(std.json.encode(rec.segments)),
+        count(rec.completed_at, "completion time")?,
+        bsqlite.OwnedVal.Real(rec.position),
+        flag(rec.played),
+        count(rec.position_at, "position time")?,
+        flag(rec.pending_sync),
+    ])?
+}
+
+pub fn Store.delete_download(mut s: Store, key: jf.DownloadKey) needs { std.sys.Fs } fails { Error } {
+    s.run("DELETE FROM downloads WHERE server_id = ?1 AND item_id = ?2", [text(key.server_id), text(key.item_id)])?
+}
+
+/// Saves a download as started, so it continues after the app quits.
+pub fn Store.put_pending(mut s: Store, p: jf.PendingDownload) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    s.run("""
+        INSERT OR REPLACE INTO pending_downloads
+            (server_id, item_id, item, quality, dir, audio, language, queued_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        """, [
+        text(p.server_id),
+        text(p.item.id),
+        text(item_json(p.item)),
+        quality_text(p.quality),
+        text(p.dir),
+        opt_int(p.audio),
+        opt_text(p.language),
+        count(now_secs(), "time")?,
+    ])?
+}
+
+pub fn Store.delete_pending(mut s: Store, key: jf.DownloadKey) needs { std.sys.Fs } fails { Error } {
+    s.run("DELETE FROM pending_downloads WHERE server_id = ?1 AND item_id = ?2", [text(key.server_id), text(key.item_id)])?
+}
+
+/// Saves a download that just finished, and forgets it as pending, together: a crash between the
+/// two would start it again.
+pub fn Store.finish_download(mut s: Store, rec: jf.DownloadRecord) needs { std.sys.Fs } fails { Error } {
+    s.atomically { mut s =>
+        s.put_download(rec)?
+        s.delete_pending(record_key(rec))?
+    }?
+}

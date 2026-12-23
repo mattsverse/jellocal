@@ -1,0 +1,420 @@
+/// What each message does to the state. Still no I/O: what has to be saved is queued in `saves`.
+namespace jellocal
+
+/// Something to write to the database, done by the main loop right after the message.
+pub enum Save {
+    /// Forgets the account in use, whose sign-in no longer works, saying why.
+    Drop(str)
+    Session(jf.Session)
+    CanDownload(bool), Hdr(bool), Settings, View(Ref), Home, Active(str), Forget(str), Download(jf.DownloadRecord), Finished(jf.DownloadRecord), Pending(jf.PendingDownload), DropPending(jf.DownloadKey), Remove(jf.DownloadKey) }
+
+pub fn App.server_id(s: App) -> str { if s.session is .Some(x) { x.server_id.clone() } else { "" } }
+
+pub fn App.server_name(s: App, id: str) -> str {
+    if s.server_names.get_view(id) is .Some(n) { n.to_owned() } else { "another server" }
+}
+
+pub fn App.is_hidden(s: App, at: Ref) -> bool {
+    if s.home is .Some(h) { !h.selected.contains(s.items[at.at()].id) } else { false }
+}
+
+/// Puts `session`'s account in use, connected with `token`.
+pub fn App.use_account(mut s: App, session: jf.Session, token: str) {
+    s.generation += 1
+    s.account.base = session.server_url.clone()
+    s.account.user = session.user_id.clone()
+    s.account.token = token.clone()
+    s.session = .Some(session.clone())
+    s.address = session.server_url.clone()
+    s.adding_server = false
+    s.browse_offline = false
+    s.forget_items()
+    s.start_at(Page.Home)
+    s.start()
+}
+
+/// `session`'s account is to be used, once its token has been read.
+pub fn App.wait_for_token(mut s: App, session: jf.Session) {
+    s.generation += 1
+    s.account.token = ""
+    s.session = .Some(session.clone())
+    s.link = Link.Checking
+    s.libraries = Load<Vec<Ref>>.Waiting
+    s.adding_server = false
+    s.browse_offline = false
+    s.forget_items()
+    s.start_at(Page.Home)
+    s.outbox.push(Job.Token(session.clone()))
+}
+
+/// No account is in use: the sign-in screen, saying `why` when it says anything.
+pub fn App.use_none(mut s: App, why: Option<str>) {
+    s.generation += 1
+    s.account.token = ""
+    s.session = .None
+    s.home = .None
+    s.link = Link.Checking
+    s.libraries = Load<Vec<Ref>>.Waiting
+    s.forget_items()
+    s.start_at(if s.browse_offline { Page.Downloads } else { Page.Home })
+    // A form that's open carries on, now as the sign-in screen.
+    if s.adding_server { s.adding_server = false; if why is .Some(_) { s.toast = why.clone() } }
+    else { s.attempt += 1; s.sign_in = SignIn.Address { checking: false, error: why.clone() } }
+}
+
+/// Another server's items mean nothing here: handles start again. What's playing keeps its item; it
+/// stops too, unless it's another server's download, which had nothing to do with the account.
+priv fn App.forget_items(mut s: App) {
+    let playing: Option<jf.Item> = if s.playing is .Some(p) { .Some(s.items[p.item.at()].clone()) } else { .None }
+    s.menu = Menu.None
+    s.resume = Load<Vec<Ref>>.Waiting
+    s.items.clear(); s.by_id.clear(); s.folders.clear(); s.views.clear(); s.options.clear()
+    s.detailed.clear(); s.detailing.clear(); s.similar.clear(); s.download_audio.clear(); s.slid.clear()
+    s.marking.clear(); s.mark_next.clear()
+    s.searched = ""; s.found = Load<Vec<Ref>>.Ready([])
+    s.opening = .None; s.opened += 1; s.play = .None; s.stream = .None; s.reopened = .None
+    s.keep_saved()
+    if playing is .Some(item) {
+        let at = s.keep(item.clone())
+        if std.mem.take(mut s.playing) is .Some(p) {
+            p.item = at
+            if !(p.local && p.choice is .None) { s.driving = .Some(Msg.ClosePlayer) }
+            s.playing = .Some(move p)
+        }
+    }
+}
+
+pub fn App.on(mut s: App, move m: Msg) {
+    if m != Msg.Woke && m != Msg.Frame { s.unasked = true }
+    match move m {
+        .Woke | .Clock | .Frame => {}
+        .Resized { w, h, scale, front } => { s.in_front = front; if w != s.w || h != s.h || scale != s.scale { s.w = w; s.h = h; s.scale = scale; s.lay_out() } }
+        .Open(at) => { s.shut(); s.open(at) }
+        .OpenSeries(at) => {
+            let it = s.items[at.at()]
+            if it.series_id is .Some(id) {
+                let series = jf.Item { id: id.clone(), name: it.series_name.clone() ?? "", kind: "Series", is_folder: true, server_id: it.server_id.clone() }
+                s.shut()
+                let to = s.keep(move series)
+                s.open(to)
+            }
+        }
+        .Go(page) => { s.shut(); if s.page() != page { s.visit(page) }; if page == Page.Search { s.focus.wanted = .Some(search_field(s.visit_key())); s.focus.tries = 6 } }
+        .Home => { s.shut(); s.start_at(Page.Home) }
+        .Steer(way) => { s.focus.way = .Some(way); s.focus.tries = 4 }
+        .SlideOn { row, by } => {
+            s.on(Msg.Slide { row, by })
+            s.focus.way = .Some(if by > 0 { Way.Right } else { Way.Left })
+            s.focus.tries = 4
+        }
+        .Stir => if std.mem.take(mut s.playing) is .Some(p) { p.active_ns = s.now_ns; p.controls = true; s.playing = .Some(move p) }
+        .Slide { row, by } => {
+            let now = s.slid.get_cloned(row) ?? 0
+            s.slid.insert(row, if by < 0 { now - std.num.min(now, (0 - by).to_u64()) } else { now + by.to_u64() })
+        }
+        .BrowseOffline => { s.browse_offline = true; s.start_at(Page.Downloads) }
+        .ToSignIn => { s.browse_offline = false; s.start_at(Page.Home) }
+        .RetryFolder(at) => if s.is_online() { s.load_folder(at) } else { s.retry() }
+        .CopyCode => if s.sign_in is .Code { code, .. } { s.desk.push(Desk.Copy(code.clone())); s.toast = .Some("Code copied") }
+        .PickFolder => s.desk.push(Desk.PickFolder)
+        .OpenDownloads => s.desk.push(Desk.OpenFolder(s.paths.downloads_dir(s.settings)))
+        .DefaultFolder => s.desk.push(Desk.PickedFolder(.None))
+        .CheckUpdates => s.check_updates(true)
+        .Track(track) => s.set_update_track(track)
+        .UpdateDialog(open) => if open { s.updater.dialog = true } else { s.updater.dismiss() }
+        .ReleasePage => if s.updater.available is .Some(a) { s.desk.push(Desk.Browse(a.latest.page.clone())) }
+        .Hdr(on) => s.saves.push(Save.Hdr(on))
+        .PickDownloadAudio { at, index } => {
+            s.shut()
+            s.download_audio.insert(at, index)
+            if s.items[at.at()].media_sources.get_view(0) is .Some(x) {
+                for t in x.audio_tracks() { if t.index == index { s.prefer_audio(t.language) } }
+            }
+        }
+        .Back => s.go_back()
+        .Retry => s.retry()
+        .More(at) => s.load_more(at)
+        .Wheel(dy) => { let _ = s.list.scroll_by(dy) }
+        .DropToast => s.toast = .None
+
+        .OpenBy { menu, x, y } => {
+            s.shut()
+            s.on(Msg.Open_(menu))
+            s.menu_at = .Some(ui.Rect { x, y, w: 1.0, h: 1.0 })
+        }
+        .MenuWheel(dy) => {
+            let most = s.choices().len() - std.num.min(s.choices().len(), s.menu_fit())
+            s.menu_top = if dy > 0.0 { std.num.min(s.menu_top + 1, most) } else { s.menu_top - std.num.min(s.menu_top, 1) }
+        }
+        .Open_(menu) => {
+            s.menu_top = 0
+            s.menu = if s.menu == menu { Menu.None } else { menu }
+            s.menu_state = ui.kit.MenuState { open: s.menu != Menu.None }
+            if menu is .Filter(at) && !s.options.contains(at) {
+                if s.is_online() { s.outbox.push(Job.Filters { library: s.items[at.at()].clone() }) }
+            }
+        }
+        .Shut => s.shut()
+        .Highlight(down) => {
+            let rows = entries(s.choices())
+            let _ = if down { s.menu_state.move_next(rows) } else { s.menu_state.move_prev(rows) }
+            // Kept among the rows showing.
+            if s.menu_state.highlighted is .Some(h) {
+                let fit = s.menu_fit()
+                if h.to_u64() < s.menu_top { s.menu_top = h.to_u64() } else if h.to_u64() >= s.menu_top + fit { s.menu_top = h.to_u64() + 1 - fit }
+            }
+        }
+        .PickHighlighted => if s.menu_state.highlighted is .Some(i) { s.pick(i) }
+        .Pick(i) => s.pick(i)
+
+        .SortBy { at, sort } => { let v = s.view_of(at); v.choose_sort(sort); s.shut(); s.change_view(at, move v) }
+        .Order { at, descending } => { let v = s.view_of(at); v.descending = descending; s.shut(); s.change_view(at, move v) }
+        .Status { at, status } => { let v = s.view_of(at); v.filters.status = status; s.change_view(at, move v) }
+        .Favourites(at) => { let v = s.view_of(at); v.filters.favorites = !v.filters.favorites; s.change_view(at, move v) }
+        .Genre { at, i } => if s.options.get_view(at) is .Some(o) {
+            let name = o.genres[i.to_u64()].clone()
+            let v = s.view_of(at)
+            jf.toggle_choice(mut v.filters.genres, move name)
+            s.change_view(at, move v)
+        }
+        .Rating { at, i } => if s.options.get_view(at) is .Some(o) {
+            let name = o.official_ratings[i.to_u64()].clone()
+            let v = s.view_of(at)
+            jf.toggle_choice(mut v.filters.ratings, move name)
+            s.change_view(at, move v)
+        }
+        .Year { at, year } => { let v = s.view_of(at); jf.toggle_choice(mut v.filters.years, year); s.change_view(at, move v) }
+        .ClearFilters(at) => { let v = s.view_of(at); v.filters = jf.Filters {}; s.shut(); s.change_view(at, move v) }
+
+        .ShowLibrary { at, on } => {
+            s.shut()
+            let id = s.items[at.at()].id.clone()
+            let home = s.home_or_all()
+            if on { if !home.selected.contains(id) { home.selected.push(move id) } } else {
+                home.selected.retain { x => x != id }
+                // Hiding a card takes effect even while showing all libraries.
+                home.show_all = false
+            }
+            s.home = .Some(move home)
+            s.saves.push(Save.Home)
+        }
+        .ShowAll(on) => { let home = s.home_or_all(); home.show_all = on; s.home = .Some(move home); s.saves.push(Save.Home) }
+        .Mark { at, played } => s.mark(at, played)
+
+        .Typed(term) => s.term = move term
+        .Find => s.find()
+
+        .Address(text) => s.address = move text
+        .Connect => {
+            s.attempt += 1
+            if jnet.normalize_server_url(s.address) is .Some(url) {
+                s.sign_in = SignIn.Address { checking: true, error: .None }
+                let known: Vec<str> = []
+                for x in s.sessions { known.push(x.server_id.clone()) }
+                s.outbox.push(Job.SignIn { url, attempt: s.attempt, known })
+            } else { s.sign_in = SignIn.Address { checking: false, error: .Some("Enter your server's address") } }
+        }
+        .CancelCode => { s.attempt += 1; s.sign_in = SignIn.Address { checking: false, error: .None } }
+        .AddServer => { s.shut(); s.attempt += 1; s.adding_server = true; s.address = ""; s.sign_in = SignIn.Address { checking: false, error: .None } }
+        .CancelAdd => { s.attempt += 1; s.adding_server = false }
+        .Switch(i) => {
+            s.shut()
+            let x = s.sessions[i.to_u64()].clone()
+            if x.server_id != s.server_id() { s.saves.push(Save.Active(x.server_id)) }
+        }
+        .AskSignOut(i) => { s.shut(); s.confirm_sign_out = .Some(s.sessions[i.to_u64()].server_id.clone()) }
+        .KeepSignedIn => s.confirm_sign_out = .None
+        .SignOut => if std.mem.take(mut s.confirm_sign_out) is .Some(id) { s.saves.push(Save.Forget(id)) }
+
+        .StreamAt(q) => {
+            s.shut()
+            if q == s.settings.stream_quality { return }
+            s.settings.stream_quality = q
+            s.saves.push(Save.Settings)
+            // What's streaming goes on at it from where it is; a local copy stays as it is.
+            if s.playing is .Some(p) && !p.local { s.driving = .Some(Msg.Restart) }
+        }
+        .DownloadAt(q) => { s.shut(); s.settings.download_quality = q; s.saves.push(Save.Settings) }
+        .Autoplay(on) => { s.settings.autoplay = on; s.saves.push(Save.Settings) }
+        .SkipAt { kind, action } => { s.settings.skip.choose(kind, action); s.saves.push(Save.Settings) }
+        .Play { at, from } => { s.shut(); s.play = .Some(PlayAsk { at, from }) }
+        .Download(at) => { s.shut(); s.start_download(at) }
+        .CancelDownload(at) => s.cancel_download(at)
+        .RemoveDownload(at) => {
+            s.shut()
+            // Its file can't go while it plays.
+            if s.playing is .Some(p) && p.local && p.item == at { s.driving = .Some(Msg.ClosePlayer) }
+            s.saves.push(Save.Remove(s.key_of(s.items[at.at()])))
+        }
+        .FullScreen => s.turn_screen = true
+        .DoubleClick => { s.turn_screen = true; s.driving = .Some(Msg.Toggle) }
+        other => s.driving = .Some(move other)
+    }
+}
+
+/// Asks for the libraries again, or for the token when there was none to be had: the credential store
+/// may have been locked.
+priv fn App.retry(mut s: App) {
+    if s.account.token.is_empty() { s.saves.push(Save.Active(s.server_id())) } else { s.start() }
+}
+
+/// Searches the server for what's typed, or the downloads when it can't be reached.
+priv fn App.find(mut s: App) {
+    let term = s.term.trim()
+    s.searched = term.clone()
+    s.searched_here = !s.is_online()
+    if term.is_empty() { s.found = Load<Vec<Ref>>.Ready([]); return }
+    if !s.searched_here { s.found = Load<Vec<Ref>>.Waiting; s.outbox.push(Job.Search { term }); return }
+    let needle = term.lower()
+    let hits: Vec<Ref> = []
+    for at in s.saved {
+        let i = s.items[at.at()]
+        let named = i.name.lower().contains(needle) || (i.series_name is .Some(n) && n.lower().contains(needle)) || (i.album is .Some(n) && n.lower().contains(needle))
+        if named { hits.push(at) }
+    }
+    hits.sort_by { a, b => std.text.cmp(s.items[a.at()].name, s.items[b.at()].name) }
+    s.found = Load<Vec<Ref>>.Ready(move hits)
+}
+
+/// Remembers `language` as the one to play and download first.
+pub fn App.prefer_audio(mut s: App, language: Option<str>) {
+    if language is .None || language == s.settings.audio_language { return }
+    s.settings.audio_language = language.clone()
+    s.saves.push(Save.Settings)
+}
+
+/// The search page's field, which has focus as the page opens.
+pub fn search_field(visit: str) -> ui.Id { ui.key("window").child("root").child(visit).child("bar").child("term") }
+
+/// What `Play` asked for, picked up by playback.blood.
+@derive(Copy)
+pub struct PlayAsk { pub at: Ref, pub from: Option<u32> }
+
+pub fn App.shut(mut s: App) { s.menu = Menu.None; s.menu_at = .None; s.menu_top = 0; s.menu_state = ui.kit.MenuState {} }
+
+priv fn App.go_back(mut s: App) {
+    // What's open closes first.
+    if s.confirm_sign_out is .Some(_) { s.confirm_sign_out = .None; return }
+    if s.updater.dialog && s.playing is .None { s.updater.dismiss(); return }
+    if s.menu != Menu.None { s.shut(); return }
+    // The first leaves full screen; only one in a window closes the player.
+    if (s.playing is .Some(_)) && s.full_screen { s.turn_screen = true; return }
+    if s.playing is .Some(_) { s.driving = .Some(Msg.ClosePlayer); return }
+    if s.sign_in is .Code { .. } { s.on(Msg.CancelCode); return }
+    if s.adding_server { s.on(Msg.CancelAdd); return }
+    s.back()
+}
+
+priv fn App.pick(mut s: App, i: u32) {
+    let all = s.choices()
+    if i.to_u64() < all.len() && !all[i.to_u64()].disabled {
+        if all[i.to_u64()].act is .Some(m) { s.on(m.clone()) }
+    }
+}
+
+/// Lists `at` the way `v` says from the top, and remembers it.
+priv fn App.change_view(mut s: App, at: Ref, move v: jf.ListView) {
+    let fitted = if jf.Library.of(s.items[at.at()]) is .Some(l) { v.fitted(l) } else { return }
+    if fitted == s.view_of(at) { return }
+    s.views.insert(at, move fitted)
+    s.saves.push(Save.View(at))
+    s.list_of = .None
+    s.load_folder(at)
+}
+
+/// Home's selection, or all the libraries there are until one is hidden.
+priv fn App.home_or_all(s: App) -> jf.HomeLibraries {
+    if s.home is .Some(h) { return h.clone() }
+    let selected: Vec<str> = []
+    if s.libraries is .Ready(all) { for l in all { selected.push(s.items[l.at()].id.clone()) } }
+    jf.HomeLibraries { selected, show_all: false }
+}
+
+/// Whether `item` was last watched to the end: as its download has it, which is kept in step with the
+/// server, else as the server said.
+pub fn App.is_watched(s: App, item: jf.Item) -> bool { if s.record_of(item) is .Some(r) { r.played } else { item.played() } }
+
+/// Marks an item watched or not: at once here, then on its server. Either way it starts over next time
+/// and leaves Continue watching. A download keeps the change for the next sync when the server can't
+/// be told.
+priv fn App.mark(mut s: App, at: Ref, played: bool) {
+    s.shut()
+    let item = s.items[at.at()].clone()
+    // Only newly watched counts as played now: clearing progress mustn't move an old film to the top
+    // of what's sorted by date played.
+    let newly = played && !s.is_watched(item)
+    s.set_place(at, 0.0, played)
+    if s.record_of(item) is .Some(r) {
+        let rec = r.to_owned()
+        rec.position = 0.0
+        rec.played = played
+        rec.position_at = (s.now_ms / 1000).to_u64()
+        rec.pending_sync = true
+        s.put_record(move rec)
+    }
+    if s.resume is .Ready(list) {
+        let left: Vec<Ref> = []
+        for r in list { if r != at { left.push(r) } }
+        s.resume = Load<Vec<Ref>>.Ready(move left)
+    }
+    if !s.can_ask(item) { return }
+    let job = Job.Mark { id: item.id.clone(), played, newly }
+    if s.marking.contains(item.id) { s.mark_next.insert(item.id.clone(), move job) } else {
+        let _ = s.marking.insert(item.id.clone())
+        s.outbox.push(move job)
+    }
+}
+
+/// The server's answer to a mark. One made since goes next.
+pub fn App.marked(mut s: App, id: str, played: bool, move error: Option<jnet.ApiError>) {
+    let _ = s.marking.remove(id)
+    if s.mark_next.remove(id) is .Some(job) {
+        let _ = s.marking.insert(id.clone())
+        s.outbox.push(move job)
+        return
+    }
+    let key = jf.DownloadKey { server_id: s.server_id(), item_id: id.clone() }
+    let held = s.downloads.get(key) is .Some(_)
+    if error is .Some(e) {
+        if !held && s.by_id.get_cloned(id) is .Some(at) {
+            s.toast = .Some("Couldn't update ${s.items[at.at()].name}. ${e.message()}")
+            s.load_detail(at)
+        }
+    } else if s.downloads.get(key) is .Some(r) && r.played == played && r.position == 0.0 {
+        let rec = r.to_owned()
+        rec.pending_sync = false
+        s.put_record(move rec)
+    }
+    s.refresh_played()
+}
+
+/// Where the user is in an item, on every page that shows it.
+pub fn App.set_place(mut s: App, at: Ref, position: f64, played: bool) {
+    let data = s.items[at.at()].user_data.clone() ?? jf.UserData {}
+    data.playback_position_ticks = (position * jf.TICKS_PER_SECOND).to_i64()
+    data.played = played
+    s.items[at.at()].user_data = .Some(move data)
+}
+
+/// Keeps a changed download, here and in the database.
+pub fn App.put_record(mut s: App, move rec: jf.DownloadRecord) {
+    let data = rec.item.user_data.clone() ?? jf.UserData {}
+    data.playback_position_ticks = (rec.position * jf.TICKS_PER_SECOND).to_i64()
+    data.played = rec.played
+    rec.item.user_data = .Some(move data)
+    s.saves.push(Save.Download(rec.clone()))
+    s.downloads.put(move rec)
+    s.keep_saved()
+}
+
+/// The kit's menu rows for `list`, a tick before those that are on.
+pub fn entries(list: Vec<Choice>) -> Vec<ui.kit.MenuEntry> {
+    let out: Vec<ui.kit.MenuEntry> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let c = list[i]
+        if c.act is .None { out.push(ui.kit.MenuEntry.Separator) } else {
+            out.push(ui.kit.MenuEntry.Action { id: "$i", label: if c.on { "✓ ${c.label}" } else { c.label.clone() }, shortcut: c.note.clone(), disabled: c.disabled, destructive: c.danger })
+        }
+    }
+    out
+}

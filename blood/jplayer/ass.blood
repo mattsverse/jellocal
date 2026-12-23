@@ -1,0 +1,203 @@
+/// Renders the original ASS script over the video, with its own positioning and timing. The video
+/// stays in its own texture: only the changed subtitle region is uploaded.
+namespace jplayer
+
+/// libass's ASS_Image: a coverage mask, where it goes on the canvas, and its RRGGBBTT colour (TT 255 is
+/// transparent). `next` is the one over it.
+@repr(C) @derive(Copy)
+priv struct Image {
+    width: i32 = 0, height: i32 = 0, stride: i32 = 0
+    bitmap: u64 = 0
+    color: u32 = 0
+    x: i32 = 0, y: i32 = 0
+    next: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct Size { w: i32 = 0, h: i32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+/// The rendered lines, and the region they cover. Call [[Ass.close]] when done with it.
+pub struct Ass {
+    priv handle: u64
+    priv frame: Option<u64> = .None
+    priv video: Size = Size {}
+    priv canvas: Size = Size {}
+    priv origin: Option<(i32, i32)> = .None
+    priv mask: Vec<u8> = []
+    /// Straight-alpha RGBA, for `ui.Window.upload_external(slot, pixels, width, height, .Rgba8)`
+    /// whenever [[Ass.update]] says it changed.
+    pub pixels: Vec<u8> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// libass keeps a copy of every attachment: past this many bytes a track's others are left out and
+/// installed fonts stand in.
+priv const FONT_BUDGET: u64 = 64 * 1024 * 1024
+
+/// Parsing, font discovery and loading attachments all happen here: call it on a worker. `.None` when
+/// libass can't read the script.
+pub fn Ass.open(script: str, fonts: Vec<Vec<u8>>) -> Option<Ass> needs { Native } {
+    let all = Libass { library: Native.ass_library() }
+    if all.library == 0 { return .None }
+    Native.ass_quieten(all.library)
+    Native.ass_extract_fonts(all.library, 1)
+    for i in 0..fonts_within(fonts, FONT_BUDGET) {
+        Native.ass_add_font(all.library, c_text("attachment-$i"), fonts[i], fonts[i].len().to_i32())
+    }
+    // libass wants the script writable and may read the byte after it.
+    let text = c_text(script)
+    all.track = Native.ass_read(all.library, mut text, script.len(), c"UTF-8")
+    if all.track != 0 { all.renderer = Native.ass_renderer(all.library) }
+    let ass: u64 = if all.renderer == 0 { 0 } else { Native.ass_new(all) }
+    if ass == 0 {
+        done_with(all)
+        return .None
+    }
+    Native.ass_set_fonts(all.renderer, 0, c"Arial", 1, 0, 1)
+    let handle = Native.publish(ass, AN_ASS, Native.ass_destroy())
+    if handle == 0 { .None } else { .Some(Ass { handle }) }
+}
+
+/// How many of `fonts`, from the first, `budget` bytes hold.
+priv fn fonts_within(fonts: Vec<Vec<u8>>, budget: u64) -> u64 {
+    let left = budget
+    for i in 0..fonts.len() {
+        if fonts[i].len() > left { return i }
+        left -= fonts[i].len()
+    }
+    fonts.len()
+}
+
+priv fn done_with(all: Libass) needs { Native } {
+    if all.track != 0 { Native.ass_free_track(all.track) }
+    if all.renderer != 0 { Native.ass_renderer_done(all.renderer) }
+    Native.ass_library_done(all.library)
+}
+
+@c_fn("jb_ass_destroy")
+priv fn ass_destroy(at: u64) {
+    provide { Native } {
+        let all = Libass {}
+        Native.ass_free(at, mut all)
+        done_with(all)
+    }
+}
+
+pub fn Ass.close(mut a: Ass) needs { Native } {
+    Native.retire(a.handle, AN_ASS)
+    a.handle = 0
+    a.origin = .None
+}
+
+/// Advance once per presented picture: `id` and size from [[Player.picture]], `seconds` from
+/// [[Player.time]]. A paused seek has a new frame but no running clock. True when what's drawn changed.
+pub fn Ass.update(mut a: Ass, id: u64, width: u32, height: u32, seconds: f64) -> bool needs { Native } {
+    if a.frame == Option<u64>.Some(id) { return false }
+    a.frame = .Some(id)
+    let video = Size { w: width.to_i32(), h: height.to_i32() }
+    let all = Libass {}
+    let at = Native.ass_enter(a.handle, mut all)
+    if at == 0 { return false }
+    if a.video != video {
+        a.video = video
+        a.canvas = canvas_for(width, height)
+        Native.ass_frame_size(all.renderer, a.canvas.w, a.canvas.h)
+        Native.ass_storage_size(all.renderer, video.w, video.h)
+    }
+    let change: i32 = 0
+    let first = Native.ass_render(all.renderer, all.track, (seconds * 1000.0 + 0.5).to_i64(), mut change)
+    // The masks are libass's, and good until its next render: the lock is held until they're drawn.
+    let changed = change != 0 && a.draw(first)
+    Native.ass_leave(at)
+    changed
+}
+
+/// Bounds the overlay even for 8K, but scales blur and borders from the source.
+priv fn canvas_for(width: u32, height: u32) -> Size {
+    let scale = 1920.0 / std.num.max(std.num.max(width, height), 1).to_f64()
+    Size { w: scaled(width, scale), h: scaled(height, scale) }
+}
+priv fn scaled(n: u32, scale: f64) -> i32 { std.num.max((n.to_f64() * scale + 0.5).to_i32(), 1) }
+
+/// Whether a mask lies wholly on the canvas, and has anything in it.
+priv fn is_on(canvas: Size, i: Image) -> bool {
+    i.width > 0 && i.height > 0 && i.x >= 0 && i.y >= 0 && i.width <= canvas.w - i.x && i.height <= canvas.h - i.y
+}
+
+/// What the masks cover: left, top, right, bottom.
+priv fn covered(canvas: Size, images: [Image]) -> (i32, i32, i32, i32) {
+    let (x, y) = (canvas.w, canvas.h)
+    let (right, bottom): (i32, i32) = (0, 0)
+    for i in images {
+        x = std.num.min(x, i.x)
+        y = std.num.min(y, i.y)
+        right = std.num.max(right, i.x + i.width)
+        bottom = std.num.max(bottom, i.y + i.height)
+    }
+    (x, y, right, bottom)
+}
+
+priv fn Ass.draw(mut a: Ass, first: u64) -> bool needs { Native } {
+    let images: Vec<Image> = []
+    let next = first
+    while next != 0 {
+        let i = Image {}
+        Native.read_image(mut i, std.mem.size_of<Image>(), next)
+        if is_on(a.canvas, i) { images.push(i) }
+        next = i.next
+    }
+    if images.is_empty() {
+        let shown = a.origin.is_some()
+        a.origin = .None
+        return shown
+    }
+    let (x, y, right, bottom) = covered(a.canvas, images)
+    a.width = (right - x).to_u32()
+    a.height = (bottom - y).to_u32()
+    a.pixels = Vec.filled(a.width.to_u64() * a.height.to_u64() * 4, 0)
+    for i in images {
+        let (w, h) = (i.width.to_u64(), i.height.to_u64())
+        if w * h > a.mask.len() { a.mask = Vec.filled(w * h, 0) }
+        // The last row may stop at its last pixel, short of the stride.
+        for row in 0..h { Native.peek(mut a.mask.slice_mut(row * w, (row + 1) * w), i.bitmap + row * i.stride.to_u64()) }
+        blend(mut a.pixels, a.width.to_u64(), (i.x - x).to_u64(), (i.y - y).to_u64(), w, i.color, a.mask.view_of()[0..w * h])
+    }
+    a.origin = .Some((x, y))
+    true
+}
+
+/// Where the region goes in a `width` by `height` view: the same centred, letterboxed rect as the
+/// video's. `.None` with nothing to draw.
+pub fn Ass.place(a: Ass, width: f64, height: f64) -> Option<Rect> {
+    let .Some(origin) = a.origin else { return .None }
+    let (w, h) = (a.canvas.w.to_f64(), a.canvas.h.to_f64())
+    let scale = std.num.min(width / w, height / h)
+    .Some(Rect {
+        x: width * 0.5 + (origin.0.to_f64() - w * 0.5) * scale
+        y: height * 0.5 + (origin.1.to_f64() - h * 0.5) * scale
+        w: a.width.to_f64() * scale
+        h: a.height.to_f64() * scale
+    })
+}
+
+/// Lays a mask over `rgba` at (x, y). Textures take straight alpha, so what's under counts by its own
+/// alpha when outlines are blended.
+priv fn blend(mut rgba: [u8], stride: u64, x: u64, y: u64, width: u64, color: u32, mask: [u8]) {
+    let opacity = 255 - (color & 255)
+    let rgb: [u32; 3] = [color >> 24, color >> 16 & 255, color >> 8 & 255]
+    for i in 0..mask.len() {
+        let alpha = (mask[i].to_u32() * opacity + 127) / 255
+        if alpha == 0 { continue }
+        let at = ((y + i / width) * stride + x + i % width) * 4
+        let under = (rgba[at + 3].to_u32() * (255 - alpha) + 127) / 255
+        let total = alpha + under
+        for c in 0..3 {
+            rgba[at + c] = ((rgb[c] * alpha + rgba[at + c].to_u32() * under + total / 2) / total).to_u8()
+        }
+        rgba[at + 3] = total.to_u8()
+    }
+}

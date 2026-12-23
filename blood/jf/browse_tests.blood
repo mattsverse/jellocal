@@ -1,0 +1,114 @@
+namespace jf
+
+priv fn library_folder(collection_type: Option<str>, kind: str) -> Item {
+    Item { id: "lib", kind: kind.clone(), collection_type: collection_type.clone() }
+}
+
+/// The value of `key` in a query, "" when it isn't sent.
+priv fn param_of(q: Vec<(str, str)>, key: str) -> str {
+    for p in q {
+        if p.0 == key { return p.1.clone() }
+    }
+    ""
+}
+
+test "only library roots sort and filter" {
+    assert Library.of(library_folder(.Some("movies"), "CollectionFolder")) == Option<Library>.Some(.Movies)
+    // A mixed library has no collection type.
+    assert Library.of(library_folder(.None, "CollectionFolder")) == Option<Library>.Some(.Other)
+    assert Library.of(library_folder(.Some("boxsets"), "CollectionFolder")) == Option<Library>.Some(.Other)
+    assert Library.of(library_folder(.Some("livetv"), "UserView")) is .None
+    for kind in ["Series", "Season", "MusicAlbum", "Playlist", "MusicArtist", "Folder"] {
+        assert Library.of(library_folder(.None, kind)) is .None
+    }
+}
+
+test "the default is by name" {
+    let want: Vec<(str, str)> = [("sortBy", "SortName"), ("sortOrder", "Ascending")]
+    assert ListView {}.params(.Movies) == want
+}
+
+test "filters become query parameters" {
+    let v = ListView {
+        sort: .DateAdded
+        descending: true
+        filters: Filters {
+            status: .Some(.Unplayed)
+            favorites: true
+            genres: ["Drama, Romance", "Science Fiction"]
+            years: [1999, 2001]
+            ratings: ["PG-13", "R"]
+        }
+    }
+    let q = v.params(.Movies)
+    assert param_of(q, "sortBy") == "DateCreated,SortName" && param_of(q, "sortOrder") == "Descending"
+    assert param_of(q, "filters") == "IsUnplayed,IsFavorite"
+    assert param_of(q, "genres") == "Drama, Romance|Science Fiction"
+    assert param_of(q, "years") == "1999,2001" && param_of(q, "officialRatings") == "PG-13|R"
+    assert v.filters.count() == 8
+}
+
+test "random has no direction" {
+    let v = ListView {}
+    v.choose_sort(.Random)
+    assert !v.descending
+    let q = v.params(.Movies)
+    assert param_of(q, "sortBy") == "Random" && param_of(q, "sortOrder") == "" && q.len() == 1
+    assert Sort.Random.directions() is .None
+}
+
+test "shows sort by their episodes' last played" {
+    let v = ListView {}
+    v.choose_sort(.DatePlayed)
+    assert v.follows_playback()
+    assert param_of(v.params(.Shows), "sortBy") == "SeriesDatePlayed,SortName"
+    assert param_of(v.params(.Movies), "sortBy") == "DatePlayed,SortName"
+}
+
+test "a new sort starts in its natural direction" {
+    let v = ListView {}
+    v.choose_sort(.DateAdded)
+    assert v.descending
+    v.descending = false
+    v.choose_sort(.DateAdded)
+    // Picking it again keeps the direction.
+    assert !v.descending
+    v.choose_sort(.Name)
+    assert !v.descending
+}
+
+test "a view drops what its library lacks" {
+    let v = ListView {
+        sort: .CriticRating
+        descending: true
+        filters: Filters { status: .Some(.Resumable), ratings: ["PG"], genres: ["Jazz"] }
+    }
+    let music = v.fitted(.Music)
+    assert !Library.Music.sorts().contains(Sort.DatePlayed)
+    assert music.sort == Sort.Name && !music.descending
+    assert music.filters.status is .None && music.filters.ratings.is_empty()
+    assert music.filters.genres.len() == 1
+    assert v.fitted(.Movies) == v
+    assert v.fitted(.Shows).filters.status is .None
+    // A library listed a folder at a time has no genre or year lists.
+    assert v.fitted(.Other).filters.genres.is_empty()
+}
+
+test "a view reads from older shapes and back" {
+    let v = std.json.decode<ListView>("{\"sort\":\"year\"}")?
+    assert v.sort == Sort.Year && v.filters.is_empty()
+    assert std.json.decode<ListView>("{\"sort\":\"name\",\"descending\":false,\"filters\":{}}")? == ListView {}
+    assert std.json.decode<ListView>(std.json.encode(v))? == v
+}
+
+test "the filter options read" {
+    let o = std.json.decode<FilterOptions>("{\"Genres\":[\"Action\",\"Comedy\"],\"Tags\":[],\"OfficialRatings\":[\"PG\"],\"Years\":[1994,2010]}")?
+    assert o == FilterOptions { genres: ["Action", "Comedy"], years: [1994, 2010], official_ratings: ["PG"] }
+}
+
+test "picking a choice twice drops it, and the list stays sorted" {
+    let years: Vec<i32> = []
+    for y in [2001i32, 1994, 1999, 2001] { toggle_choice(mut years, y) }
+    let want: Vec<i32> = [1994, 1999]
+    assert years == want
+}

@@ -1,0 +1,296 @@
+/// Playback: GStreamer decodes and plays the sound, and hands over each frame as BGRA for one of
+/// Blood UI's external texture slots. What the app calls is here; pipeline.blood is behind it, whose
+/// threads wake the UI through [[wake_fd]].
+namespace jplayer
+
+/// The descriptor to watch for wakes: readable once a player or a worker has something to show.
+/// The app watches it (`ui.app.Shell.fd`), and calls [[drain_wake]] before it looks. -1 on Windows, which has none
+/// to watch (ask [[is_woken]]), and if the process has no descriptor left.
+pub fn wake_fd() -> i32 needs { Native } { Native.wake_fd() }
+
+/// Wakes the UI, from any thread. Publish what it's about first. Wakes before the next
+/// [[drain_wake]] count as one.
+pub fn wake() needs { Native } { Native.wake() }
+
+/// Whether there has been a wake since the last [[drain_wake]], for a loop that can't watch the pipe.
+pub fn is_woken() -> bool needs { Native } { Native.wake_pending() != 0 }
+
+/// Takes the wakes so far as seen. Look at what changed after it, not before: a wake in between is kept.
+pub fn drain_wake() needs { Native } { Native.wake_drain() }
+
+@derive(Eq)
+pub enum Source { File(str), Url(str) }
+
+@derive(Eq, Show)
+pub enum Status { Loading, Playing, Paused, Ended, Failed(str) }
+
+/// Jellyfin's HLS playlists carry the session and track selections in the query.
+pub fn is_hls(url: str) -> bool {
+    let path = std.text.ascii_lower_str(url)
+    let end: view str = path[0..path.find("?") ?? path.len()]
+    end.ends_with(".m3u8")
+}
+
+/// How to open something. `silent` plays no sound, at the pace speakers would take it, for tests.
+/// `hdr` keeps HDR as it is, for an [[HdrView]] to show at the display's full brightness; ask only where
+/// [[display_is_hdr]]. SDR plays as ever with it, and so does everything on Linux.
+@derive(Copy)
+pub struct Open { pub audio_only: bool = false, pub start: f64 = 0.0, pub silent: bool = false, pub hdr: bool = false }
+
+/// A picture on screen. `id` counts up, also through [[Player.reopen_for_seek]], so a new one means
+/// new pixels.
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub id: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Decoded by the GPU and never copied by the CPU.
+    pub in_place: bool = false
+    pub ten_bit: bool = false
+    /// PQ or HLG at the source. Its pixels have been brought down to SDR, unless `kept_hdr`.
+    pub hdr: bool = false
+    /// Still HDR (see [[Open]]): only an [[HdrView]] can show it. It can't be held or copied for Blood UI.
+    pub kept_hdr: bool = false
+}
+
+priv fn picture_of(raw: RawFrame) -> Picture {
+    Picture {
+        id: raw.id
+        width: raw.width
+        height: raw.height
+        in_place: raw.flags & IN_PLACE != 0
+        ten_bit: raw.flags & TEN_BIT != 0
+        hdr: raw.flags & HDR != 0
+        kept_hdr: raw.flags & KEPT_HDR != 0
+    }
+}
+
+/// A picture held for the GPU, until [[Held.release]]. `object` is a `CVPixelBufferRef` (BGRA, over an
+/// IOSurface) for `ui.Window.bind_external(slot, .PixelBuffer, object, premultiplied: false)`,
+/// which takes its own hold: release this one straight after.
+pub linear struct Held { pub picture: Picture, pub object: u64 }
+
+pub fn Held.release(move h: Held) needs { Native } {
+    let Held { object, .. } = h
+    Native.release_pixels(object)
+}
+
+/// Something playing, or that failed to. Blood has no destructors: whoever drops the last copy calls
+/// [[Player.close]] first, or it plays on. Closed, or a stale copy of a closed one, it does nothing
+/// and reads as failed.
+@derive(Copy)
+pub struct Player { priv handle: u64, priv options: Open }
+
+/// Runs `f` on the player, which can't go meanwhile; gives `closed` for one that has.
+priv fn with_player<R>(p: Player, move closed: R, f: Live -> R) -> R needs { Native } {
+    let at = Native.pin(p.handle, A_PLAYER)
+    if at == 0 { return closed }
+    let r = f(live_at(at))
+    Native.unpin(at)
+    r
+}
+
+priv fn open_as(source: Source, options: Open, playing: bool, playback: Playback, before: u64) -> Player needs { Native } {
+    let flags = (if options.audio_only { AUDIO_ONLY } else { 0 }) | (if options.hdr { FULL_HDR } else { 0 })
+        | (if playing { WANT_PLAYING } else { 0 }) | (if source is .Url(url) && is_hls(url) { IS_HLS } else { 0 })
+    Player { handle: open_player(source, flags, options.silent, playback, before), options }
+}
+
+/// Opens `source` and starts playing from `options.start` seconds (from the beginning, when that's
+/// within a second of it).
+pub fn Player.open(source: Source, options: Open) -> Player needs { Native } {
+    open_as(source, options, true, Playback { start: resume_from(options.start) }, 0)
+}
+
+/// A player for `source`, another stream of the same thing, exactly at `at`. It keeps this one's
+/// picture up until its own first frame there. Close this one after.
+pub fn Player.reopen_for_seek(p: Player, source: Source, at: f64, resume: bool) -> Player needs { Native } {
+    let next = open_as(source, p.options, resume, Playback { start: std.num.max(at, 0.0), exact: 1 }, p.handle)
+    next.set_muted(p.muted())
+    next
+}
+
+/// Stops it and frees everything it has, waiting for its threads.
+pub fn Player.close(mut p: Player) needs { Native } {
+    Native.retire(p.handle, A_PLAYER)
+    p.handle = 0
+}
+
+pub fn Player.is_audio(p: Player) -> bool { p.options.audio_only }
+
+pub fn Player.status(p: Player) -> Status needs { Native } {
+    with_player(p, Status.Failed(""), { l => match Native.status(l.at) {
+        0 => Status.Loading
+        1 => Status.Playing
+        2 => Status.Paused
+        3 => Status.Ended
+        _ => Status.Failed(error_text(l))
+    } })
+}
+
+/// One of the status constants, without the error's text.
+priv fn Player.code(p: Player) -> u32 needs { Native } { with_player(p, FAILED, { l => Native.status(l.at) }) }
+
+priv fn error_text(l: Live) -> str needs { Native } {
+    let bytes: Vec<u8> = Vec.filled(1024, 0)
+    let len = std.num.min(Native.error(l.at, mut bytes), bytes.len())
+    std.text.from_utf8_lossy(bytes.view_of()[0..len])
+}
+
+pub fn Player.is_playing(p: Player) -> bool needs { Native } { p.code() == PLAYING }
+
+/// From a seek's start until its first picture: the one on screen is from before.
+pub fn Player.waiting_for_frame(p: Player) -> bool needs { Native } { with_player(p, false, { l => is_set(l, WAITING) }) }
+
+/// Whether it plays, or will once it has loaded.
+pub fn Player.wants_playback(p: Player) -> bool needs { Native } {
+    with_player(p, false, { l => is_set(l, WANT_PLAYING) && Native.status(l.at) < ENDED })
+}
+
+/// Remember the playback intent even if a failed range request already stopped the pipeline.
+/// Pausing a failed pipeline would reopen it.
+pub fn Player.pause_for_seek(p: Player) -> bool needs { Native } {
+    if p.code() == FAILED { return with_player(p, false, { l => is_set(l, WANT_PLAYING) }) }
+    let resume = p.wants_playback()
+    p.pause()
+    resume
+}
+
+/// Plays, from the beginning if it had ended.
+pub fn Player.play(p: Player) needs { Native } {
+    with_player(p, (), { l =>
+        Native.raise(l.at, WANT_PLAYING)
+        // While loading, the bus thread applies this after any queued seek.
+        if is_set(l, PREROLLED) && l.pipe.playbin != 0 {
+            if Native.status(l.at) == ENDED { seek_in(l, 0.0, false) }
+            let _ = Native.set_state(l.pipe.playbin, STATE_PLAYING)
+        }
+    })
+}
+pub fn Player.pause(p: Player) needs { Native } {
+    with_player(p, (), { l =>
+        Native.lower(l.at, WANT_PLAYING)
+        if l.pipe.playbin != 0 { let _ = Native.set_state(l.pipe.playbin, STATE_PAUSED) }
+    })
+}
+pub fn Player.toggle(p: Player) needs { Native } {
+    if p.wants_playback() { p.pause() } else { p.play() }
+}
+
+/// Lands exactly on `seconds`.
+pub fn Player.seek(p: Player, seconds: f64) needs { Native } {
+    let from_zero = std.num.max(seconds, 0.0)
+    let to = if p.duration() is .Some(end) { std.num.min(from_zero, end) } else { from_zero }
+    with_player(p, (), { l => seek_in(l, to, true) })
+}
+
+/// A quick seek to the keyframe nearest `seconds`, for scrubbing; `seek` lands exactly on release.
+pub fn Player.seek_fast(p: Player, seconds: f64) needs { Native } {
+    with_player(p, (), { l => seek_in(l, std.num.max(seconds, 0.0), false) })
+}
+
+/// Where an exact seek was refused (a server that can't send ranges), once: for the app to retry as
+/// a segmented stream.
+pub fn Player.take_refused_seek(p: Player) -> Option<f64> needs { Native } {
+    let at = with_player(p, -1.0, { l => owed(l) { mut now => std.mem.replace(mut now.refused_seek, -1.0) } })
+    if at < 0.0 { .None } else { .Some(at) }
+}
+
+/// Where playback is; while a seek (a speed change's too) lands, where that seek went.
+pub fn Player.time(p: Player) -> f64 needs { Native } {
+    with_player(p, 0.0, { l =>
+        // A position query can block the UI while the source is opening.
+        let known = if is_set(l, PREROLLED) { position_of(l) } else { Option<f64>.None }
+        known ?? owed(l, { mut now => expected(now) })
+    })
+}
+
+/// How long it is, once known.
+pub fn Player.duration(p: Player) -> Option<f64> needs { Native } {
+    with_player(p, Option<f64>.None, { l =>
+        let length: i64 = 0
+        let known = l.pipe.playbin != 0 && is_set(l, PREROLLED) && Native.query_duration(l.pipe.playbin, FORMAT_TIME, mut length) != 0
+        if known && length > 0 { Option.Some(length.to_f64() / 1e9) } else { Option<f64>.None }
+    })
+}
+
+pub fn Player.set_volume(p: Player, volume: f64) needs { Native } {
+    with_player(p, (), { l => if l.pipe.playbin != 0 { set_double(l.pipe.playbin, c"volume", std.num.clamp(volume, 0.0, 1.0)) } })
+}
+pub fn Player.muted(p: Player) -> bool needs { Native } { with_player(p, false, { l => l.pipe.playbin != 0 && bool_of(l.pipe.playbin, c"mute") }) }
+pub fn Player.set_muted(p: Player, muted: bool) needs { Native } {
+    with_player(p, (), { l => if l.pipe.playbin != 0 { set_bool(l.pipe.playbin, c"mute", muted) } })
+}
+
+/// Plays at `percent` of normal speed (one of `jf`'s steps) from now on, keeping the pitch:
+/// `scaletempo` stretches the sound rather than resample it. Positions and the duration stay in the
+/// media's own seconds. False, at the speed it had, for a stream the server can't seek in.
+pub fn Player.set_speed(p: Player, percent: u16) -> bool needs { Native } {
+    if percent == 0 { return false }
+    with_player(p, false, { l => set_rate(l, percent.to_f64() / 100.0) })
+}
+
+/// The speed it plays at, or will once it has loaded, as a percentage.
+pub fn Player.speed(p: Player) -> u16 needs { Native } {
+    let rate = with_player(p, 1.0, { l => owed(l) { mut now => now.rate } })
+    (rate * 100.0 + 0.5).to_u16()
+}
+
+/// Plays the file's `nth` audio track (0 for the first), now or once its tracks are known. One it
+/// hasn't is ignored.
+pub fn Player.select_audio(p: Player, nth: u32) needs { Native } {
+    if nth > std.i32.MAX.to_u32() { return }
+    with_player(p, (), { l => if l.pipe.playbin != 0 {
+        // Left for the bus thread unless it has prerolled.
+        let _ = Native.swap_audio(l.at, nth.to_i32())
+        if is_set(l, PREROLLED) { apply_pending_audio(l) }
+    } })
+}
+
+/// The frame on screen, including a held picture during a stream change.
+pub fn Player.picture(p: Player) -> Option<Picture> needs { Native } {
+    let raw = RawFrame {}
+    if with_player(p, false, { l => Native.latest(Native.surface(l.at), mut raw, 0) != 0 }) { .Some(picture_of(raw)) } else { .None }
+}
+
+/// The latest frame's pixels, to be released, unless it kept its HDR; 0 for none.
+priv fn Player.take_pixels(p: Player, mut raw: RawFrame) -> u64 needs { Native } {
+    let taken: u64 = 0
+    let there = with_player(p, false, { l => Native.hold_latest(Native.surface(l.at), mut raw, mut taken) != 0 })
+    if !there { return 0 }
+    if raw.flags & KEPT_HDR == 0 { return taken }
+    Native.release_pixels(taken)
+    0
+}
+
+/// The frame on screen, held for the GPU. Only macOS has one to hold: `.None` elsewhere, where
+/// [[Player.copy_frame]] is the way. `.None` from both for a `kept_hdr` one.
+pub fn Player.hold_frame(p: Player) -> Option<Held> needs { Native } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let raw = RawFrame {}
+    let object = p.take_pixels(mut raw)
+    if object == 0 { .None } else { .Some(Held { picture: picture_of(raw), object }) }
+}
+
+/// Copies the frame on screen into `out` for `ui.Window.upload_external(slot, out, w, h, .Bgra8)`:
+/// opaque BGRA, rows packed. `out` only grows, so pass the same one every time and take the first
+/// `width * height * 4` bytes.
+pub fn Player.copy_frame(p: Player, mut out: Vec<u8>) -> Option<Picture> needs { Native } {
+    let raw = RawFrame {}
+    let pixels = p.take_pixels(mut raw)
+    if pixels == 0 { return .None }
+    let need = raw.width.to_u64() * raw.height.to_u64() * 4
+    if need > out.len() { out = Vec.filled(need, 0) }
+    let copied = Native.copy_pixels(pixels, raw, mut out) != 0
+    Native.release_pixels(pixels)
+    if copied { .Some(picture_of(raw)) } else { .None }
+}
+
+/// "1:15", "1:02:05".
+pub fn format_time(seconds: f64) -> str {
+    let s = (std.num.max(seconds, 0.0) + 0.5).to_u64()
+    let (h, m) = (s / 3600, s / 60 % 60)
+    if h > 0 { "$h:${two_digits(m)}:${two_digits(s % 60)}" } else { "$m:${two_digits(s % 60)}" }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

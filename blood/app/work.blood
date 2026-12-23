@@ -1,0 +1,380 @@
+/// Work off the UI thread: requests, pictures and files. The UI thread queues `Job`s; workers answer
+/// with `Done`s and wake it through a pipe (`jplayer.wake`). A job carries what it needs, so workers
+/// share nothing with the state.
+namespace jellocal
+
+/// How a picture is found and drawn: the item it belongs to, its tag, and the size it shows at.
+pub struct Art {
+    pub key: str = ""
+    pub path: str = ""
+    /// Its file in the pictures folder.
+    pub file: str = ""
+    /// The size to decode to, in pixels.
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+pub struct Pixels { pub w: u32 = 0, pub h: u32 = 0, pub rgba: Vec<u8> = [] }
+
+pub enum Job {
+    /// What the player opens.
+    Formats
+    Libraries
+    Resume
+    /// `at`: the first item asked for; `load`: the listing it belongs to.
+    /// `random`: from an order the server draws once; `ids` are its next page's, empty for the first.
+    Listing { id: str, query: str, at: u64, load: u64, random: bool, ids: Vec<str> }
+    Details { id: str }
+    Similar { id: str }
+    Picture { art: Art }
+    Filters { library: jf.Item }
+    Search { term: str }
+    Mark { id: str, played: bool, newly: bool }
+    /// Asks the server at `url` for a code, then waits for it to be approved.
+    SignIn { url: str, attempt: u64, known: Vec<str> }
+    OpenStream { request: u64, wish: StreamWish }
+    /// The same thing as HLS, at the seek a direct stream refused.
+    SeekStream { request: u64, item: jf.Item, quality: jf.Quality, formats: jf.Formats, source: str, tracks: jnet.Tracks }
+    /// One thing stops and the next starts, reported in that order: the server forgets the session's
+    /// item on a stop.
+    Turnover { stop: Option<Stop>, start: Option<Start> }
+    Progress { id: str, choice: jnet.StreamChoice, position: f64, paused: bool }
+    /// Whether the account may download: an administrator can change it.
+    Policy
+    /// The system's secret store: it can wait for someone to unlock it.
+    Token(jf.Session)
+    KeepToken { session: jf.Session, token: str }
+    /// Forgets a token, and with `tell` signs out on its server with it first.
+    DropToken { session: jf.Session, tell: bool }
+    /// Signs an account out on its server.
+    LogOut { account: jnet.Account }
+    Sync { records: Vec<jf.DownloadRecord> }
+    MoveDownloads { moves: Vec<Move>, to: str }
+    CleanPartials { dirs: Vec<str>, pending: Vec<jf.PendingDownload> }
+    Updates { repository: str, track: jf.Channel }
+    Markers { id: str }
+    Sequence { item: jf.Item }
+    Cues { id: str, source: str, track: jf.SubTrack, dir: str, file: Option<str>, fonts: Vec<i32>, key: jf.DownloadKey }
+}
+
+/// What to stream, and how.
+pub struct StreamWish {
+    pub item: jf.Item = jf.Item {}
+    pub quality: jf.Quality = jf.Quality.Original
+    pub formats: jf.Formats = jf.Formats {}
+    pub language: Option<str> = .None
+    pub subtitles: jf.SubPreference = jf.SubPreference.Auto
+    pub start: Option<f64> = .None
+    /// Exactly these tracks, when it's reopened for them; else the preferences choose.
+    pub tracks: Option<Picks> = .None
+}
+@derive(Copy)
+pub struct Picks { pub audio: Option<i32> = .None, pub subtitle: Option<i32> = .None }
+
+pub struct Stop { pub id: str, pub choice: jnet.StreamChoice, pub position: f64, pub watched_all: bool }
+pub struct Start { pub id: str, pub choice: jnet.StreamChoice, pub position: f64 }
+
+pub enum Done {
+    Libraries(Result<Vec<jf.Item>, jnet.ApiError>)
+    Resume(Result<Vec<jf.Item>, jnet.ApiError>)
+    Listing { id: str, at: u64, load: u64, answer: Result<jf.Items, jnet.ApiError>, order: Vec<str> }
+    Details { id: str, answer: Result<jf.Item, jnet.ApiError> }
+    Similar { id: str, answer: Result<Vec<jf.Item>, jnet.ApiError> }
+    Picture { key: str, pixels: Option<Pixels> }
+    Filters { id: str, answer: Result<jf.FilterOptions, jnet.ApiError> }
+    Search { term: str, answer: Result<Vec<jf.Item>, jnet.ApiError> }
+    Marked { id: str, played: bool, error: Option<jnet.ApiError> }
+    Code { attempt: u64, server: str, code: str }
+    SignInFailed { attempt: u64, why: str }
+    SignedIn { attempt: u64, session: jf.Session, token: str }
+    Stream { request: u64, answer: Result<StreamReady, jnet.ApiError> }
+    Reopened { request: u64, answer: Result<jnet.StreamChoice, jnet.ApiError> }
+    Policy(bool)
+    Formats(jf.Formats)
+    Token { session: jf.Session, got: Result<Option<str>, jsystem.SecretError> }
+    TokenKept { session: jf.Session, token: str, error: Option<jsystem.SecretError> }
+    TokenDropped(Option<jsystem.SecretError>)
+    Synced(Vec<Synced>)
+    Moved { done: Vec<jf.DownloadKey>, failed: u64, to: str }
+    Updates { track: jf.Channel, answer: Result<Option<jupdate.Available>, str> }
+    Reported
+    Stopped
+    Markers { id: str, markers: jf.Markers }
+    Sequence { id: str, items: Vec<jf.Item> }
+    Cues { id: str, track: i32, format: jf.SubFormat, text: str, fonts: Vec<Vec<u8>> }
+    NoCues(str)
+    Fetching { id: str, done: u64, total: Option<u64> }
+    Fetched { id: str, how: jnet.Downloaded }
+}
+
+/// A stream the server has agreed to, and what its source holds.
+pub struct StreamReady {
+    pub id: str = ""
+    pub choice: jnet.StreamChoice = jnet.StreamChoice {}
+    pub source: jf.Source = jf.Source {}
+    pub subs: Vec<jf.SubTrack> = []
+    pub shown: Option<i32> = .None
+    pub burned_in: Option<i32> = .None
+    pub start: Option<f64> = .None
+}
+
+/// A job for an account. `generation` is the account-in-use's count when it was queued: an answer for
+/// an earlier one is dropped.
+pub struct Ask { pub account: jnet.Account, pub generation: u64, pub job: Job }
+pub struct Answer { pub generation: u64, pub done: Done }
+
+pub const PAGE_SIZE: u64 = 200
+pub const RANDOM_PAGE_SIZE: u64 = 100
+pub const RESUME_LIMIT: u64 = 16
+pub const SIMILAR_LIMIT: u64 = 12
+pub const SEARCH_LIMIT: u64 = 100
+
+/// Takes jobs until the queue closes.
+pub fn work(asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Wake, jsystem.SecretNative, jplayer.Native } {
+    // Reused from one picture to the next: a full-size decode is most of a worker's memory.
+    let scratch: Vec<u8> = []
+    loop {
+        let ask = asks.recv() catch { _ => return }
+        if ask.job is .SignIn { url, attempt, known } {
+            sign_in_at(ask.account, url, attempt, known, answers)
+            continue
+        }
+        let done = run(ask.account, move ask.job, mut scratch)
+        if answers.try_send(Answer { generation: ask.generation, done: move done }).is_err() { return }
+        Wake.wake()
+    }
+}
+
+priv fn run(a: jnet.Account, move job: Job, mut scratch: Vec<u8>) -> Done needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, jsystem.SecretNative, jplayer.Native } {
+    match move job {
+        .Libraries => Done.Libraries(try { jnet.views(a)? })
+        .Resume => Done.Resume(try { jnet.resume(a, RESUME_LIMIT)? })
+        .Listing { id, query, at, load, random, ids } => {
+            if !random {
+                let answer = try { jnet.listing(a, query, at, PAGE_SIZE)? }
+                return Done.Listing { id, at, load, answer: move answer, order: [] }
+            }
+            let order: Vec<str> = []
+            let answer = try {
+                if at == 0 {
+                    order = jnet.shuffled_ids(a, query)?
+                    ids = order[0..std.num.min(order.len(), RANDOM_PAGE_SIZE)].to_vec()
+                }
+                jf.Items { items: jnet.items_in_order(a, ids)?, total_record_count: order.len() }
+            }
+            Done.Listing { id, at, load, answer: move answer, order: move order }
+        }
+        .Details { id } => { let answer = try { jnet.details(a, id)? }; Done.Details { id, answer: move answer } }
+        .Similar { id } => { let answer = try { jnet.similar(a, id, SIMILAR_LIMIT)? }; Done.Similar { id, answer: move answer } }
+        .Picture { art } => {
+            let pixels = picture(a, art, mut scratch)
+            Done.Picture { key: move art.key, pixels: move pixels }
+        }
+        .Filters { library } => { let answer = try { jnet.filter_options(a, library)? }; Done.Filters { id: library.id.clone(), answer: move answer } }
+        .Search { term } => { let answer = try { jnet.search(a, term, SEARCH_LIMIT)? }; Done.Search { term, answer: move answer } }
+        .Mark { id, played, newly } => {
+            let at: Option<u64> = if newly { .Some(jstore.now_secs()) } else { .None }
+            let sent = try { jnet.set_user_data(a, id, 0.0, played, at)? }
+            Done.Marked { id, played, error: sent.err() }
+        }
+        .SignIn { .. } => Done.Reported
+        .OpenStream { request, wish } => { let answer = try { open_stream(a, wish)? }; Done.Stream { request, answer: move answer } }
+        .SeekStream { request, item, quality, formats, source, tracks } => {
+            let answer = try { jnet.stream_for_seek(a, item, quality, formats.device_profile(), source, tracks)? }
+            Done.Reopened { request, answer: move answer }
+        }
+        .Progress { id, choice, position, paused } => { let _ = try { jnet.report_progress(a, id, choice, position, paused)? }; Done.Reported }
+        .Turnover { stop, start } => {
+            let stopped = false
+            if stop is .Some(x) {
+                let _ = try { jnet.report_stopped(a, x.id, x.choice, x.position)? }
+                // The server marks an item played only past its own threshold, which leaving at the
+                // credits may not reach. After the stop, so the stop can't undo it.
+                if x.watched_all { let _ = try { jnet.set_user_data(a, x.id, 0.0, true, .Some(jstore.now_secs()))? } }
+                stopped = true
+            }
+            if start is .Some(x) { let _ = try { jnet.report_start(a, x.id, x.choice, x.position)? } }
+            if stopped { Done.Stopped } else { Done.Reported }
+        }
+        .Formats => Done.Formats(installed_formats())
+        .Policy => {
+            if (try { jnet.current_user(a)? }).ok() is .Some(u) && u.policy is .Some(p) { return Done.Policy(p.enable_content_downloading) }
+            Done.Reported
+        }
+        .Token(x) => {
+            let got: Result<Option<str>, jsystem.SecretError> = try {
+                if jsystem.read_secret(service_of(x.server_id), x.user_id)? is .Some(b) { Option<str>.Some(std.text.from_utf8_lossy(b)) } else { Option<str>.None }
+            }
+            Done.Token { session: x, got: move got }
+        }
+        .KeepToken { session, token } => {
+            let kept = try { jsystem.store_secret(service_of(session.server_id), session.user_id, std.bytes.of_str(token))? }
+            Done.TokenKept { session, token, error: kept.err() }
+        }
+        .DropToken { session, tell } => {
+            if tell && (try { jsystem.read_secret(service_of(session.server_id), session.user_id)? }).ok() is .Some(.Some(b)) {
+                let _ = try { jnet.logout(jnet.Account { base: session.server_url.clone(), user: session.user_id.clone(), token: std.text.from_utf8_lossy(b), ..a.clone() })? }
+            }
+            let gone = try { let _ = jsystem.delete_secret(service_of(session.server_id), session.user_id)? }
+            Done.TokenDropped(gone.err())
+        }
+        .LogOut { account } => { let _ = try { jnet.logout(account)? }; Done.Reported }
+        .Sync { records } => Done.Synced(sync_with(a, records))
+        .MoveDownloads { moves, to } => { let (done, failed) = move_downloads(moves, to); Done.Moved { done, failed, to } }
+        .CleanPartials { dirs, pending } => { let _ = jstore.remove_stray_partials(dirs, pending); Done.Reported }
+        .Updates { repository, track } => {
+            let answer: Result<Option<jupdate.Available>, str> = match try { jnet.releases(repository, jupdate.LISTED)? } {
+                .Ok(json) => match try { jupdate.parse_releases(json)? } {
+                    .Ok(listed) => .Ok(jupdate.newer(listed, running_version(), track))
+                    .Err(_) => .Err("GitHub's answer made no sense")
+                }
+                .Err(e) => .Err(e.message())
+            }
+            Done.Updates { track, answer: move answer }
+        }
+        .Markers { id } => { let markers = jnet.markers(a, id); Done.Markers { id, markers: move markers } }
+        .Sequence { item } => { let items = jnet.sequence(a, item) ?? []; Done.Sequence { id: item.id.clone(), items: move items } }
+        .Cues { id, source, track, dir, file, fonts, key } => {
+            let got: Option<(jf.SubFormat, str)> = if file is .Some(name) {
+                if (try { std.sys.Fs.read_text(std.path.join(dir, name))? }).ok() is .Some(text) { .Some((track.format, text)) } else { .None }
+            } else { (try { jnet.subtitle(a, id, source, track)? }).ok() }
+            let .Some(g) = got else { return Done.NoCues(track.label.clone()) }
+            let faces: Vec<Vec<u8>> = []
+            if g.0.is_styled() {
+                for f in fonts {
+                    let face: Option<Vec<u8>> = if file is .None { (try { jnet.subtitle_font(a, id, source, f)? }).ok() } else { (try { std.sys.Fs.read(std.path.join(dir, jstore.font_file(key, f)))? }).ok() }
+                    if face is .Some(b) { faces.push(b.clone()) }
+                }
+            }
+            Done.Cues { id, track: track.index, format: g.0, text: g.1.clone(), fonts: move faces }
+        }
+    }
+}
+
+/// Asks the server how to play `item`, and again for the tracks wanted when they aren't what it would
+/// pick itself. A bitmap subtitle track is burned in, which makes it a transcode.
+priv fn open_stream(a: jnet.Account, w: StreamWish) -> StreamReady needs { http.Client } fails { jnet.ApiError } {
+    let profile = w.formats.device_profile()
+    let info = jnet.playback_info(a, w.item.id, w.quality, profile)?
+    let source = if info.media_sources.get_view(0) is .Some(x) { x.to_owned() } else { fail jnet.ApiError.Other("The server offered no playable source") }
+    let subs = source.subtitle_tracks()
+    let chosen = source.pick_audio(w.language)
+    let shown = w.subtitles.choose(subs)
+    if w.tracks is .Some(t) {
+        if t.audio is .Some(_) { chosen = t.audio }
+        shown = .None
+        for x in subs { if t.subtitle == Option<i32>.Some(x.index) { shown = t.subtitle } }
+    }
+    let burned_in: Option<i32> = .None
+    for x in subs { if shown == Option<i32>.Some(x.index) && !x.text { burned_in = shown } }
+    let same = chosen is .None || (chosen == source.file_default_audio() && chosen == source.default_audio_stream_index)
+    let ask = jnet.Tracks { audio: if same { .None } else { chosen }, subtitle: jf.burn_in_request(subs, shown) }
+    if (ask.audio is .Some(_)) || (ask.subtitle is .Some(_)) { info = jnet.playback_info_with_tracks(a, w.item.id, w.quality, profile, source.id, ask)? }
+    let choice = jnet.stream_url(a, w.item, info, w.quality, chosen, w.formats)?
+    StreamReady { id: w.item.id.clone(), choice, source, subs, shown, burned_in, start: w.start }
+}
+
+priv fn is_cancelled(list: std.sync.Mutex<Vec<str>>, id: str) -> bool { list.with { mut ids => ids.contains(id) } }
+
+/// Runs downloads until their queue closes. `cancelled` holds the ids of those to stop.
+pub fn fetch(asks: std.sync.Channel<Fetch>, answers: std.sync.Channel<Answer>, cancelled: std.sync.Mutex<Vec<str>>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Wake } {
+    loop {
+        let f = asks.recv() catch { _ => return }
+        let id = "${f.request.server_id}/${f.request.item.id}"
+        let how = jnet.download(f.account, f.request, { => is_cancelled(cancelled, id) }) { done, total => tell(answers, Done.Fetching { id: id.clone(), done, total }) }
+        cancelled.with { mut list => list.retain { x => x != id } }
+        tell(answers, Done.Fetched { id, how: move how })
+    }
+}
+pub struct Fetch { pub account: jnet.Account, pub request: jnet.DownloadRequest }
+
+/// Signs in to the server at `url` with Quick Connect: gets a code, then asks every two seconds whether
+/// it's been approved, for the ten minutes Jellyfin keeps one.
+priv fn sign_in_at(a: jnet.Account, url: str, attempt: u64, known: Vec<str>, answers: std.sync.Channel<Answer>) needs { http.Client, std.sys.Clock, std.tasks.Tasks, Wake } {
+    let to = jnet.Account { base: url.clone(), user: "", token: "", ..a.clone() }
+    try {
+        let info = jnet.public_info(to)?
+        if known.contains(info.id) { tell(answers, Done.SignInFailed { attempt, why: "You're already signed in to ${info.server_name}." }); return }
+        if !jnet.quick_connect_enabled(to)? {
+            tell(answers, Done.SignInFailed { attempt, why: "Quick Connect is turned off on this server. An administrator can enable it in Dashboard → General." })
+            return
+        }
+        let qc = jnet.quick_connect_initiate(to)?
+        tell(answers, Done.Code { attempt, server: info.server_name.clone(), code: qc.code.clone() })
+        for _i in 0..300 {
+            std.tasks.sleep(std.time.seconds(2)) catch { _ => return }
+            if !jnet.quick_connect_state(to, qc.secret)?.authenticated { continue }
+            let auth = jnet.authenticate_with_quick_connect(to, qc.secret)?
+            let session = jf.Session {
+                server_url: url.clone(), server_id: info.id.clone(), server_name: info.server_name.clone()
+                user_id: auth.user.id.clone(), user_name: auth.user.name.clone()
+                can_download: if auth.user.policy is .Some(p) { p.enable_content_downloading } else { true }
+            }
+            tell(answers, Done.SignedIn { attempt, session, token: auth.access_token.clone() })
+            return
+        }
+        tell(answers, Done.SignInFailed { attempt, why: "This code expired. Go back and start again." })
+    } catch { e => tell(answers, Done.SignInFailed { attempt, why: e.message() }) }
+}
+
+priv fn tell(answers: std.sync.Channel<Answer>, move done: Done) needs { Wake } {
+    let _ = answers.try_send(Answer { generation: 0, done: move done })
+    Wake.wake()
+}
+
+/// `art`'s pixels at the size it shows at: from the pictures folder, else fetched into it. Only this
+/// size is kept in memory; the original stays on disk.
+priv fn picture(a: jnet.Account, art: Art, mut scratch: Vec<u8>) -> Option<Pixels> needs { http.Client, std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read(art.file) catch { _ => {
+        if art.path.is_empty() { return .None }
+        let fresh = jnet.image_bytes(a, art.path) catch { _ => return .None }
+        let _ = try std.sys.Fs.write_atomic(art.file, fresh)
+        move fresh
+    } }
+    decode_to(bytes, art.w, art.h, mut scratch)
+}
+
+/// The fewest eighths of a JPEG `sw` by `sh` that still cover `w` by `h`. The decoder does 1, 2, 4 and 8.
+pub fn eighths(sw: u32, sh: u32, w: u32, h: u32) -> u32 {
+    let n: u32 = 8
+    while n > 1 && sw * (n / 2) / 8 >= w && sh * (n / 2) / 8 >= h { n /= 2 }
+    n
+}
+
+/// Decodes `bytes` to fill `w` by `h`, cropping what overflows. A JPEG decodes at the smallest size
+/// that still covers it, which skips most of the work for a poster.
+pub fn decode_to(bytes: [u8], w: u32, h: u32, mut scratch: Vec<u8>) -> Option<Pixels> {
+    let caps = image.Caps.default()
+    let .Some(head) = image.probe(bytes, caps) else { return .None }
+    if w == 0 || h == 0 || head.w == 0 || head.h == 0 { return .None }
+    let scale = eighths(head.w, head.h, w, h)
+    scratch.clear()
+    let source = try {
+        if head.format is .Jpeg {
+            let (sw, sh) = image.decode_jpeg_into(bytes, caps, image.JpegOptions { scale }, mut scratch)?
+            image.Image { w: sw, h: sh, pixels: std.mem.take(mut scratch) }
+        } else {
+            image.decode(bytes, caps)?
+        }
+    } catch { _ => return .None }
+    let out = cover(source, w, h)
+    scratch = move source.pixels
+    out
+}
+
+/// `source` scaled to cover `w` by `h` and cut to it around its centre.
+priv fn cover(source: image.Image, w: u32, h: u32) -> Option<Pixels> {
+    let (sw, sh, tw, th) = (source.w.to_u64(), source.h.to_u64(), w.to_u64(), h.to_u64())
+    let wide = sw * th > sh * tw
+    let rw = if wide { (sw * th + sh - 1) / sh } else { tw }
+    let rh = if wide { th } else { (sh * tw + sw - 1) / sw }
+    let resized = image.resize(source, rw.to_u32(), rh.to_u32()) catch { _ => return .None }
+    if rw == tw && rh == th { return .Some(Pixels { w, h, rgba: move resized.pixels }) }
+    let (left, top) = ((rw - tw) / 2, (rh - th) / 2)
+    let rgba: Vec<u8> = Vec.with_capacity(tw * th * 4)
+    for y in 0..th {
+        let from = ((y + top) * rw + left) * 4
+        rgba.push_bytes(resized.pixels.view_of()[from..from + tw * 4])
+    }
+    .Some(Pixels { w, h, rgba: move rgba })
+}

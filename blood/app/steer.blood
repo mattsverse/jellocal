@@ -1,0 +1,206 @@
+/// Moving focus with the arrows: to the nearest control that way, on any page, as the Rust app does.
+/// Blood UI has Tab order only, so this looks at where the last frame put each control.
+namespace jellocal
+
+@derive(Copy, Eq, Show)
+pub enum Way { Up, Down, Left, Right }
+
+/// Where focus is, as of the last frame, and where it's been asked to go.
+pub struct Focus {
+    pub id: ui.Id = ui.Id.none()
+    /// Shown, as when the keys moved it, and in a text field.
+    pub shown: bool = false
+    pub typing: bool = false
+    pub at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// The visit it's in.
+    pub visit: u64 = 0
+    /// An arrow to follow once this frame is drawn; again after the page has scrolled, so many times.
+    pub way: Option<Way> = .None
+    pub tries: u8 = 0
+    /// A control to give focus to, as soon as it's there.
+    pub wanted: Option<ui.Id> = .None
+}
+
+/// A control that takes focus, and where it is in the window. It may be scrolled out of view.
+@derive(Copy)
+pub struct Spot { pub id: ui.Id, pub at: ui.Rect }
+
+priv fn mid_x(r: ui.Rect) -> f32 { r.x + r.w * 0.5 }
+priv fn mid_y(r: ui.Rect) -> f32 { r.y + r.h * 0.5 }
+
+/// How far `to` is from `from` going `way`; `.None` when it isn't that way. Drifting sideways counts
+/// more than going on, and not at all while the two overlap across the direction, so a column or a row
+/// is followed before jumping to another.
+pub fn distance(from: ui.Rect, to: ui.Rect, way: Way) -> Option<f32> {
+    let (ahead, aside, overlap) = match way {
+        .Up => (from.y - (to.y + to.h), mid_x(to) - mid_x(from), to.x < from.x + from.w && from.x < to.x + to.w)
+        .Down => (to.y - (from.y + from.h), mid_x(to) - mid_x(from), to.x < from.x + from.w && from.x < to.x + to.w)
+        .Left => (from.x - (to.x + to.w), mid_y(to) - mid_y(from), to.y < from.y + from.h && from.y < to.y + to.h)
+        .Right => (to.x - (from.x + from.w), mid_y(to) - mid_y(from), to.y < from.y + from.h && from.y < to.y + to.h)
+    }
+    // A hair of overlap still counts as beyond: neighbours can share an edge.
+    if ahead < -1.0 { return .None }
+    // Sideways, only what's level: Right at a row's end stays rather than dropping to the next row.
+    if !overlap && (way is .Left | .Right) { return .None }
+    .Some(ahead.max(0.0) + aside.abs() * (if overlap { 0.1 } else { 2.0 }))
+}
+
+/// The nearest of `spots` from the control `from`, going `way`.
+pub fn nearest(spots: [Spot], from: Spot, way: Way) -> Option<Spot> {
+    let best: Option<Spot> = .None
+    let least: f32 = 1.0e30
+    for s in spots {
+        if s.id == from.id { continue }
+        if distance(from.at, s.at, way) is .Some(d) && d < least { least = d; best = .Some(s) }
+    }
+    best
+}
+
+/// Where the arrows start when nothing has focus: the control nearest the page's top left, or the
+/// header's for Up.
+pub fn first(spots: [Spot], way: Way) -> Option<Spot> {
+    let best: Option<Spot> = .None
+    let least: f32 = 1.0e30
+    for s in spots {
+        if (s.at.y >= TITLEBAR) == (way is .Up) { continue }
+        let d = s.at.y + s.at.x * 0.5
+        if d < least { least = d; best = .Some(s) }
+    }
+    best
+}
+
+/// The scroll position that shows `at` whole, given the view it's in and where that's scrolled to.
+pub fn reveal(at: ui.Rect, seen: ui.Rect, offset: f32) -> f32 {
+    let margin: f32 = 24.0
+    if at.y < seen.y + margin { return (offset + at.y - seen.y - margin).max(0.0) }
+    let below = at.y + at.h + margin - (seen.y + seen.h)
+    if below > 0.0 { offset + below } else { offset }
+}
+
+/// Reads the last frame: where focus is, and follows an arrow from there. A control that went away while
+/// it had focus (a card taken off Continue watching) gives it to the nearest one left.
+pub fn find_focus(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, jplayer.Native } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        follow(mut s, mut lw.session.scene)
+        if s.focus.wanted is .Some(id) {
+            lw.session.scene.input_with(mut s, ui.Input.Focus { id }, { s, mut v => draw(s, mut v) }, { mut s, move m, move cmds => s.typed.push(move m); cmds })
+            lw.session.invalidate()
+        }
+    }
+}
+
+fn follow(mut s: App, mut sc: ui.Scene<Msg>) needs { jplayer.Native } {
+    let visit = s.pages[s.pages.len() - 1].n
+    let now = sc.focused()
+    if s.focus.wanted is .Some(id) {
+        if id == now || s.focus.tries == 0 { s.focus.wanted = .None } else { s.focus.tries -= 1; jplayer.wake() }
+    }
+    if now.is_none() && !s.focus.id.is_none() && s.focus.shown && s.focus.visit == visit && s.menu == Menu.None && s.playing is .None && s.focus.wanted is .None && s.focus.way is .None {
+        let near: Option<Spot> = .None
+        let least: f32 = 1.0e30
+        let from = s.focus.at
+        for x in spots(s, sc) {
+            let d = (mid_x(x.at) - mid_x(from)).abs() + (mid_y(x.at) - mid_y(from)).abs()
+            if d < least { least = d; near = .Some(x) }
+        }
+        if near is .Some(x) { s.go_to(x.id) }
+    }
+    let shown = !now.is_none() && sc.focus_visible()
+    let typing = sc.field_route(now) is .Some(_)
+    // Which keys are the window's depends on these, so it's drawn again with them.
+    if shown != s.focus.shown || typing != s.focus.typing || now != s.focus.id { s.focus.shown = shown; s.focus.typing = typing; s.focus.id = now; sc.invalidate(); jplayer.wake() }
+    s.focus.visit = visit
+    if sc.rect_of(now) is .Some(at) { s.focus.at = at }
+    if s.menu != Menu.None && s.menu_at is .None {
+        // Its button: the one with focus, or under the pointer. With neither, the player's own.
+        let by = if s.focus.shown { now } else { sc.hovered() }
+        s.menu_at = .Some(sc.rect_of(by) ?? ui.Rect { x: s.w - 60.0, y: s.h - CONTROLS, w: 40.0, h: CONTROLS })
+        sc.invalidate()
+        jplayer.wake()
+    }
+    let .Some(way) = s.focus.way else { return }
+    let all = spots(s, sc)
+    let from: Option<Spot> = .None
+    for x in all { if x.id == now { from = .Some(x) } }
+    s.focus.way = .None
+    let down: f32 = match way { .Down => 1.0, .Up => -1.0, _ => 0.0 }
+    let to: Option<Spot> = .None
+    if from is .Some(f) {
+        // Up and down, what's in the same view comes before what's outside it, even when it has to
+        // scroll in first: only the view's end leads out.
+        if down != 0.0 && scroller(sc, f.id) is .Some(i) {
+            let end = sc.slab.v.decl.end[i].to_u64()
+            let within: Vec<Spot> = []
+            for x in all { if sc.slab.v.decl.find(x.id) is .Some(n) && n.to_u64() > i && n.to_u64() < end { within.push(x) } }
+            to = nearest(within, f, way)
+            if to is .None && s.focus.tries > 0 && s.scroll_view(mut sc, i, down * 260.0) {
+                s.focus.tries -= 1
+                s.focus.way = .Some(way)
+                jplayer.wake()
+                return
+            }
+        }
+        if to is .None { to = nearest(all, f, way) }
+    } else { to = first(all, way) }
+    if to is .Some(t) {
+        s.scroll_to_show(mut sc, t)
+        s.go_to(t.id)
+    }
+}
+
+priv fn App.go_to(mut s: App, id: ui.Id) needs { jplayer.Native } {
+    s.focus.wanted = .Some(id)
+    s.focus.tries = 4
+    jplayer.wake()
+}
+
+/// The controls that can take focus. Under a dialog, only its own.
+priv fn spots(s: App, sc: ui.Scene<Msg>) -> Vec<Spot> {
+    let d = sc.slab.v.decl
+    let out: Vec<Spot> = []
+    // A dialog is declared after everything it covers.
+    let under: u64 = if s.has_dialog() && d.find(ui.key("window").child("root")) is .Some(page) { d.end[page.to_u64()].to_u64() } else { 0 }
+    for i in under..d.len() {
+        let id = d.id[i]
+        if id.is_none() || sc.control(id) is .None { continue }
+        let .Some(at) = sc.rect_of(id) else { continue }
+        // The page itself takes the wheel; it isn't a control.
+        if at.w <= 0.0 || at.h <= 0.0 || (at.w >= s.w * 0.9 && at.h > 60.0) { continue }
+        out.push(Spot { id, at })
+    }
+    out
+}
+
+/// The scroll view around node `id`, by its place in the frame.
+priv fn scroller(sc: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
+    let d = sc.slab.v.decl
+    let .Some(node) = d.find(id) else { return .None }
+    let found: Option<u64> = .None
+    for i in 0..node.to_u64() { if d.end[i].to_u64() > node.to_u64() && (d.kind[i] is .Scroll | .List { .. }) { found = .Some(i) } }
+    found
+}
+
+/// Scrolls `t` into view.
+priv fn App.scroll_to_show(mut s: App, mut sc: ui.Scene<Msg>, t: Spot) {
+    let .Some(i) = scroller(sc, t.id) else { return }
+    let id = sc.slab.v.decl.id[i]
+    let .Some(seen) = sc.rect_of(id) else { return }
+    let by = reveal(t.at, seen, 1.0e6) - 1.0e6
+    if by != 0.0 { let _ = s.scroll_view(mut sc, i, by) }
+}
+
+priv fn App.scroll_view(mut s: App, mut sc: ui.Scene<Msg>, i: u64, by: f32) -> bool {
+    let d = sc.slab.v.decl
+    if d.kind[i] is .List { .. } { s.unasked = true; return s.list.scroll_by(by) }
+    let id = d.id[i]
+    let .Some(seen) = sc.rect_of(id) else { return false }
+    let bottom = seen.y
+    for k in i + 1..d.end[i].to_u64() { if sc.rect_of(d.id[k]) is .Some(at) { bottom = bottom.max(at.y + at.h) } }
+    let most = (bottom - seen.y - seen.h + sc.scroll_of(id) + PAD).max(0.0)
+    let moved = sc.eph.scroll_by(id, by, most, sc.now_ns)
+    if moved { sc.invalidate() }
+    moved
+}

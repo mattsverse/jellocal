@@ -1,0 +1,68 @@
+namespace jf
+
+priv fn boxed(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((body.len() + 8).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// `ftyp`, then a `moov` down to an `stsd` with one `entry`, then some `mdat`.
+priv fn mp4_with(entry: str) -> Vec<u8> {
+    let stsd: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 1]
+    stsd.append_move(boxed(entry, Vec.filled<u8>(20, 7)))
+    let inner = boxed("stsd", stsd)
+    for kind in ["stbl", "minf", "mdia", "trak", "moov"] { inner = boxed(kind, inner) }
+    let file = boxed("ftyp", b"isom\x00\x00\x02\x00")
+    file.append_move(inner)
+    file.append_move(boxed("mdat", Vec.filled<u8>(64, 9)))
+    file
+}
+
+/// `file` with every tag found written over.
+priv fn retagged(file: Vec<u8>) -> Vec<u8> {
+    let out = file.clone()
+    for at in hev1_tags(file.len(), { at, count => file.slice(at, at + count) }) {
+        for i in 0..HVC1.len() { out[at + i] = HVC1[i] }
+    }
+    out
+}
+
+test "hev1 is renamed and nothing else touched" {
+    let before = mp4_with("hev1")
+    let after = retagged(before)
+    assert after == mp4_with("hvc1") && after != before
+    // Running again changes nothing.
+    assert hev1_tags(after.len(), { at, count => after.slice(at, at + count) }).is_empty()
+}
+
+test "other files are left alone" {
+    let avc = mp4_with("avc1")
+    assert retagged(avc) == avc
+    let text: Vec<u8> = b"not an mp4 at all"
+    assert retagged(text) == text && retagged([]).is_empty()
+    // Cut off partway through the sample tables.
+    let cut = mp4_with("hev1").slice(0, 60)
+    assert retagged(cut) == cut
+}
+
+test "a wide box size is read" {
+    let file: Vec<u8> = b"\x00\x00\x00\x01free\x00\x00\x00\x00\x00\x00\x00\x10"
+    file.append_move(mp4_with("hev1"))
+    let want: Vec<u8> = b"\x00\x00\x00\x01free\x00\x00\x00\x00\x00\x00\x00\x10"
+    want.append_move(mp4_with("hvc1"))
+    assert retagged(file) == want
+}
+
+test "boxes nested absurdly deep are walked without recursing" {
+    let file: Vec<u8> = []
+    let deep: u64 = 20_000
+    for i in 0..deep {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(((deep - i) * 8).to_u32())
+        b.push_str("moov")
+        file.append_move(std.bytes.Bytes.into_vec(move b))
+    }
+    assert hev1_tags(file.len(), { at, count => file.slice(at, at + count) }).is_empty()
+}

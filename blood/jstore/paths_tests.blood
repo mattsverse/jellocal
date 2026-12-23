@@ -1,0 +1,67 @@
+namespace jstore
+
+test "the data folder can be chosen" {
+    assert Paths.from_env({ n => if n == "JELLOCAL_DATA_DIR" { .Some("/elsewhere") } else { .Some("/home/me") } }).root == "/elsewhere"
+    let usual = Paths.from_env({ n => if n == "HOME" { .Some("/home/me") } else { .None } })
+    if std.os.target() is .MacOs { assert usual.root == "/home/me/Library/Application Support/jellocal" }
+    if std.os.target() is .Linux { assert usual.root == "/home/me/.local/share/jellocal" }
+    assert Paths.from_env({ _ => .None }).root == ".jellocal"
+}
+
+test "downloads go to the folder picked, else the app's own" {
+    let paths = Paths { root: "/r" }
+    assert paths.downloads_dir(jf.Settings {}) == "/r/media"
+    assert paths.downloads_dir(jf.Settings { download_dir: .Some("/big") }) == "/big"
+}
+
+test "file names are sanitized" {
+    let paths = Paths { root: "/r" }
+    assert media_file_in(paths.media_dir(), key("s/..", "../../etc"), "mp4/../x") == "/r/media/s_etc.mp4x"
+    assert paths.image_file("a/b", "é1") == "/r/images/ab-1.img"
+    assert subtitle_file_in("/d", key("s", "a"), 3, .Ass) == "/d/s_a.sub3.ass"
+    assert subtitle_file_in("/d", key("s", "a"), 3, .ConvertedAss) == "/d/s_a.sub3.vtt"
+    assert font_file(key("s", "a"), 7) == "s_a.font7"
+    assert sanitize(std.text.repeat("ab", 50)).len() == 64
+}
+
+test "move_file moves and replaces nothing else" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let from = dir.join("a.mp4")?
+        let to = dir.join("new/place/a.mp4")?
+        write_atomic(from, "media")?
+        move_file(from, to)?
+        assert !std.sys.Fs.exists(from)?
+        assert std.sys.Fs.read_text(to)? == "media"
+        assert std.sys.Fs.list(dir.join("new/place")?)?.len() == 1
+    }
+}
+
+/// The way taken between two volumes, which a test can't count on having.
+test "a copy between volumes keeps every byte and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let from = dir.join("a.mp4")?
+        let to = dir.join("b.mp4")?
+        let media = std.text.repeat("0123456789", 60_000)
+        write_atomic(from, media)?
+        copy_then_remove(from, to)?
+        assert std.sys.Fs.read_text(to)? == media
+        let left = std.sys.Fs.list(dir.path())?
+        assert left.len() == 1 && left[0].name == "b.mp4"
+    }
+}
+
+test "write_atomic makes the folder and replaces what was there" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("images/a-b.img")?
+        write_atomic(path, "one")?
+        write_atomic(path, "two")?
+        assert std.sys.Fs.read_text(path)? == "two"
+        assert std.sys.Fs.list(dir.join("images")?)?.len() == 1
+    }
+}

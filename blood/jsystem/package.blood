@@ -1,0 +1,34 @@
+/// What the system offers besides a window: light or dark, keeping the display on, media keys and
+/// "now playing", game controllers, the folder picker, opening links and folders, and the secret store, over the C
+/// shim in native/. Not `ui.desktop`: it does nothing on Linux yet, and Blood 0.0.19 won't link it on
+/// Windows.
+/// The app adds `Dep { name: "jsystem", allow_ffi: true }` and wires `provide { jsystem.Native }`,
+/// and `jsystem.SecretNative` for secrets.
+Package {
+    name: "jsystem"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["js_*"]
+        common: Link {
+            c_sources: ["native/events.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c17", "-Wall", "-Wextra"]
+        }
+        macos: Link {
+            c_sources: ["native/system_mac.m", "native/desktop_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "GameController", "IOKit", "MediaPlayer", "Security"]
+        }
+        linux: Link {
+            c_sources: ["native/bus_linux.c", "native/pads_linux.c", "native/desktop_linux.c", "native/secrets_linux.c"]
+            c_flags: ["-I/usr/include/glib-2.0", "-I/usr/include/gio-unix-2.0", "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include"]
+            libs: ["gio-2.0", "gobject-2.0", "glib-2.0", "m", "pthread"]
+            ld_flags: ["-L/usr/lib/x86_64-linux-gnu"]
+        }
+        windows: Link {
+            c_sources: ["native/system_win.c", "native/pads_win.c", "native/desktop_win.c", "native/secrets_win.c"]
+            c_flags: ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["advapi32", "ole32", "runtimeobject", "shell32", "user32", "uuid"]
+        }
+    } }
+}

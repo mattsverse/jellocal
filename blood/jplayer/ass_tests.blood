@@ -1,0 +1,75 @@
+namespace jplayer
+
+test "a moving drawing follows the presented frame in a letterboxed video" {
+    // A red vector square needs no particular system font or font metrics.
+    let script = r"[Script Info]
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,24,&H000000FF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\move(100,50,500,50)\p1}m 0 0 l 20 0 20 20 0 20"
+    provide { Native } {
+        let .Some(ass) = Ass.open(script, []) else { fail std.NotFound {} }
+        assert ass.update(1, 1280, 720, 1.0)
+        let first = ass.place(640.0, 480.0) ?? Rect {}
+        assert (first.x - 200.0).abs() < 2.0
+        assert (first.y - 110.0).abs() < 2.0
+        assert ass.pixels.len() == ass.width.to_u64() * ass.height.to_u64() * 4
+        let red = false
+        for i in 0..ass.pixels.len() / 4 { if ass.pixels.view_of()[i * 4..i * 4 + 4] == [255, 0, 0, 255] { red = true } }
+        assert red
+        // The held picture keeps its subtitle.
+        assert !ass.update(1, 1280, 720, 3.0)
+        assert ass.update(2, 1280, 720, 3.0)
+        assert ((ass.place(640.0, 480.0) ?? Rect {}).x - 400.0).abs() < 2.0
+        assert ass.update(3, 1280, 720, 4.0)
+        assert ass.place(640.0, 480.0) is .None
+        ass.close()
+        assert !ass.update(4, 1280, 720, 1.0)
+    }
+}
+
+test "text is drawn in the system's fonts" {
+    let script = r"[Script Info]
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,No Such Font,48,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,20,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,Hello, 世界"
+    provide { Native } {
+        let .Some(ass) = Ass.open(script, []) else { fail std.NotFound {} }
+        assert ass.update(1, 1280, 720, 1.0)
+        assert ass.width > 200 && ass.height > 40
+        ass.close()
+    }
+}
+
+test "blending counts what's under by its own alpha" {
+    let rgba: Vec<u8> = Vec.filled(8, 0)
+    // Opaque blue on the second pixel, then half red over both.
+    blend(mut rgba, 2, 1, 0, 1, 0x0000ff00, [255])
+    blend(mut rgba, 2, 0, 0, 2, 0xff00007f, [255, 255])
+    assert rgba == [255, 0, 0, 128, 128, 0, 127, 255]
+}
+
+test "only masks wholly on the canvas are drawn" {
+    let canvas = canvas_for(3840, 2160)
+    assert canvas == Size { w: 1920, h: 1080 } && canvas_for(640, 480) == Size { w: 1920, h: 1440 } && canvas_for(0, 0) == Size { w: 1, h: 1 }
+    assert is_on(canvas, Image { width: 1920, height: 1080 })
+    assert !is_on(canvas, Image { width: 1920, height: 1080, x: 1 }) && !is_on(canvas, Image { width: 4, height: 4, y: -1 })
+    assert !is_on(canvas, Image { width: 0, height: 4 })
+    assert covered(canvas, [Image { width: 10, height: 20, x: 5, y: 7 }, Image { width: 4, height: 4, x: 30, y: 2 }]) == (5, 2, 34, 27)
+}
+
+test "fonts stop at the budget" {
+    let fonts: Vec<Vec<u8>> = [Vec.filled(4, 0), Vec.filled(4, 0), Vec.filled(1, 0)]
+    assert fonts_within(fonts, 9) == 3 && fonts_within(fonts, 8) == 2 && fonts_within(fonts, 7) == 1 && fonts_within([], 7) == 0
+}

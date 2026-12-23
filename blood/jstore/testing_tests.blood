@@ -1,0 +1,66 @@
+/// What the other test files share.
+namespace jstore
+
+priv fn scratch() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("jstore")?
+}
+
+priv fn paths_in(dir: std.r#test.TempDir) -> Paths { Paths { root: dir.path() } }
+
+priv fn session(server: str, user: str) -> jf.Session {
+    jf.Session {
+        server_url: "https://$server.example",
+        server_id: server.clone(),
+        server_name: "$server name",
+        user_id: "$user-id",
+        user_name: user.clone(),
+        can_download: true,
+        token_fallback: .Some("t"),
+    }
+}
+
+priv fn key(server: str, item: str) -> jf.DownloadKey { jf.DownloadKey { server_id: server.clone(), item_id: item.clone() } }
+
+priv fn record(server: str, id: str, kind: str, series: Option<str>, episode: i32) -> jf.DownloadRecord {
+    jf.DownloadRecord {
+        item: jf.Item {
+            id: id.clone(),
+            name: "n$id",
+            kind: kind.clone(),
+            series_name: series.clone(),
+            index_number: .Some(episode),
+        },
+        server_id: server.clone(),
+        file: "${file_stem(key(server, id))}.mp4",
+        size: 1,
+    }
+}
+
+priv fn movie(server: str, id: str) -> jf.DownloadRecord { record(server, id, "Movie", .None, 0) }
+
+/// Saves `rec` with its server (downloads reference one) and a file on disk.
+priv fn put(mut store: Store, paths: Paths, rec: jf.DownloadRecord) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    store.save_session(session(rec.server_id, "u"))?
+    write_atomic(record_path(rec, paths), "x")?
+    store.put_download(rec)?
+}
+
+/// What the `sqlite3` command answers, trimmed.
+priv fn sqlite3(path: str, sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sqlite3")
+    std.sys.arg(mut cmd, "-batch")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "PRAGMA foreign_keys=ON; $sql")
+    let out = std.sys.Process.run(cmd)?
+    "${out.stdout.trim()}${out.stderr.trim()}"
+}
+
+/// The first column of what `sql` answers, as text.
+priv fn saved(mut store: Store, sql: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let set = store.db.query(sql)?
+    let out: Vec<str> = []
+    for i in 0..set.len() {
+        if set.cell(i, 0) is .Some(v) { out.push(v.as_str() ?? "") }
+    }
+    out
+}

@@ -1,0 +1,54 @@
+/// Artwork (posters, backdrops, people's photos), cached on disk by item id and image tag, so
+/// downloaded items keep theirs offline.
+namespace jnet
+
+pub const POSTER_HEIGHT: u32 = 480
+/// Backdrops fill the top of a detail page, edge to edge.
+pub const BACKDROP_WIDTH: u32 = 1920
+
+/// The poster, cover or photo; or the backdrop.
+@derive(Copy, Eq, Show)
+pub enum ArtKind { Primary, Backdrop }
+
+/// One image of one item: enough to find it in the cache or fetch it.
+@derive(Eq)
+pub struct Art { pub item_id: str = "", pub tag: str = "", pub kind: ArtKind = ArtKind.Primary }
+
+pub fn Art.primary(item_id: str, tag: str) -> Art { Art { item_id: item_id.clone(), tag: tag.clone() } }
+
+pub fn Art.backdrop(item_id: str, tag: str) -> Art { Art { item_id: item_id.clone(), tag: tag.clone(), kind: ArtKind.Backdrop } }
+
+/// Where it is on the server, for [`image_bytes`]: scaled there to the size it's kept at.
+pub fn Art.path(art: Art) -> str {
+    let id = enc(art.item_id)
+    let tag = enc(art.tag)
+    match art.kind {
+        .Primary => "/Items/$id/Images/Primary?tag=$tag&maxHeight=${POSTER_HEIGHT}&quality=90"
+        .Backdrop => "/Items/$id/Images/Backdrop/0?tag=$tag&maxWidth=${BACKDROP_WIDTH}&quality=85"
+    }
+}
+
+/// Its file in the cache.
+pub fn Art.file(art: Art, paths: jstore.Paths) -> str {
+    match art.kind {
+        .Primary => paths.image_file(art.item_id, art.tag)
+        // Named apart from posters, whose files (named by id and tag) downloads point to.
+        .Backdrop => paths.image_file("${art.item_id}-backdrop", art.tag)
+    }
+}
+
+/// That file's name alone, as a download's record has it.
+pub fn Art.file_name(art: Art) -> str {
+    let folder = jstore.Paths {}
+    std.path.relative(folder.images_dir(), art.file(folder))
+}
+
+/// Fetches `art` into the cache, unless it's there already, and returns its file.
+pub fn keep_art(a: Account, paths: jstore.Paths, art: Art) -> str needs { http.Client, std.sys.Fs } fails { ApiError } {
+    let file = art.file(paths)
+    if !jstore.is_file(file) {
+        let bytes = image_bytes(a, art.path())?
+        jstore.write_atomic(file, bytes) catch { e => fail ApiError.Other(e.message()) }
+    }
+    file
+}

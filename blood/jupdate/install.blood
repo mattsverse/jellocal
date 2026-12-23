@@ -1,0 +1,122 @@
+/// How this copy of Jellocal was installed, and which of a release's files is for it.
+///
+/// Homebrew, apt and dnf track the files they installed, so for those the update is left to them.
+namespace jupdate
+
+/// The operating systems Jellocal ships for.
+@derive(Copy, Eq, Show)
+pub enum Platform { MacOs, Linux, Windows }
+
+/// The processors its Linux and Windows releases are built for. macOS has one download for both.
+@derive(Copy, Eq, Show)
+pub enum Arch { X86_64, Aarch64 }
+
+/// How this copy of Jellocal was installed, which decides how it's updated.
+@derive(Eq, Show)
+pub enum Install {
+    /// A macOS app bundle outside Homebrew, such as one dragged from the DMG to Applications.
+    App { bundle: str }
+    /// A binary unpacked from a release archive.
+    Binary { exe: str }
+    /// Installed by Homebrew, which updates it.
+    Homebrew
+    /// Installed from a .deb or .rpm, which the system's package manager updates.
+    Package
+    /// Built from source, or for a platform with no releases: updates aren't installed.
+    Unsupported
+}
+
+/// The platform this build runs on, if Jellocal ships for it.
+pub fn Platform.current() -> Option<Platform> {
+    match std.os.target() {
+        .MacOs => .Some(.MacOs)
+        .Linux => .Some(.Linux)
+        .Windows => .Some(.Windows)
+        _ => .None
+    }
+}
+
+/// How the copy running from `exe` (with symlinks resolved, such as Homebrew's in its bin folder) was
+/// installed. `repository` is the one its release was built in: a build without one, as any from source
+/// is, would be replaced by a release, so it's never updated.
+pub fn Install.detect(exe: str, repository: Option<str>) -> Install {
+    if repository is .None { return Install.Unsupported }
+    if Platform.current() is .Some(platform) { classify(exe, platform) } else { Install.Unsupported }
+}
+
+/// Whether an update can be put in place without the user's package manager.
+pub fn Install.can_install(i: Install) -> bool { i is .App(_) | .Binary(_) }
+
+/// What the user does to update, when Jellocal can't do it for them.
+pub fn Install.instructions(i: Install) -> Option<str> {
+    match i {
+        .App(_) | .Binary(_) => .None
+        .Homebrew => .Some("Jellocal was installed with Homebrew, which updates it.")
+        .Package => .Some("Jellocal was installed from a package. Download the new .deb or .rpm from the release page and install it as you did the first.")
+        .Unsupported => .Some("This copy of Jellocal can't update itself. Download the new version from the release page.")
+    }
+}
+
+/// How the executable at `exe`, with symlinks resolved, was installed on `platform`.
+pub fn classify(exe: str, platform: Platform) -> Install {
+    let slashed = if platform == Platform.Windows { exe.replace("\\", "/") } else { exe.clone() }
+    if slashed.split("/").contains("Cellar") { return Install.Homebrew }
+    match platform {
+        .MacOs => if app_bundle(exe) is .Some(bundle) { Install.App(bundle.clone()) } else { Install.Unsupported }
+        // The packages install to /usr/bin; /usr/local is the administrator's.
+        .Linux if exe.starts_with("/usr/") && !exe.starts_with("/usr/local/") => Install.Package
+        .Linux | .Windows => Install.Binary(exe.clone())
+    }
+}
+
+/// The `.app` an executable in `Contents/MacOS` belongs to.
+priv fn app_bundle(exe: str) -> Option<str> {
+    let .Ok(slash) = try std.text.rfind(exe, "/") else { return .None }
+    let .Ok(bundle) = try std.text.strip_suffix(exe[..slash], "/Contents/MacOS") else { return .None }
+    let is_app = std.path.extension_view_in(.Posix, bundle) is .Some(ext) && ext == "app"
+    if is_app { .Some(bundle) } else { .None }
+}
+
+/// The release asset holding `version` for `platform`, as `release.yml` names it.
+pub fn asset_name(version: Version, platform: Platform, arch: Arch) -> str {
+    let cpu = match arch {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+    match platform {
+        .MacOs => "Jellocal-$version-universal.zip"
+        .Linux => "jellocal-$version-$cpu-unknown-linux-gnu.tar.gz"
+        .Windows => "jellocal-$version-$cpu-pc-windows-msvc.zip"
+    }
+}
+
+/// The SHA-256 of `name` in a `sha256sum` listing, as it's written there.
+pub fn expected_sum(sums: str, name: str) -> Option<str> {
+    for raw in sums.lines() {
+        let line = raw.trim()
+        let end = std.text.skip_bytes(line, 0, { b => !std.text.is_ascii_space(b) })
+        let file = line[end..].trim()
+        // `sha256sum` marks binary-mode files with `*`.
+        if file.starts_with("*") { file = file[1..].clone() }
+        if file == name && is_sum(line[..end]) { return .Some(line[..end].clone()) }
+    }
+    .None
+}
+
+priv fn is_sum(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64 { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    true
+}
+
+/// The lowercase hex SHA-256 of `data`.
+pub fn sha256(data: [u8]) -> str {
+    let out: str = ""
+    for b in std.crypto.sha256(data) { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+    out
+}
+
+/// Whether `data` is the file a release's `SHA256SUMS` lists as `name`; `None` when it lists none.
+pub fn matches_sum(sums: str, name: str, data: [u8]) -> Option<bool> {
+    if expected_sum(sums, name) is .Some(sum) { .Some(std.text.ascii_lower_str(sum) == sha256(data)) } else { .None }
+}

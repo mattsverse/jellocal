@@ -1,0 +1,79 @@
+/// Drives the app through the scenes of ../../src/bench.rs, as `JELLOCAL_BENCH` names them, so both
+/// apps are measured doing the same work. It does nothing without that variable.
+namespace jellocal
+
+@derive(Copy, Eq)
+pub enum Scene { None, Home, Library, Scroll, Detail, Play, Settings, Search, Sort }
+
+@derive(Copy, Eq)
+pub enum Step { Connecting, Opened, Playing, Scrolling, Done }
+
+pub struct Bench {
+    pub scene: Scene = Scene.None
+    pub step: Step = Step.Connecting
+    pub since: u64 = 0
+    pub frames: u64 = 0
+}
+
+const SCROLL_STEP: f32 = 24.0
+const SCROLL_NS: u64 = 5_000_000_000
+
+pub fn Bench.named(name: str) -> Bench {
+    Bench { scene: match name {
+        "home" => Scene.Home
+        "library" => Scene.Library
+        "scroll" => Scene.Scroll
+        "detail" => Scene.Detail
+        "play" => Scene.Play
+        // Not measured: pages to look at.
+        "settings" => Scene.Settings
+        "search" => Scene.Search
+        "sort" => Scene.Sort
+        _ => Scene.None
+    } }
+}
+
+/// Whether it wants a look every frame: until the scene is ready, and while it scrolls.
+pub fn Bench.running(b: Bench) -> bool { b.scene != Scene.None && b.step != Step.Done }
+
+/// One look at the scene. Returns a line to print, when a step has just finished.
+pub fn App.look(mut s: App, now: u64) -> Option<str> {
+    if !s.bench.running() { return .None }
+    let .Ready(libraries) = s.libraries else { return .None }
+    if !(s.resume is .Ready(_)) { return .None }
+    let films: Option<Ref> = .None
+    for l in libraries { if s.items[l.at()].collection_type == Option<str>.Some("movies") { films = .Some(l) } }
+    let .Some(films) = films else { return .None }
+    if s.bench.scene == Scene.Settings { s.on(Msg.Go(Page.Settings)); s.bench.step = Step.Done; return .Some("ready") }
+    if s.bench.scene == Scene.Search { s.on(Msg.Go(Page.Search)); s.on(Msg.Typed("Film 00")); s.on(Msg.Find); s.bench.step = Step.Done; return .Some("ready") }
+    match s.bench.step {
+        .Connecting => if s.bench.scene == Scene.Home {
+            if !s.settled() { return .None }
+            s.bench.step = Step.Done
+            return .Some("ready")
+        } else { s.open(films); s.bench.step = Step.Opened }
+        .Opened => {
+            let .Some(f) = s.folders.get_view(films) else { return .None }
+            if !f.ready || f.more { return .None }
+            let first = f.rows[0]
+            let left = f.rows.len() < f.total
+            if s.bench.scene == Scene.Scroll && left { s.load_more(films); return .None }
+            if s.bench.scene == Scene.Detail && s.page() is .Folder(_) { s.open(first); return .None }
+            if s.bench.scene == Scene.Detail && !(s.detailed.contains(first) && s.similar.contains(first)) { return .None }
+            if s.bench.scene == Scene.Play { s.play = .Some(PlayAsk { at: first, from: .Some(0) }); s.bench.step = Step.Playing; return .None }
+            if !s.settled() { return .None }
+            if s.bench.scene == Scene.Sort { s.on(Msg.Open_(Menu.Sort(films))) }
+            s.bench.since = now
+            s.bench.step = if s.bench.scene == Scene.Scroll { Step.Scrolling } else { Step.Done }
+            return .Some("ready")
+        }
+        .Scrolling => {
+            if now - s.bench.since >= SCROLL_NS { s.bench.step = Step.Done; return .Some("scrolled ${s.bench.frames}") }
+            s.bench.frames += 1
+            let _ = s.list.scroll_by(SCROLL_STEP)
+        }
+        .Playing => if s.playing is .Some(p) && p.is_running() && (p.frame is .Some(_)) { s.bench.step = Step.Done; return .Some("ready") }
+        .Done => {}
+    }
+    .None
+}

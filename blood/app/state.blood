@@ -1,0 +1,757 @@
+/// What the app knows, and how it changes. The state never does I/O: it queues jobs in `outbox`, which
+/// the main loop hands to the workers (main.blood), and takes their answers in `App.land`.
+namespace jellocal
+
+/// An item in `App.items`. Pages, lists and messages hold these rather than copies.
+@derive(Copy, Eq, Hash)
+pub struct Ref { pub raw: u32 = 0 }
+pub fn Ref.at(r: Ref) -> u64 { r.raw.to_u64() }
+
+pub enum Load<T> { Waiting, Ready(T), Failed(str) }
+
+@derive(Copy, Eq)
+pub enum Link { Checking, Online, Offline }
+
+/// A listing as its pages arrive. `load` tells its pages from those of an earlier listing.
+pub struct Folder {
+    pub rows: Vec<Ref> = []
+    pub total: u64 = 0
+    pub load: u64 = 0
+    pub more: bool = false
+    pub ready: bool = false
+    pub failed: Option<str> = .None
+    /// A random listing's whole order, drawn once by the server: pages are taken from it.
+    pub order: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum Page { Home, Folder(Ref), Detail(Ref), Downloads, Settings, Search }
+
+/// A page that's open, and how it was left when another opened over it.
+@derive(Copy)
+pub struct Visit {
+    pub page: Page = Page.Home
+    /// Part of its view's keys: the toolkit keeps a scroll position by key, so going back finds the
+    /// page where it was, and opening it afresh starts at its top.
+    pub n: u64 = 0
+    pub focus: ui.Id = ui.Id.none()
+    /// Where a library's list was.
+    pub top: i64 = 0
+}
+
+
+/// A picture on its way, on the GPU, or not to be had.
+pub struct Picture {
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub state: PictureState = PictureState.Asked
+    pub bytes: u64 = 0
+    /// The last turn it was wanted: the least recently wanted go first when there are too many.
+    pub used: u64 = 0
+}
+@derive(Copy, Eq)
+pub enum PictureState { Asked, Shown, Missing }
+
+pub enum SignIn {
+    /// Typing the server's address.
+    Address { checking: bool, error: Option<str> }
+    /// Showing the Quick Connect code while waiting for approval on another device.
+    Code { server: str, code: str, error: Option<str> }
+}
+
+pub struct App {
+    pub account: jnet.Account = jnet.Account {}
+    /// The account in use, and every signed-in one (the most recently used first).
+    pub session: Option<jf.Session> = .None
+    pub sessions: Vec<jf.Session> = []
+    pub server_names: Map<str, str> = Map.new()
+    pub adding_server: bool = false
+    pub browse_offline: bool = false
+    pub address: str = ""
+    pub sign_in: SignIn = SignIn.Address { checking: false, error: .None }
+    /// Counts sign-in attempts, so a cancelled one's late answer is dropped.
+    pub attempt: u64 = 0
+    pub confirm_sign_out: Option<str> = .None
+
+    pub settings: jf.Settings = jf.Settings {}
+    pub home: Option<jf.HomeLibraries> = .None
+    pub paths: jstore.Paths = jstore.Paths { root: "" }
+    pub downloads: jstore.DownloadIndex = jstore.DownloadIndex {}
+    /// How each library is sorted and filtered, as saved.
+    pub views: Map<Ref, jf.ListView> = Map.new()
+    pub options: Map<Ref, jf.FilterOptions> = Map.new()
+    pub menu: Menu = Menu.None
+    pub menu_state: ui.kit.MenuState = ui.kit.MenuState {}
+    /// What opened it, once the frame says where that is, and the first of its rows showing.
+    pub menu_at: Option<ui.Rect> = .None
+    pub menu_top: u64 = 0
+
+    pub term: str = ""
+    pub searched: str = ""
+    /// The search looked through the downloads: there was no server to ask.
+    pub searched_here: bool = false
+    pub found: Load<Vec<Ref>> = Load<Vec<Ref>>.Waiting
+    pub generation: u64 = 1
+    pub link: Link = Link.Checking
+    pub why_offline: str = ""
+
+    pub items: Vec<jf.Item> = []
+    pub by_id: Map<str, Ref> = Map.new()
+    pub libraries: Load<Vec<Ref>> = Load<Vec<Ref>>.Waiting
+    pub resume: Load<Vec<Ref>> = Load<Vec<Ref>>.Waiting
+    pub folders: Map<Ref, Folder> = Map.new()
+    pub detailed: Set<Ref> = Set.new()
+    /// Details on their way.
+    pub detailing: Set<Ref> = Set.new()
+    pub similar: Map<Ref, Vec<Ref>> = Map.new()
+    /// The downloads' items, in `downloads.items`' order.
+    pub saved: Vec<Ref> = []
+    /// Those whose file is there to play: a drive can be unplugged.
+    pub on_disk: Set<Ref> = Set.new()
+    /// The page and number of downloads `on_disk` was worked out for.
+    pub disk_seen: Option<(u64, u64)> = .None
+    pub in_front: bool = true
+    /// What a controller's button came to, on its way to being acted on.
+    pub typed: Vec<Msg> = []
+    pub pointer_hidden: bool = false
+    /// The video is under this window's drawing, which leaves room for it.
+    pub beneath: bool = false
+    /// HDR video is shown at the display's full brightness.
+    pub hdr: bool = false
+    /// Marks being sent, and the one to send after: the last one made has to be the one that stays.
+    pub marking: Set<str> = Set.new()
+    pub mark_next: Map<str, Job> = Map.new()
+    /// How far along each row of cards that's wider than the window is, by its key.
+    pub slid: Map<str, u64> = Map.new()
+    pub loads: u64 = 0
+
+    pub pages: Vec<Visit> = [Visit {}]
+    pub visits: u64 = 0
+    pub toast: Option<str> = .None
+    /// When the message showing came up, to take it away in time.
+    pub toast_since: Option<(str, u64)> = .None
+    pub focus: Focus = Focus {}
+    pub dark: bool = true
+    pub window_dark: bool = true
+    pub updater: Updater = Updater {}
+    /// Where downloads are being moved to.
+    pub moving: Option<str> = .None
+    /// Cancelled downloads whose workers haven't stopped yet.
+    pub stopping: Set<str> = Set.new()
+    /// The audio track picked beside an item's Download button.
+    pub download_audio: Map<Ref, i32> = Map.new()
+
+    pub pictures: Map<str, Picture> = Map.new()
+    pub picture_bytes: u64 = 0
+    pub turn: u64 = 0
+    /// Set when what's on screen may need pictures nobody has asked for yet.
+    pub unasked: bool = true
+
+    /// The wall clock, for "Ends at", and how far local time is ahead of UTC in seconds.
+    pub now_ms: i64 = 0
+    pub utc_offset: i64 = 0
+    pub w: f32 = 1100.0
+    pub h: f32 = 720.0
+    pub scale: f32 = 2.0
+    /// The rows of the library showing, and where it's scrolled to.
+    pub list: ui.VList = ui.VList.from(1, 0, [], [], 0.0, 0.0)
+    pub list_of: Option<Ref> = .None
+    pub columns: u64 = 1
+
+    pub outbox: Vec<Job> = []
+    pub bench: Bench = Bench {}
+    pub uploads: Vec<Upload> = []
+    pub saves: Vec<Save> = []
+    /// An account that has just signed in, to save and put in use.
+    pub arrived: Option<(jf.Session, str)> = .None
+    /// A saved account and its token, just read from the system's secret store.
+    pub unlocked: Option<(jf.Session, str)> = .None
+    pub play: Option<PlayAsk> = .None
+    /// A message for the player, which play.blood acts on.
+    pub driving: Option<Msg> = .None
+    /// Asked to go in or out of full screen, and whether it's in it.
+    pub turn_screen: bool = false
+    pub full_screen: bool = false
+    /// The window's size when it was last compared with the display's.
+    pub measured_w: f32 = 0.0
+    pub measured_h: f32 = 0.0
+    /// Things only the desktop can do, for the main loop.
+    pub desk: Vec<Desk> = []
+    pub playing: Option<Playing> = .None
+    pub opening: Option<Ref> = .None
+    /// Counts streams asked for: only the last one's answer counts.
+    pub opened: u64 = 0
+    pub reopened: Option<Result<jnet.StreamChoice, jnet.ApiError>> = .None
+    pub volume: f64 = 1.0
+    pub formats: jf.Formats = jf.Formats {}
+    /// They're still being asked for: nothing plays or downloads before.
+    pub formats_due: bool = false
+    pub stream: Option<StreamReady> = .None
+    pub ass_ready: Option<(str, Vec<Vec<u8>>)> = .None
+    pub now_ns: u64 = 0
+    pub bound_frame: Option<u64> = .None
+    /// What the video and styled subtitles are drawn from: a texture slot, or where there are none, a
+    /// picture whose pixels are replaced with each frame.
+    pub video_image: ui.ImageId = ui.ImageId.none()
+    pub subtitle_image: ui.ImageId = ui.ImageId.none()
+    pub frame_bytes: Vec<u8> = []
+    /// Downloads running, or failed and waiting for a retry, by `job_id`.
+    pub jobs: Map<str, jnet.DownloadJob> = Map.new()
+    pub fetches: Vec<jnet.DownloadRequest> = []
+    pub cancels: Vec<str> = []
+}
+
+/// What the desktop is asked for: a folder picker, a page in the browser, text on the clipboard.
+pub enum Desk { PickFolder, PickedFolder(Option<str>), OpenFolder(str), Browse(str), Copy(str) }
+
+pub struct Upload { pub key: str, pub pixels: Pixels }
+
+/// The most the GPU holds in pictures. A window's worth of posters is about 15 MB at 2x.
+const PICTURE_BUDGET: u64 = 50_331_648
+/// Blood UI on Linux has room for 256, the video and what's arriving included.
+const MOST_PICTURES: u64 = 220
+pub const TITLEBAR: f32 = 56.0
+pub const TOOLBAR: f32 = 64.0
+pub const BACKDROP: f32 = 440.0
+pub const PAD: f32 = 28.0
+pub const GAP: f32 = 22.0
+
+pub fn App.page(s: App) -> Page { s.pages[s.pages.len() - 1].page }
+pub fn App.visit_key(s: App) -> str { "page${s.pages[s.pages.len() - 1].n}" }
+
+/// Notes where the page showing was left, before another covers it.
+pub fn App.note_place(mut s: App) {
+    let i = s.pages.len() - 1
+    s.pages[i].focus = s.focus.id
+    if s.pages[i].page is .Folder(at) && s.list_of == Option<Ref>.Some(at) { s.pages[i].top = s.list.offset() }
+}
+
+/// Opens `page` over the one showing.
+pub fn App.visit(mut s: App, page: Page) {
+    s.note_place()
+    s.visits += 1
+    s.pages.push(Visit { page, n: s.visits })
+    s.list_of = .None
+    s.unasked = true
+}
+
+/// Leaves every page for `page`.
+pub fn App.start_at(mut s: App, page: Page) {
+    s.visits += 1
+    s.pages = [Visit { page, n: s.visits }]
+    s.list_of = .None
+    s.unasked = true
+}
+
+/// Whether the item with `id` is the one playing.
+pub fn App.is_playing(s: App, id: str) -> bool { if s.playing is .Some(p) { s.items[p.item.at()].id == id } else { false } }
+pub fn App.is_online(s: App) -> bool { s.link == Link.Online }
+
+/// Keeps `item` and returns its handle. A listing says less of an item than its details do, so what's
+/// already detailed stays.
+pub fn App.keep(mut s: App, move item: jf.Item) -> Ref {
+    if s.by_id.get_cloned(item.id) is .Some(at) {
+        // Where the user is in it is news either way.
+        if s.detailed.contains(at) { if item.user_data is .Some(d) { s.items[at.at()].user_data = .Some(d.clone()) } }
+        else { std.mem.replace(mut s.items[at.at()], move item) }
+        return at
+    }
+    let at = Ref { raw: s.items.len().to_u32() }
+    s.by_id.insert(item.id.clone(), at)
+    s.items.push(move item)
+    at
+}
+
+pub fn App.keep_all(mut s: App, move items: Vec<jf.Item>) -> Vec<Ref> {
+    let out: Vec<Ref> = Vec.with_capacity(items.len())
+    for item in move items { out.push(s.keep(move item)) }
+    out
+}
+
+/// Keeps the downloads' items, so their pages can be opened. Another server's have keys of their own.
+pub fn App.keep_saved(mut s: App) {
+    let out: Vec<Ref> = Vec.with_capacity(s.downloads.items.len())
+    for i in 0..s.downloads.items.len() {
+        let item = s.downloads.items[i].item.clone()
+        if item.server_id.is_empty() { item.server_id = s.downloads.items[i].server_id.clone() }
+        let key = if s.downloads.items[i].server_id == s.server_id() { item.id.clone() } else { "${item.server_id}/${item.id}" }
+        if s.by_id.get_cloned(key) is .Some(at) { out.push(at); continue }
+        let at = Ref { raw: s.items.len().to_u32() }
+        s.by_id.insert(key, at)
+        s.items.push(move item)
+        out.push(at)
+    }
+    s.saved = move out
+}
+
+/// Whether `item` is on the server in use.
+pub fn App.is_here(s: App, item: jf.Item) -> bool { item.server_id.is_empty() || item.server_id == s.server_id() }
+/// Whether `item`'s server can be asked about it now.
+pub fn App.can_ask(s: App, item: jf.Item) -> bool { s.is_online() && s.is_here(item) }
+pub fn App.record_of(s: App, item: jf.Item) -> Option<view jf.DownloadRecord> { s.downloads.get(s.key_of(item)) }
+
+/// Whether an item is a series, season, album, artist or collection: a page about it heads its list.
+pub fn has_details_page(kind: str) -> bool { kind is "Series" | "Season" | "MusicAlbum" | "MusicArtist" | "BoxSet" }
+/// Whether its page offers "More like this": an episode's, season's or track's doesn't.
+pub fn shows_similar(kind: str) -> bool { kind is "Movie" | "Series" | "MusicAlbum" | "MusicArtist" | "MusicVideo" | "Video" | "BoxSet" }
+
+/// Home's "Continue watching": the server's list while it can be reached, else the downloads left
+/// partway. `.None` while it's on its way.
+pub fn App.continue_watching(s: App) -> Option<Vec<Ref>> {
+    if (s.session is .Some(_)) && s.link == Link.Checking { return .None }
+    if s.is_online() {
+        return match s.resume { .Ready(r) => .Some(r.clone()), .Waiting => .None, .Failed(_) => .Some([]) }
+    }
+    let out: Vec<Ref> = []
+    for r in jf.in_progress(s.downloads.items, RESUME_LIMIT) {
+        for i in 0..s.saved.len() { if s.downloads.items[i].item.id == r.item.id && s.downloads.items[i].server_id == r.server_id { out.push(s.saved[i]) } }
+    }
+    .Some(move out)
+}
+
+/// Home's "Downloaded": the latest dozen.
+pub fn App.recent_downloads(s: App) -> Vec<Ref> {
+    let order: Vec<u64> = []
+    for i in 0..s.saved.len() { order.push(i) }
+    order.sort_by { a, b => s.downloads.items[b].completed_at.cmp(s.downloads.items[a].completed_at) }
+    let out: Vec<Ref> = []
+    for i in order { if out.len() < 12 { out.push(s.saved[i]) } }
+    out
+}
+
+pub fn App.start(mut s: App) {
+    s.link = Link.Checking
+    s.libraries = Load<Vec<Ref>>.Waiting
+    s.forget_missing()
+    s.outbox.push(Job.Libraries)
+}
+
+/// Takes a worker's answer.
+pub fn App.land(mut s: App, move answer: Answer) {
+    s.unasked = true
+    let signing_in = answer.done is .Code { .. } || answer.done is .SignInFailed { .. } || answer.done is .SignedIn { .. } || answer.done is .Fetching { .. } || answer.done is .Fetched { .. } || answer.done is .Updates { .. } || answer.done is .Moved { .. } || answer.done is .TokenKept { .. } || answer.done is .TokenDropped(_) || answer.done is .Formats(_)
+    if answer.generation != s.generation && !signing_in { return }
+    match move answer.done {
+        .Libraries(.Ok(items)) => {
+            s.link = Link.Online
+            s.libraries = Load<Vec<Ref>>.Ready(s.keep_all(move items))
+            s.outbox.push(Job.Resume)
+            s.outbox.push(Job.Policy)
+            s.resume_downloads()
+            s.sync_positions()
+            s.ask_sequence()
+            // What's on screen may have been opened while offline, or changed since.
+            s.folders.clear()
+            s.list_of = .None
+            match s.page() {
+                .Folder(at) => { s.load_folder(at); if has_details_page(s.items[at.at()].kind) { s.load_detail(at) } }
+                .Detail(at) => s.load_detail(at)
+                _ => {}
+            }
+        }
+        .Policy(can) => if std.mem.take(mut s.session) is .Some(x) {
+            if x.can_download != can { x.can_download = can; s.saves.push(Save.CanDownload(can)) }
+            s.session = .Some(move x)
+        }
+        .Libraries(.Err(e)) => s.on_error(e)
+        .Resume(.Ok(items)) => s.resume = Load<Vec<Ref>>.Ready(s.keep_all(move items))
+        .Resume(.Err(e)) => if !(s.resume is .Ready(_)) { s.resume = Load<Vec<Ref>>.Failed(e.message()) }
+        .Listing { id, at, load, answer: got, order } => s.land_listing(id, at, load, move got, move order)
+        .Details { id, answer: got } => if s.by_id.get_cloned(id) is .Some(r) {
+            let _ = s.detailing.remove(r)
+            // Otherwise the page keeps what the listing (or a download) said of it.
+            if move got is .Ok(item) {
+                std.mem.replace(mut s.items[r.at()], move item)
+                let _ = s.detailed.insert(r)
+            }
+        }
+        .Similar { id, answer: got } => {
+            let found: Vec<jf.Item> = if move got is .Ok(items) { move items } else { [] }
+            let refs = s.keep_all(move found)
+            if s.by_id.get_cloned(id) is .Some(r) { s.similar.insert(r, move refs) }
+        }
+        .Filters { id, answer: .Ok(o) } => if s.by_id.get_cloned(id) is .Some(r) { s.options.insert(r, move o) }
+        .Filters { .. } => {}
+        .Search { term, answer: got } => if term == s.searched && !s.searched_here {
+            s.found = match move got { .Ok(items) => Load<Vec<Ref>>.Ready(s.keep_all(move items)), .Err(e) => Load<Vec<Ref>>.Failed(e.message()) }
+        }
+        .Marked { id, played, error } => s.marked(id, played, move error)
+        .Code { attempt, server, code } => if attempt == s.attempt { s.sign_in = SignIn.Code { server, code, error: .None } }
+        .SignInFailed { attempt, why } => if attempt == s.attempt {
+            s.sign_in = if s.sign_in is .Code { server, code, .. } { SignIn.Code { server: server.clone(), code: code.clone(), error: .Some(why) } } else { SignIn.Address { checking: false, error: .Some(why) } }
+        }
+        .SignedIn { attempt, session, token } => if attempt == s.attempt { s.arrived = .Some((move session, token)) }
+        .Stream { request, answer: got } => if request == s.opened && (s.opening is .Some(_)) {
+            match move got { .Ok(ready) => s.stream = .Some(move ready), .Err(e) => s.stream_failed(e) }
+        }
+        .Reopened { request, answer: got } => if request == s.opened && (s.opening is .Some(_)) { s.reopened = .Some(move got) }
+        .Markers { id, markers } => s.take_markers(id, markers)
+        .Sequence { id, items } => if s.is_playing(id) {
+            if std.mem.take(mut s.playing) is .Some(p) { p.sequence = if items.is_empty() { Load<Vec<jf.Item>>.Failed("") } else { Load<Vec<jf.Item>>.Ready(move items) }; s.playing = .Some(move p) }
+        }
+        .Cues { id, track, format, text, fonts } => if s.is_playing(id) {
+            if std.mem.take(mut s.playing) is .Some(p) {
+                if p.sub == Option<i32>.Some(track) {
+                    if format.is_styled() { s.ass_ready = .Some((move text, move fonts)) } else { p.cues = .Some(jf.Cues.parse(format, text)) }
+                }
+                s.playing = .Some(move p)
+            }
+        }
+        .NoCues(why) => s.toast = .Some("Couldn't load the subtitles: $why")
+        .Reported => {}
+        .Formats(f) => { s.formats = f; s.formats_due = false }
+        .Stopped => s.refresh_played()
+        .Synced(list) => s.synced(list)
+        .Token { session, got } => match move got {
+            .Ok(.Some(token)) => s.unlocked = .Some((move session, token))
+            .Ok(.None) | .Err(.Unsupported) => { s.address = session.server_url.clone(); s.use_none(.Some(NO_TOKEN)) }
+            // It may be there: a store that's locked can be unlocked, and asked again with Retry.
+            .Err(e) => {
+                s.link = Link.Offline
+                s.why_offline = "Your saved sign-in couldn't be read."
+                s.libraries = Load<Vec<Ref>>.Failed("Offline")
+                s.toast = .Some("Your saved sign-in couldn't be read: ${secret_trouble(e)}. Press Retry to try again.")
+            }
+        }
+        .TokenKept { session, token, error } => match error {
+            .None => {}
+            // Only where there's no secret store does it go in the database.
+            .Some(.Unsupported) => { session.token_fallback = .Some(token); s.saves.push(Save.Session(move session)) }
+            .Some(e) => s.toast = .Some("Signed in, but the sign-in couldn't be saved: ${secret_trouble(e)}.")
+        }
+        .TokenDropped(.Some(e)) => if e != jsystem.SecretError.Unsupported { s.toast = .Some("Signed out, but the saved token stayed: ${secret_trouble(e)}.") }
+        .TokenDropped(.None) => {}
+        .Moved { done, failed, to } => s.moved(done, failed, to)
+        .Updates { track, answer: got } => s.updates_landed(track, move got)
+        .Fetching { id, done, total } => { let _ = s.jobs.modify(id) { mut j => j.done = done; j.total = total } }
+        .Fetched { id, how } => s.download_ended(id, move how)
+        .Picture { key, pixels: .Some(p) } => s.uploads.push(Upload { key, pixels: move p })
+        .Picture { key, pixels: .None } => s.pictures.insert(key, Picture { state: PictureState.Missing })
+    }
+}
+
+priv fn App.land_listing(mut s: App, id: str, at: u64, load: u64, move got: Result<jf.Items, jnet.ApiError>, move order: Vec<str>) {
+    let .Some(parent) = s.by_id.get_cloned(id) else { return }
+    // A page for a listing sorted or filtered differently since is dropped.
+    if (s.folders.get_view(parent) is .Some(f)) && f.load == load {} else { return }
+    match move got {
+        .Ok(page) => {
+            let total = page.total_record_count
+            let refs = s.keep_all(move page.items)
+            if s.folders.remove(parent) is .Some(f) {
+                if at == 0 { f.rows.clear(); f.order = move order }
+                f.rows.append_move(move refs)
+                if at == 0 || f.order.is_empty() { f.total = total }
+                f.more = false
+                f.ready = true
+                s.folders.insert(parent, move f)
+            }
+            s.lay_out()
+        }
+        .Err(e) => {
+            let why = e.message()
+            s.folders.modify(parent) { mut f => f.more = false; if !f.ready { f.failed = .Some(why.clone()) } }
+            s.on_error(e)
+        }
+    }
+}
+
+pub fn App.on_error(mut s: App, e: jnet.ApiError) {
+    match e {
+        .Unauthorized => s.saves.push(Save.Drop(e.message()))
+        .Unreachable(why) => {
+            if s.menu is .Library(_) { s.shut() }
+            s.link = Link.Offline
+            s.why_offline = why.clone()
+            s.libraries = Load<Vec<Ref>>.Failed("Offline")
+        }
+        other => {
+            s.link = Link.Online
+            s.toast = .Some(other.message())
+            if s.libraries is .Waiting { s.libraries = Load<Vec<Ref>>.Failed(other.message()) }
+        }
+    }
+}
+
+pub fn App.open(mut s: App, at: Ref) {
+    if s.items[at.at()].is_folder {
+        s.visit(Page.Folder(at))
+        if !(s.folders.get_view(at) is .Some(f) && f.ready) { s.load_folder(at) }
+        if has_details_page(s.items[at.at()].kind) { s.load_detail(at) }
+        s.lay_out()
+    } else {
+        s.visit(Page.Detail(at))
+        s.load_detail(at)
+    }
+}
+
+/// Asks for an item's details, and what's like it, when its server can be reached.
+pub fn App.load_detail(mut s: App, at: Ref) {
+    if !s.can_ask(s.items[at.at()]) || s.detailing.contains(at) { return }
+    let id = s.items[at.at()].id.clone()
+    let _ = s.detailing.insert(at)
+    s.outbox.push(Job.Details { id: id.clone() })
+    if shows_similar(s.items[at.at()].kind) && !s.similar.contains(at) { s.outbox.push(Job.Similar { id }) }
+}
+
+pub fn App.back(mut s: App) {
+    if s.pages.len() < 2 { return }
+    let _ = try s.pages.pop()
+    let was = s.pages[s.pages.len() - 1]
+    s.list_of = .None
+    s.unasked = true
+    s.focus.wanted = .Some(was.focus)
+    match was.page {
+        .Folder(at) => {
+            // Its listing was forgotten when something in it was played.
+            if !s.folders.contains(at) { s.load_folder(at) }
+            // What's left of a series may have changed: an episode was watched.
+            if has_details_page(s.items[at.at()].kind) { s.load_detail(at) }
+            s.lay_out()
+            if s.list_of is .Some(_) { let _ = s.list.scroll_to(was.top) }
+        }
+        .Detail(at) => if !s.detailed.contains(at) { s.load_detail(at) }
+        _ => {}
+    }
+}
+
+/// Lists again the libraries whose order or filters follow what's played: the one showing at once, the
+/// others when they're next shown.
+pub fn App.refresh_played(mut s: App) {
+    if !s.is_online() { return }
+    s.outbox.push(Job.Resume)
+    let stale: Vec<Ref> = []
+    s.views.for_each { at, v => if v.follows_playback() { stale.push(at) } }
+    for at in stale {
+        let _ = s.folders.remove(at)
+        if s.page() == Page.Folder(at) { s.load_folder(at) }
+    }
+}
+
+pub fn App.load_folder(mut s: App, at: Ref) {
+    if !s.is_online() { return }
+    s.loads += 1
+    s.folders.insert(at, Folder { load: s.loads })
+    s.ask_page(at, 0)
+}
+
+pub fn App.load_more(mut s: App, at: Ref) {
+    let from: u64 = 0
+    if s.folders.get_view(at) is .Some(f) {
+        if !f.ready || f.more || f.rows.len() >= f.total { return }
+        from = f.rows.len()
+    }
+    s.folders.modify(at) { mut f => f.more = true }
+    s.ask_page(at, from)
+}
+
+priv fn App.ask_page(mut s: App, at: Ref, from: u64) {
+    let load = if s.folders.get_view(at) is .Some(f) { f.load } else { return }
+    let how = s.view_of(at)
+    let random = how.sort == jf.Sort.Random && (jf.Library.of(s.items[at.at()]) is .Some(_))
+    let query = listing_query(s.items[at.at()], how)
+    // Asked for by id, so one page is as long as a request's address allows.
+    let ids: Vec<str> = []
+    if random && s.folders.get_view(at) is .Some(f) { for i in from..std.num.min(from + RANDOM_PAGE_SIZE, f.order.len()) { ids.push(f.order[i].clone()) } }
+    s.outbox.push(Job.Listing { id: s.items[at.at()].id.clone(), query, at: from, load, random, ids })
+}
+
+/// What lists `parent`'s children, shaped by what it is: a library's films, series or albums wherever
+/// they're filed, sorted and filtered by `view_`; a series, season, album or playlist in its own
+/// order; anything else's direct children by name.
+pub fn listing_query(parent: jf.Item, view_: jf.ListView) -> str {
+    let q = ""
+    let library = jf.Library.of(parent)
+    match parent.kind {
+        "Series" | "Season" | "MusicAlbum" | "Playlist" => q.push("&sortBy=ParentIndexNumber,IndexNumber,SortName")
+        _ => if library is .Some(l) {
+            for pair in view_.params(l) { std.url.push_query(mut q, pair.0, pair.1); }
+            if !q.starts_with("&") { q = "&$q" }
+        } else { q.push("&sortBy=SortName") }
+    }
+    if parent.kind == "MusicArtist" { return "$q&artistIds=${parent.id}&includeItemTypes=MusicAlbum&recursive=true" }
+    q.push("&parentId=${parent.id}")
+    if library is .Some(l) && l.item_type() is .Some(kind) { q.push("&includeItemTypes=$kind&recursive=true") }
+    q
+}
+
+/// How `at` is sorted and filtered.
+pub fn App.view_of(s: App, at: Ref) -> jf.ListView {
+    if s.views.get_view(at) is .Some(v) { v.to_owned() } else { jf.ListView {} }
+}
+
+/// The size an item's picture shows at on a card.
+pub fn card_size(kind: str) -> (f32, f32) {
+    match kind {
+        "Episode" | "Video" | "CollectionFolder" | "UserView" | "Folder" | "MusicVideo" => (240.0, 135.0)
+        "MusicAlbum" | "Audio" | "MusicArtist" | "Playlist" | "AudioBook" => (170.0, 170.0)
+        _ => (160.0, 240.0)
+    }
+}
+
+/// A card's height: its picture, a title and a line under it.
+pub fn card_height(picture: f32) -> f32 { picture + 48.0 }
+
+/// Works out the library's rows for the window as it is, keeping what's at the top there.
+pub fn App.lay_out(mut s: App) {
+    s.unasked = true
+    let .Folder(at) = s.page() else { return }
+    if has_details_page(s.items[at.at()].kind) { return }
+    let .Some(f) = s.folders.get_view(at) else { return }
+    if f.rows.is_empty() { return }
+    let (w, h) = card_size(s.items[f.rows[0].at()].kind)
+    let columns = std.num.max(((s.w - PAD * 2.0 + GAP) / (w + GAP)).to_u64(), 1)
+    let same = s.list_of == Option<Ref>.Some(at)
+    let first = if same { s.list.shown().anchor * s.columns / columns } else { 0 }
+    let within = if same && columns == s.columns { s.list.offset() - row_top(first, h) } else { 0 }
+    let rows = (f.rows.len() + columns - 1) / columns
+    let heights: Vec<i64> = Vec.with_capacity(rows + 1)
+    let heads: Vec<bool> = Vec.with_capacity(rows + 1)
+    for _i in 0..rows { heights.push(ui.engine.units(card_height(h) + GAP)); heads.push(false) }
+    if f.rows.len() < f.total { heights.push(ui.engine.units(48.0)); heads.push(false) }
+    let count = heights.len()
+    s.list = ui.VList.from(count, 0, heights, heads, s.h - TITLEBAR - (if jf.Library.of(s.items[at.at()]) is .Some(_) { TOOLBAR } else { 0.0 }), card_height(h))
+    s.list_of = .Some(at)
+    s.columns = columns
+    let _ = s.list.scroll_to(row_top(first, h) + within)
+}
+
+priv fn row_top(row: u64, h: f32) -> i64 { ui.engine.units(card_height(h) + GAP) * row.to_i64() }
+
+/// The key of an item's poster at a card's size, in `App.pictures`.
+pub fn poster_key(item: jf.Item) -> str { "${item.id}/p" }
+
+/// Asks for the pictures the page shows that aren't here, and drops the ones longest unseen when
+/// there are too many. Returns those to take off the GPU.
+pub fn App.want_pictures(mut s: App) -> Vec<ui.ImageId> {
+    s.turn += 1
+    s.unasked = false
+    let wanted: Vec<Ref> = []
+    match s.page() {
+        .Home => {
+            if s.continue_watching() is .Some(r) { wanted.append_copy(r) }
+            wanted.append_copy(s.recent_downloads())
+            if s.libraries is .Ready(l) { wanted.append_copy(l) }
+        }
+        .Downloads => wanted.append_copy(s.saved)
+        .Folder(at) => if has_details_page(s.items[at.at()].kind) {
+            wanted.push(at)
+            if s.folders.get_view(at) is .Some(f) { wanted.append_copy(f.rows) }
+            if s.similar.get_view(at) is .Some(r) { wanted.append_copy(r) }
+        } else if s.folders.get_view(at) is .Some(f) && !f.rows.is_empty() {
+            let at = s.list.shown()
+            let from = std.num.min(at.first * s.columns, f.rows.len())
+            let to = std.num.min(at.end * s.columns, f.rows.len())
+            for i in from..to { wanted.push(f.rows[i]) }
+        }
+        .Search => if s.found is .Ready(r) { wanted.append_copy(r) }
+        .Detail(at) => { wanted.push(at); if s.similar.get_view(at) is .Some(r) { wanted.append_copy(r) } }
+        _ => {}
+    }
+    for r in wanted { s.want_poster(r) }
+    if s.playing is .Some(_) && s.next_of() is .Some(next) { let at = s.keep(next); s.want_poster(at) }
+    let about: Option<Ref> = match s.page() { .Detail(at) => .Some(at), .Folder(at) => if has_details_page(s.items[at.at()].kind) { .Some(at) } else { .None }, _ => .None }
+    if about is .Some(at) {
+        let behind: Option<(str, str)> = if s.items[at.at()].backdrop() is .Some(b) { .Some((b.0.to_owned(), b.1.to_owned())) } else { .None }
+        if behind is .Some(b) { s.want("${b.0}/b", b.0, b.1, s.w, BACKDROP) }
+        for p in s.items[at.at()].people.clone() { if p.primary_image_tag is .Some(tag) { s.want("${p.id}/f", p.id, tag, 110.0, 165.0) } }
+    }
+    s.drop_unseen()
+}
+
+priv fn App.want_poster(mut s: App, at: Ref) {
+    let item = s.items[at.at()]
+    let (w, h) = card_size(item.kind)
+    // A download brings its picture along.
+    let own: Option<str> = if s.record_of(item) is .Some(rec) { rec.image.clone() } else { .None }
+    if own is .Some(name) && !s.pictures.contains(poster_key(item)) {
+        let art = Art { key: poster_key(item), path: "", file: std.path.join(s.paths.images_dir(), name), w: (w * s.scale).to_u32(), h: (h * s.scale).to_u32() }
+        s.pictures.insert(poster_key(item), Picture { used: s.turn })
+        s.outbox.push(Job.Picture { art })
+        return
+    }
+    let .Some(tag) = item.image_tags.primary.clone() else { return }
+    s.want(poster_key(item), item.id.clone(), tag, w, h)
+}
+
+/// Asks for picture `key`, `id`'s with `tag` at `w` by `h` points, unless it's here or on its way.
+priv fn App.want(mut s: App, key: str, id: str, tag: str, w: f32, h: f32) {
+    if s.pictures.contains(key) {
+        let turn = s.turn
+        let _ = s.pictures.modify(key) { mut p => p.used = turn }
+        return
+    }
+    if !s.is_online() { return }
+    let wide = key.ends_with("/b")
+    let art = Art {
+        key: key.clone()
+        path: if wide { "/Items/$id/Images/Backdrop/0?tag=${jnet.enc(tag)}&maxWidth=1920&quality=85" } else { "/Items/$id/Images/Primary?tag=${jnet.enc(tag)}&maxHeight=480&quality=90" }
+        file: s.paths.image_file(if wide { "$id-backdrop" } else { id.clone() }, tag)
+        w: (w * s.scale).to_u32()
+        h: (h * s.scale).to_u32()
+    }
+    s.pictures.insert(key.clone(), Picture { used: s.turn })
+    s.outbox.push(Job.Picture { art })
+}
+
+priv fn App.drop_unseen(mut s: App) -> Vec<ui.ImageId> {
+    let gone: Vec<ui.ImageId> = []
+    let shown: u64 = 0
+    s.pictures.for_each { _k, p => if p.state == PictureState.Shown { shown += 1 } }
+    while s.picture_bytes > PICTURE_BUDGET || shown > MOST_PICTURES {
+        let oldest: Option<str> = .None
+        let at = s.turn
+        s.pictures.for_each { k, p => if p.state == PictureState.Shown && p.used < at { at = p.used; oldest = .Some(k.clone()) } }
+        let .Some(key) = move oldest else { break }
+        if s.pictures.remove(key) is .Some(p) {
+            s.picture_bytes -= p.bytes
+            shown -= 1
+            gone.push(p.image)
+        }
+    }
+    gone
+}
+
+/// Forgets the pictures that couldn't be had, to ask again now that there may be a server.
+pub fn App.forget_missing(mut s: App) {
+    let gone: Vec<str> = []
+    s.pictures.for_each { k, p => if p.state == PictureState.Missing { gone.push(k.clone()) } }
+    for k in gone { let _ = s.pictures.remove(k) }
+}
+
+/// Whether every picture asked for has come, for the benchmark.
+pub fn App.settled(s: App) -> bool {
+    let waiting = s.unasked || !s.outbox.is_empty() || !s.uploads.is_empty()
+    s.pictures.for_each { _k, p => if p.state == PictureState.Asked { waiting = true } }
+    !waiting
+}
+
+/// How long a message stays up.
+const TOAST_NS: u64 = 5_000_000_000
+
+pub fn App.time_toast(mut s: App) {
+    let .Some(text) = s.toast else { s.toast_since = .None; return }
+    if s.toast_since is .Some(t) && t.0 == text { if s.now_ns - t.1 >= TOAST_NS { s.toast = .None; s.toast_since = .None } }
+    else { s.toast_since = .Some((text.clone(), s.now_ns)) }
+}
+
+/// Where the player's picture goes: as big as fits with its shape kept, under the title band in a
+/// window, over everything in full screen.
+pub fn App.picture_area(s: App, aspect: f32) -> (f32, f32, f32, f32) {
+    let top = if s.full_screen { 0.0 } else { TITLEBAR }
+    let room = (s.h - top).max(1.0)
+    let (w, h) = if s.w / aspect <= room { (s.w, s.w / aspect) } else { (room * aspect, room) }
+    ((s.w - w) * 0.5, top + (room - h) * 0.5, w, h)
+}
+
+/// Where the title band starts: on a Mac, past the window's own buttons, which are over it in a window.
+pub fn App.title_left(s: App) -> f32 { if std.os.target_os() == 1 && !s.full_screen { 88.0 } else { 20.0 } }
+
+pub const NO_TOKEN: str = "Your saved sign-in couldn't be found. Sign in again."
+
+priv fn secret_trouble(e: jsystem.SecretError) -> str {
+    match e {
+        .Denied => "the keyring is locked"
+        .TimedOut => "the keyring didn't answer"
+        _ => "the keyring refused"
+    }
+}
