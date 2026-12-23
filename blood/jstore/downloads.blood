@@ -27,16 +27,19 @@ pub fn record_files(rec: jf.DownloadRecord) -> Vec<str> {
 }
 
 /// Whether `rec`, missing from its folder, is in `target`, where downloads are kept now: the app quit
-/// while moving it, before that was written down. Its other files follow, and it says where it is.
+/// while moving it, before that was written down. Then `rec` says where it is, and its other files
+/// follow. True once they all have, to be written down: with its old folder's drive away, or a file
+/// that wouldn't move, the next start tries again.
 pub fn find_moved(mut rec: jf.DownloadRecord, paths: Paths, target: str) -> bool needs { std.sys.Fs } {
     let from = record_dir(rec, paths)
     if from == target || is_file(record_path(rec, paths)) || !is_file(std.path.join(target, rec.file)) { return false }
+    let all = is_dir(from)
     for f in record_files(rec) {
         let left = std.path.join(from, f)
-        if is_file(left) { let _ = try { move_file(left, std.path.join(target, f))? } }
+        if is_file(left) && (try { move_file(left, std.path.join(target, f))? }).is_err() { all = false }
     }
     rec.dir = .Some(target.clone())
-    true
+    all
 }
 
 /// Whether a download's folder isn't there, as an external drive's isn't once unplugged: the

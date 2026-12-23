@@ -244,6 +244,10 @@ test "a download moved as the app quit is found where it went" {
         let there = dir.join("there")?
         store.save_settings(jf.Settings { download_dir: .Some(there.clone()), ..store.settings() })?
         move_file(record_path(a, paths), std.path.join(there, a.file))?
+        // With the old folder's drive away it plays from its new place, and its subtitles wait.
+        std.sys.Fs.rename(paths.media_dir(), dir.join("unplugged")?)?
+        assert store.downloads(paths)?.local_path(paths, record_key(a)) == Option<str>.Some(std.path.join(there, "s_a.mp4"))
+        std.sys.Fs.rename(dir.join("unplugged")?, paths.media_dir())?
         for _i in 0..2 {
             let index = store.downloads(paths)?
             assert index.local_path(paths, record_key(a)) == Option<str>.Some(std.path.join(there, "s_a.mp4"))
