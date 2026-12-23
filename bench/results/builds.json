@@ -1,0 +1,103 @@
+{
+ "unit": "seconds of wall clock",
+ "note": "Clean Rust builds are single runs; where there are two, both are listed. Blood: median of 3 clean and 5 one-line builds, of the finished app with its Windows and HDR work.",
+ "macbook": {
+  "clean": {
+   "base": [
+    133.1
+   ],
+   "opt": [
+    135.6
+   ],
+   "blood": [
+    24.23
+   ]
+  },
+  "one_line": {
+   "base": [
+    7.0
+   ],
+   "opt": [
+    6.91
+   ],
+   "blood": [
+    4.13
+   ]
+  }
+ },
+ "m1_mac": {
+  "clean": {
+   "base": [
+    280.58,
+    273.47
+   ],
+   "opt": [
+    269.79,
+    268.48
+   ],
+   "blood": [
+    63.06
+   ]
+  },
+  "one_line": {
+   "base": [
+    14.15
+   ],
+   "opt": [
+    14.25
+   ],
+   "blood": [
+    4.39
+   ]
+  }
+ },
+ "linux": {
+  "clean": {
+   "base": [
+    476.0,
+    388.24
+   ],
+   "opt": [
+    420.2,
+    370.06
+   ],
+   "blood": [
+    122.04
+   ]
+  },
+  "one_line": {
+   "base": [
+    19.92
+   ],
+   "opt": [
+    19.47
+   ],
+   "blood": [
+    7.9
+   ]
+  }
+ },
+ "binary_mb": {
+  "macbook": {
+   "base": 51.6,
+   "opt": 51.5,
+   "blood": 10.4
+  }
+ },
+ "code": {
+  "note": "Lines without tests; packages from others, linked or run at build time, by target",
+  "blood": {
+   "blood_lines": 12424,
+   "c_and_objc_lines": 3914,
+   "packages": 14
+  },
+  "rust": {
+   "rust_lines_about": 14200,
+   "packages": {
+    "macos": 313,
+    "linux": 394,
+    "windows": 310
+   }
+  }
+ }
+}

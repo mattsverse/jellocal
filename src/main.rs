@@ -10,6 +10,8 @@
 
 mod app;
 mod artwork;
+#[cfg(feature = "bench")]
+mod bench;
 mod chapters;
 mod details;
 mod downloads;
@@ -42,8 +44,22 @@ fn setup(s: &mut App, waker: Waker) {
     s.setup(waker);
 }
 
+/// Moves the scene `JELLOCAL_BENCH` names along (see [`bench`]).
+#[cfg(feature = "bench")]
+fn bench_poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    thread_local! {
+        static BENCH: std::cell::RefCell<bench::Bench> =
+            std::cell::RefCell::new(bench::Bench::from_env());
+    }
+    BENCH.with_borrow_mut(|b| b.poll(s, now, tx))
+}
+
 fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = s.poll(tx);
+    #[cfg(feature = "bench")]
+    let mut changed = bench_poll(s, now, tx);
+    #[cfg(not(feature = "bench"))]
+    let mut changed = false;
+    changed |= s.poll(tx);
     match (&s.toast, s.toast_since) {
         (Some(_), None) => {
             s.toast_since = Some(now);
