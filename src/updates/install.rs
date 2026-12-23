@@ -160,7 +160,7 @@ pub fn expected_sum<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
 
 /// The lowercase hex SHA-256 of `data`.
 pub fn sha256(data: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, data)
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data)
         .as_ref()
         .iter()
         .flat_map(|b| [b >> 4, b & 0xf])
