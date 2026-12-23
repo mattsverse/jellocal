@@ -30,8 +30,8 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -62,8 +62,52 @@ pub enum Quitting {
     Slow,
 }
 
-/// What's left to tell the server once playback ends, to run off the UI thread.
+/// Something to tell the server about playback, off the UI thread.
 type Report = Box<dyn FnOnce() + Send>;
+
+/// Sends playback's starts, progress and stops one at a time, in the order they happened: one
+/// overtaking another could leave the server showing something as playing after its stop.
+struct Reports {
+    queue: Sender<Report>,
+    /// How many aren't through yet, the one being sent among them.
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Reports {
+    fn new() -> Self {
+        let (queue, reports) = channel::<Report>();
+        let waiting = Arc::<AtomicUsize>::default();
+        let left = Arc::clone(&waiting);
+        spawn("reports", move || {
+            for report in reports {
+                report();
+                left.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        Self { queue, waiting }
+    }
+
+    fn push(&self, report: Report) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        if self.queue.send(report).is_err() {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Like [`push`](Self::push), but dropped if another report follows it before its turn.
+    fn push_passing(&self, report: impl FnOnce() + Send + 'static) {
+        let waiting = Arc::clone(&self.waiting);
+        self.push(Box::new(move || {
+            if waiting.load(Ordering::SeqCst) == 1 {
+                report();
+            }
+        }));
+    }
+
+    fn all_sent(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) == 0
+    }
+}
 
 /// Shown when the player can't change the speed of what it plays.
 const SPEED_REFUSED: &str = "This stream can't change speed.";
@@ -255,8 +299,6 @@ pub struct NowPlaying {
     /// `GStreamer`, a stream the server can't seek in), so it's kept for later items only once it
     /// plays at it (see [`settle`]).
     pub asked_speed: Option<Speed>,
-    /// Its start, progress and stop, in order: one landing late would undo the stop.
-    reports: Arc<Marks>,
     /// None while a replacement stream has yet to report its first confirmed position.
     last_report: Option<f64>,
     pub last_time: f64,
@@ -336,9 +378,8 @@ pub enum Onward {
     Leaving { finished: bool, resume: bool },
 }
 
-/// The marks (watched or not) being sent to a server for one item, or the reports of how far one
-/// playback is. Each is sent from a thread of its own, so a quick change of mind (or a stop)
-/// could reach the server before what it corrects.
+/// The marks (watched or not) being sent to a server for one item. Each is sent from a thread of
+/// its own, so a quick change of mind could reach the server before what it corrects.
 #[derive(Debug, Default)]
 struct Marks {
     latest: AtomicU64,
@@ -438,11 +479,7 @@ pub struct App {
     pub stopping: BTreeMap<DownloadKey, Arc<AtomicBool>>,
 
     pub playing: Option<NowPlaying>,
-    /// What the server should hear before the app quits (see `on_quit`).
-    quit_report: Option<Report>,
-    /// Disconnects once the last stop's report (and the start of what followed) is through, for a
-    /// quit right after it to wait.
-    last_stop: Option<Receiver<()>>,
+    reports: Reports,
     pub quitting: Quitting,
     /// A starting stream, so a second click doesn't open two.
     pub opening: Option<String>,
@@ -577,8 +614,7 @@ impl App {
             settings,
             toast_since: None,
             keep_awake: false,
-            quit_report: None,
-            last_stop: None,
+            reports: Reports::new(),
             quitting: Quitting::No,
             moving_downloads: None,
             session,
@@ -2469,23 +2505,19 @@ impl App {
             .clone()
             .filter(|_| self.is_online())
             .zip(choice.clone());
-        let reports = Arc::<Marks>::default();
-        if stopped.is_some() || started.is_some() {
+        // In order: the server forgets the session's item on a stop, so the stop of the one before
+        // must land first.
+        if let Some(stopped) = stopped {
+            self.reports.push(stopped);
+        }
+        if let Some((client, choice)) = started {
             let id = item.id.clone();
-            let (reports, turn) = (Arc::clone(&reports), reports.next());
-            // In order: the server forgets the session's item on a stop, so the stop of the one
-            // before must land first.
-            self.spawn_stop("report-start", move || {
-                if let Some(stopped) = stopped {
-                    stopped();
-                }
-                if let Some((client, choice)) = started
-                    && let Some(sent) =
-                        reports.send(turn, || client.report_start(&id, &choice, start))
-                {
-                    best_effort("reporting playback start", sent);
-                }
-            });
+            self.reports.push(Box::new(move || {
+                best_effort(
+                    "reporting playback start",
+                    client.report_start(&id, &choice, start),
+                );
+            }));
         }
         let sequence = self.load_sequence(&item);
         self.playing = Some(NowPlaying {
@@ -2499,7 +2531,6 @@ impl App {
             seek_started: None,
             seek_loading: false,
             asked_speed: None,
-            reports,
             last_report: Some(start),
             last_time: start,
             last_status: None,
@@ -2895,48 +2926,20 @@ impl App {
 
     pub fn stop_playback(&mut self) {
         if let Some(report) = self.end_playback() {
-            self.spawn_stop("report-stop", report);
+            self.reports.push(report);
         }
     }
 
-    /// Runs `report`, which quitting then waits for (see `last_stop`).
-    fn spawn_stop(&mut self, name: &str, report: impl FnOnce() + Send + 'static) {
-        let (sending, sent) = channel::<()>();
-        self.last_stop = Some(sent);
-        spawn(name, move || {
-            report();
-            drop(sending);
-        });
-    }
-
     /// The app is quitting, whatever asked it to: saves where playback got to. The server hears
-    /// from [`report_quit`](Self::report_quit), which Rune calls next, except when the system is
-    /// ending the session: then this is all that runs, so it waits here.
+    /// while [`report_quit`](Self::report_quit), which Rune calls next, holds the app open,
+    /// except when the system is ending the session: then this is all that runs, so it waits here.
     pub fn on_quit(&mut self) {
-        // An earlier stop still on its way goes first.
-        let earlier = self
-            .last_stop
-            .take()
-            .filter(|sent| sent.try_recv() == Err(TryRecvError::Empty));
-        let report = self.end_playback();
-        self.quit_report = match earlier {
-            None => report,
-            Some(earlier) => Some(Box::new(move || {
-                // Nothing comes; this ends when it disconnects.
-                for () in earlier {}
-                if let Some(report) = report {
-                    report();
-                }
-            })),
-        };
-        if rune::session_ending()
-            && let Some(report) = self.quit_report.take()
-        {
+        self.stop_playback();
+        if rune::session_ending() && !self.reports.all_sent() {
             let (done, heard) = channel();
-            spawn("report-quit", move || {
-                report();
+            self.reports.push(Box::new(move || {
                 best_effort("ending the wait to quit", done.send(()));
-            });
+            }));
             best_effort(
                 "telling the server before the session ends",
                 heard.recv_timeout(QUIT_WAIT),
@@ -2944,16 +2947,13 @@ impl App {
         }
     }
 
-    /// Tells the server where playback stopped, while the window says so if it takes a moment.
-    /// The app exits once `cleanup` is dropped, or after [`QUIT_WAIT`].
+    /// Lets the server hear the last of the reports, while the window says so if it takes a
+    /// moment. The app exits once `cleanup` is dropped, or after [`QUIT_WAIT`].
     pub fn report_quit(&mut self, cleanup: rune::QuitCleanup, tx: &mut Tx) {
-        if let Some(report) = self.quit_report.take() {
+        if !self.reports.all_sent() {
             self.quitting = Quitting::Since(Instant::now());
             tx.wake_after(QUIT_NOTICE);
-            spawn("report-quit", move || {
-                report();
-                cleanup.finish();
-            });
+            self.reports.push(Box::new(move || cleanup.finish()));
         }
     }
 
@@ -3005,14 +3005,11 @@ impl App {
                 let mark_played = finished && watched;
                 let handle = self.handle.clone();
                 let generation = self.generation();
-                let reports = Arc::clone(&np.reports);
-                let turn = reports.next();
                 Box::new(move || {
-                    if let Some(sent) =
-                        reports.send(turn, || client.report_stopped(&id, &choice, position))
-                    {
-                        best_effort("reporting playback stop", sent);
-                    }
+                    best_effort(
+                        "reporting playback stop",
+                        client.report_stopped(&id, &choice, position),
+                    );
                     // The server marks an item played only past its own threshold (90% unless
                     // changed), which leaving at the credits may not reach. After the stop, so the
                     // stop can't undo it.
@@ -3243,14 +3240,11 @@ impl App {
             np.last_report = Some(time);
             let id = np.item.id.clone();
             let paused = !np.player.wants_playback();
-            let reports = Arc::clone(&np.reports);
-            let turn = reports.next();
-            spawn("report-progress", move || {
-                if let Some(sent) =
-                    reports.send(turn, || client.report_progress(&id, &choice, time, paused))
-                {
-                    best_effort("reporting playback progress", sent);
-                }
+            self.reports.push_passing(move || {
+                best_effort(
+                    "reporting playback progress",
+                    client.report_progress(&id, &choice, time, paused),
+                );
             });
         }
         // Redraw when the shown second (or the status) changes, not on every frame.

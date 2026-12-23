@@ -11,6 +11,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const STARTED: &str = "POST /Sessions/Playing ";
+const PROGRESS: &str = "POST /Sessions/Playing/Progress";
 const STOPPED: &str = "POST /Sessions/Playing/Stopped";
 /// How far in it is when the app quits.
 const PLACE: f64 = 5.0;
@@ -18,19 +20,14 @@ const PLACE: f64 = 5.0;
 /// The request lines and bodies a server was sent.
 type Heard = Arc<Mutex<Vec<(String, String)>>>;
 
-/// A server that takes every request and, when it `answers`, says there's nothing to say, except
-/// to a progress report, which it leaves waiting.
-fn server(answers: bool) -> (String, Heard) {
+/// A server that takes every request and says there's nothing to say, except to those starting
+/// with `stuck`, which it leaves waiting.
+fn server(stuck: &'static str) -> (String, Heard) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let heard = Heard::default();
     let log = Arc::clone(&heard);
     std::thread::spawn(move || {
-        if !answers {
-            // Connections wait in the listener's queue, unheard, for longer than the test.
-            std::thread::sleep(Duration::from_secs(60));
-            return;
-        }
         for socket in listener.incoming() {
             let mut socket = socket.unwrap();
             let mut reader = BufReader::new(&socket);
@@ -48,8 +45,9 @@ fn server(answers: bool) -> (String, Heard) {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
+            let wait = request.starts_with(stuck);
             lock(&log).push((request, String::from_utf8(body).unwrap()));
-            if lock(&log).last().unwrap().0.contains("/Playing/Progress") {
+            if wait {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(10));
                     drop(socket);
@@ -190,7 +188,7 @@ fn assert_heard(heard: &Heard) {
 
 #[test]
 fn quitting_saves_the_place_and_tells_the_server() {
-    let (base, heard) = server(true);
+    let (base, heard) = server(PROGRESS);
     while_playing(base, |rt, key| {
         rt.request_quit(QuitReason::User);
         assert_saved(rt, key);
@@ -207,7 +205,7 @@ fn quitting_saves_the_place_and_tells_the_server() {
 
 #[test]
 fn the_session_ending_waits_for_the_server_to_hear() {
-    let (base, heard) = server(true);
+    let (base, heard) = server(PROGRESS);
     while_playing(base, |rt, key| {
         rt.request_quit(QuitReason::SessionEnd);
         assert_saved(rt, key);
@@ -217,7 +215,7 @@ fn the_session_ending_waits_for_the_server_to_hear() {
 
 #[test]
 fn a_server_that_never_answers_only_holds_quitting_up_briefly() {
-    let (base, _heard) = server(false);
+    let (base, _heard) = server("");
     while_playing(base, |rt, key| {
         rt.request_quit(QuitReason::User);
         assert_saved(rt, key);
@@ -235,7 +233,7 @@ fn a_server_that_never_answers_only_holds_quitting_up_briefly() {
 
 #[test]
 fn a_download_started_offline_tells_the_server_of_itself_alone() {
-    let (base, heard) = server(true);
+    let (base, heard) = server(PROGRESS);
     while_playing(base, |rt, key| {
         rt.state.playing.as_mut().unwrap().choice = None;
         let mut other = rt.state.downloads.get(key).unwrap().clone();
@@ -257,7 +255,7 @@ fn stick_progress(rt: &mut Runtime<App>, heard: &Heard) {
     // Far enough that progress is due.
     rt.state.jump_to(PLACE + 11.0);
     let since = Instant::now();
-    while !lock(heard).iter().any(|(r, _)| r.contains("/Progress")) {
+    while !lock(heard).iter().any(|(r, _)| r.starts_with(PROGRESS)) {
         assert!(since.elapsed() < Duration::from_secs(10), "progress sent");
         rt.frame(0.02);
         std::thread::sleep(Duration::from_millis(20));
@@ -266,7 +264,7 @@ fn stick_progress(rt: &mut Runtime<App>, heard: &Heard) {
 
 #[test]
 fn quitting_right_after_a_stop_waits_for_its_report() {
-    let (base, heard) = server(true);
+    let (base, heard) = server(PROGRESS);
     while_playing(base, |rt, _| {
         stick_progress(rt, &heard);
         rt.state.stop_playback();
@@ -277,7 +275,7 @@ fn quitting_right_after_a_stop_waits_for_its_report() {
 
 #[test]
 fn a_stuck_progress_report_leaves_time_for_the_stop() {
-    let (base, heard) = server(true);
+    let (base, heard) = server(PROGRESS);
     while_playing(base, |rt, _| {
         stick_progress(rt, &heard);
         rt.request_quit(QuitReason::SessionEnd);
@@ -286,13 +284,28 @@ fn a_stuck_progress_report_leaves_time_for_the_stop() {
 }
 
 #[test]
-fn quitting_as_one_item_follows_another_ends_on_a_stop() {
-    let (base, heard) = server(true);
+fn a_stuck_start_leaves_time_for_the_stop() {
+    let (base, heard) = server(STARTED);
+    while_playing(base, |rt, _| {
+        rt.request_quit(QuitReason::SessionEnd);
+        assert_heard(&heard);
+    });
+}
+
+#[test]
+fn quitting_as_items_follow_each_other_reports_each_in_order() {
+    let (base, heard) = server(PROGRESS);
     while_playing(base, |rt, _| {
         stick_progress(rt, &heard);
         let item = rt.state.playing.as_ref().unwrap().item.clone();
         lock(&heard).clear();
-        // Its start waits behind the stop of the one before, itself behind the progress.
+        // All of these wait behind the progress, and a seek has more of it sent.
+        rt.state.play_at(&item, Some(PLACE));
+        rt.state.jump_to(PLACE + 11.0);
+        for _ in 0..20 {
+            rt.frame(0.02);
+            std::thread::sleep(Duration::from_millis(20));
+        }
         rt.state.play_at(&item, Some(PLACE));
         rt.request_quit(QuitReason::SessionEnd);
         // Anything late would come now.
@@ -300,13 +313,12 @@ fn quitting_as_one_item_follows_another_ends_on_a_stop() {
         let heard = lock(&heard).clone();
         let reports: Vec<_> = heard
             .iter()
-            .filter(|(request, _)| request.starts_with("POST /Sessions/Playing"))
-            .map(|(request, _)| request.starts_with(STOPPED))
+            .filter_map(|(request, _)| {
+                [STARTED, PROGRESS, STOPPED]
+                    .into_iter()
+                    .find(|report| request.starts_with(report))
+            })
             .collect();
-        assert_eq!(
-            reports,
-            [true, true],
-            "both stops, no late start: {heard:?}"
-        );
+        assert_eq!(reports, [STOPPED, STARTED, STOPPED, STARTED, STOPPED]);
     });
 }
