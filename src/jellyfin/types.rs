@@ -75,6 +75,7 @@ pub struct BaseItem {
     pub run_time_ticks: Option<i64>,
     pub series_name: Option<String>,
     pub series_id: Option<String>,
+    pub season_id: Option<String>,
     pub season_name: Option<String>,
     pub album: Option<String>,
     pub album_id: Option<String>,

@@ -570,6 +570,37 @@ impl Client {
         Ok(res.items)
     }
 
+    /// Every episode of a series or season that has a file, in order.
+    pub fn episodes_of(&self, item: &BaseItem) -> ApiResult<Vec<BaseItem>> {
+        let user = self.user_id()?;
+        let common = [
+            ("userId", user),
+            ("fields", "Overview,PrimaryImageAspectRatio"),
+            ("enableImageTypes", LISTED_IMAGES),
+            ("imageTypeLimit", "1"),
+            ("isMissing", "false"),
+        ];
+        let res: ItemsResult = match (item.kind.as_str(), item.series_id.as_deref()) {
+            ("Series", _) => self.get(&format!("/Shows/{}/Episodes", item.id), &common)?,
+            ("Season", Some(series)) => {
+                let mut q = common.to_vec();
+                q.push(("seasonId", item.id.as_str()));
+                self.get(&format!("/Shows/{series}/Episodes"), &q)?
+            }
+            ("Season", None) => {
+                let mut q = common.to_vec();
+                q.extend([
+                    ("parentId", item.id.as_str()),
+                    ("includeItemTypes", "Episode"),
+                    ("sortBy", "IndexNumber"),
+                ]);
+                self.get("/Items", &q)?
+            }
+            _ => return Ok(Vec::new()),
+        };
+        Ok(res.items)
+    }
+
     /// The user's data (position, played, last played) for `ids`, in one request.
     pub fn user_data(&self, ids: &[String]) -> ApiResult<Vec<BaseItem>> {
         if ids.is_empty() {
