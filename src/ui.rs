@@ -5,6 +5,7 @@ use crate::artwork::Art;
 use crate::chapters::{self, SKIPPABLE, SegmentAction};
 use crate::details;
 use crate::downloads::format_bytes;
+use crate::folders::Folder;
 use crate::icons;
 use crate::jellyfin::BaseItem;
 use crate::jellyfin::Quality;
@@ -462,7 +463,7 @@ fn poster_size(item: &BaseItem) -> (f32, f32) {
 fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El {
     let image = s
         .poster_path(item)
-        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
+        .and_then(|p| s.images.as_ref().map(|c| c.file_scaled(p, w.max(h), scale)));
     // Keyed per item and size, as the same poster shows at several sizes.
     let key = format!("art/{}/{}x{}", item.id, w.round(), h.round());
     picture(image, s.poster_pending(item), &key, (w, h), &item.name, t)
@@ -636,6 +637,52 @@ fn card_keyed(
 
 fn grid(children: impl IntoIterator<Item = El>) -> El {
     row().w_full().flex_wrap().gap(22.0).children(children)
+}
+
+/// A folder's cards. Only the rows in view (and a few either side) are built, so a library of
+/// thousands costs what a screenful does. Their pictures go when they scroll away.
+fn folder_grid(
+    s: &App,
+    parent: &BaseItem,
+    folder: &Folder,
+    scale: f32,
+    t: &Theme,
+    dark: bool,
+) -> El {
+    let Some(first) = folder.items.first() else {
+        return el();
+    };
+    // Every row is as tall as its tallest card could be: a folder's items are of a kind, but some
+    // may lack the line under the title.
+    let size = poster_size(first);
+    let mixed = folder.items.iter().any(|i| poster_size(i) != size);
+    if mixed {
+        return grid(folder.items.iter().map(|i| card(s, i, scale, t, dark)));
+    }
+    let (id, keys_id, theme) = (parent.id.clone(), parent.id.clone(), *t);
+    row().key("folder/grid").w_full().gap(22.0).virtual_grid(
+        folder.items.len(),
+        (size.0, size.1 + CARD_TEXT_HEIGHT),
+        move |s: &App, i| {
+            listed(s, &keys_id, i)
+                .map_or_else(|| format!("gone/{i}"), |item| card_key(s, item))
+                .into()
+        },
+        move |s: &App, i| {
+            listed(s, &id, i).map_or_else(el, |item| card(s, item, scale, &theme, dark))
+        },
+    )
+}
+
+/// A card's title and the line under it, with their gaps.
+const CARD_TEXT_HEIGHT: f32 = 43.0;
+
+/// The `i`th item listed in the folder `id`.
+fn listed<'a>(s: &'a App, id: &str, i: usize) -> Option<&'a BaseItem> {
+    match s.folders.get(id) {
+        Some(Loadable::Ready(f)) => f.items.get(i),
+        _ => None,
+    }
 }
 
 /// Cards in one row that scrolls sideways (cast, "More like this").
@@ -1654,7 +1701,7 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                         .color(t.text_secondary),
                 );
             }
-            content = content.child(grid(f.items.iter().map(|i| card(s, i, scale, t, dark))));
+            content = content.child(folder_grid(s, parent, f, scale, t, dark));
             if f.has_more() {
                 let p = parent.clone();
                 let label = if f.loading_more {
@@ -2421,7 +2468,7 @@ fn person_card(
         .map(|tag| Art::primary(&person.id, tag));
     let image = art
         .and_then(|a| s.art_path(owner, a))
-        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
+        .and_then(|p| s.images.as_ref().map(|c| c.file_scaled(p, w.max(h), scale)));
     let pending = art.is_some_and(|a| s.art_pending(owner, a));
     let credit = person.credit();
     let label = credit

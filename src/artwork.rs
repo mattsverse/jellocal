@@ -66,6 +66,9 @@ impl<'a> Art<'a> {
 
 #[derive(Clone, Default)]
 pub struct Artwork {
+    /// Files seen on disk. Views ask for every picture they draw each time they run, and looking
+    /// on the disk again for each was most of what drawing a library cost.
+    here: Arc<Mutex<HashSet<PathBuf>>>,
     in_flight: Arc<Mutex<HashSet<PathBuf>>>,
     failed: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -81,7 +84,7 @@ impl Artwork {
         done: impl FnOnce() + Send + 'static,
     ) -> Option<PathBuf> {
         let path = art.file(paths);
-        if path.is_file() {
+        if self.is_here(&path) {
             return Some(path);
         }
         let client = client?.clone();
@@ -93,6 +96,9 @@ impl Artwork {
         let target = path.clone();
         let spawned = rune::task::spawn("poster", move || {
             let ok = fetch(&client, &url, &target).is_ok();
+            if ok {
+                lock(&this.here).insert(target.clone());
+            }
             lock(&this.in_flight).remove(&target);
             if ok {
                 done();
@@ -104,6 +110,19 @@ impl Artwork {
             lock(&self.in_flight).remove(&path);
         }
         None
+    }
+
+    /// Whether `path` is on disk: looked for until it's found, and remembered from then on. The app
+    /// never deletes artwork while it runs.
+    pub fn is_here(&self, path: &std::path::Path) -> bool {
+        if lock(&self.here).contains(path) {
+            return true;
+        }
+        let found = path.is_file();
+        if found {
+            lock(&self.here).insert(path.to_path_buf());
+        }
+        found
     }
 
     /// Whether fetching `art` failed (a poster shows the item's initial instead).
