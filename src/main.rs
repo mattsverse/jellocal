@@ -31,6 +31,8 @@ mod util;
 
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod quit_tests;
 
 use app::App;
 use rune::{AppSpec, Tx, Waker};
@@ -58,6 +60,14 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         _ => {}
     }
     changed
+}
+
+/// Has `app` save where playback got to, and tell the server, however it's quit.
+fn stop_on_quit(app: rune::App<App>) -> rune::App<App> {
+    app.on_quit(|s, _| s.on_quit())
+        .on_quit_cleanup(app::QUIT_WAIT, App::report_quit)
+        // To say what it's waiting for, rather than look closed while it still runs.
+        .keep_visible_during_quit_cleanup(true)
 }
 
 #[expect(
@@ -104,7 +114,8 @@ fn main() {
     let handle = app.handle();
     jellyfin::warm_hostname();
     let ready = handle.clone();
-    app.media_keys()
+    stop_on_quit(app)
+        .media_keys()
         // Tab visits buttons too, whatever macOS's Keyboard navigation setting says: the app is
         // meant to be usable from the keyboard alone.
         .tab_visits_controls(true)

@@ -1,6 +1,8 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
-use crate::app::{App, Connection, FilterSection, Loadable, Menu, Page, PlayerSection, SignIn};
+use crate::app::{
+    App, Connection, FilterSection, Loadable, Menu, Page, PlayerSection, Quitting, SignIn,
+};
 use crate::artwork::Art;
 use crate::chapters::{self, SKIPPABLE, SegmentAction};
 use crate::details;
@@ -84,6 +86,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Return presses the focused control, as Space does (AppKit leaves it to a default button):
     // a controller's A is Return.
     cx.press_on_return();
+    if s.quitting != Quitting::No {
+        return quitting_view(s.quitting == Quitting::Slow);
+    }
     let body = match &s.playing {
         Some(np) => player_view(s, np, &t, dark, scale, insets, cx),
         None if s.adding_server || (s.session.is_none() && !s.browse_offline) => {
@@ -124,6 +129,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     let overlays = with_layer(std::mem::take);
     rune_kit::root(base, overlays)
+}
+
+/// What shows while the app quits: the player's black, and, once it's `slow`, what it waits for.
+fn quitting_view(slow: bool) -> El {
+    let mut screen = col().w_full().h_full().center().fill(Color::BLACK);
+    if slow {
+        screen = screen
+            .child(waiting("Saving where you stopped…", &tok::theme(true), true).key("quitting"));
+    }
+    rune_kit::root(screen, Vec::new())
 }
 
 /// Asks before signing out of the account on `server_id`, over the page.
@@ -3931,6 +3946,9 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 // --- Keys ----------------------------------------------------------------------------------------
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.quitting != Quitting::No {
+        return true;
+    }
     // With nothing focused the shell's key preview doesn't run: note a key that moves or presses
     // here, so a page waiting for its list knows the user has started moving.
     if tx.focused().is_none() && nav::moves(event) {

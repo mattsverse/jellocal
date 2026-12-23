@@ -45,6 +45,25 @@ pub const RESUME_LIMIT: usize = 16;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
+
+/// How long quitting waits for the server to hear where playback stopped. Under the five seconds
+/// Windows gives an app when the session ends.
+pub const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// How long quitting takes before the window says why, so a quick quit doesn't flash a message.
+const QUIT_NOTICE: Duration = Duration::from_millis(300);
+
+/// Whether the app is quitting, which its window shows while the server is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quitting {
+    No,
+    Since(Instant),
+    /// Past [`QUIT_NOTICE`]: the window says what it's waiting for.
+    Slow,
+}
+
+/// What's left to tell the server once playback ends, to run off the UI thread.
+type Report = Box<dyn FnOnce() + Send>;
+
 /// Shown when the player can't change the speed of what it plays.
 const SPEED_REFUSED: &str = "This stream can't change speed.";
 /// How long the player's controls stay up with nothing happening, while playing.
@@ -415,6 +434,9 @@ pub struct App {
     pub stopping: BTreeMap<DownloadKey, Arc<AtomicBool>>,
 
     pub playing: Option<NowPlaying>,
+    /// What the server should hear before the app quits (see `on_quit`).
+    quit_report: Option<Report>,
+    pub quitting: Quitting,
     /// A starting stream, so a second click doesn't open two.
     pub opening: Option<String>,
     /// How many streams have started opening: one that lands plays only if it's the latest, so a
@@ -548,6 +570,8 @@ impl App {
             settings,
             toast_since: None,
             keep_awake: false,
+            quit_report: None,
+            quitting: Quitting::No,
             moving_downloads: None,
             session,
             store,
@@ -1062,10 +1086,8 @@ impl App {
 
     fn relaunch(&mut self, tx: &mut Tx) {
         match updates::relaunch(&self.updater.install) {
-            Ok(()) => {
-                self.stop_playback();
-                tx.quit();
-            }
+            // Quitting ends playback (see `on_quit`).
+            Ok(()) => tx.quit(),
             Err(e) => {
                 self.toast = Some(format!("Couldn't restart: {e}. Quit and reopen Jellocal."));
             }
@@ -2866,9 +2888,42 @@ impl App {
         }
     }
 
+    /// The app is quitting, whatever asked it to: saves where playback got to. The server hears
+    /// from [`report_quit`](Self::report_quit), which Rune calls next, except when the system is
+    /// ending the session: then this is all that runs, so it waits here.
+    pub fn on_quit(&mut self) {
+        self.quit_report = self.end_playback();
+        if rune::session_ending()
+            && let Some(report) = self.quit_report.take()
+        {
+            let (done, heard) = std::sync::mpsc::channel();
+            spawn("report-quit", move || {
+                report();
+                best_effort("ending the wait to quit", done.send(()));
+            });
+            best_effort(
+                "telling the server before the session ends",
+                heard.recv_timeout(QUIT_WAIT),
+            );
+        }
+    }
+
+    /// Tells the server where playback stopped, while the window says so if it takes a moment.
+    /// The app exits once `cleanup` is dropped, or after [`QUIT_WAIT`].
+    pub fn report_quit(&mut self, cleanup: rune::QuitCleanup, tx: &mut Tx) {
+        if let Some(report) = self.quit_report.take() {
+            self.quitting = Quitting::Since(Instant::now());
+            tx.wake_after(QUIT_NOTICE);
+            spawn("report-quit", move || {
+                report();
+                cleanup.finish();
+            });
+        }
+    }
+
     /// Closes what's playing (and any stream still opening), saving where it got to. Returns
     /// what's left to tell the server, to send before anything that follows.
-    fn end_playback(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+    fn end_playback(&mut self) -> Option<Report> {
         // A stream still opening (a restart for a subtitle or quality change) mustn't reopen the
         // player once it's closed.
         self.opening = None;
@@ -2933,10 +2988,14 @@ impl App {
                             s.refresh_played_listings();
                         }
                     });
-                }) as Box<dyn FnOnce() + Send>
+                }) as Report
             });
         drop(np.player);
         if np.local {
+            // With no stop to report (it started offline, say), the sync is what tells the server.
+            if report.is_none() {
+                return self.position_sync();
+            }
             self.sync_positions();
         }
         report
@@ -3043,6 +3102,15 @@ impl App {
 
     /// Runs every frame while something plays: progress reports and redraws for the time label.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        if let Quitting::Since(at) = self.quitting {
+            let left = QUIT_NOTICE.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.quitting = Quitting::Slow;
+                return true;
+            }
+            tx.wake_after(left);
+            return false;
+        }
         let online = self.is_online();
         let client = self.client.clone();
         // Keep the display awake while something plays, and let it sleep again after.
@@ -3308,9 +3376,14 @@ impl App {
     /// changed last (see `sync`). Only the server in use's downloads: another's sync when it's
     /// next in use.
     pub fn sync_positions(&self) {
-        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
-            return;
-        };
+        if let Some(sync) = self.position_sync() {
+            spawn("sync-positions", sync);
+        }
+    }
+
+    /// The work of [`sync_positions`](Self::sync_positions), if there's any.
+    fn position_sync(&self) -> Option<Report> {
+        let client = self.client.clone().filter(|_| self.is_online())?;
         let server_id = self.active_server_id().to_owned();
         let snapshot: Vec<(String, DownloadRecord)> = self
             .downloads
@@ -3320,11 +3393,11 @@ impl App {
             .map(|(key, r)| (key.item_id.clone(), r.clone()))
             .collect();
         if snapshot.is_empty() {
-            return;
+            return None;
         }
         let handle = self.handle.clone();
         let (session_gen, generation) = (Arc::clone(&self.session_gen), self.generation());
-        spawn("sync-positions", move || {
+        Some(Box::new(move || {
             let ids: Vec<String> = snapshot.iter().map(|(id, _)| id.clone()).collect();
             let server = match client.user_data(&ids) {
                 Ok(items) => items,
@@ -3412,7 +3485,7 @@ impl App {
                     }
                 }
             });
-        });
+        }))
     }
 
     /// Opens the system's folder picker for where downloads go.
