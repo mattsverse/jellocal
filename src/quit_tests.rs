@@ -224,3 +224,22 @@ fn a_server_that_never_answers_only_holds_quitting_up_briefly() {
         assert_eq!(rt.quit_cleanup_status(), QuitCleanupStatus::TimedOut);
     });
 }
+
+#[test]
+fn a_download_started_offline_tells_the_server_of_itself_alone() {
+    let (base, heard) = server(true);
+    while_playing(base, |rt, key| {
+        rt.state.playing.as_mut().unwrap().choice = None;
+        let mut other = rt.state.downloads.get(key).unwrap().clone();
+        other.item.id = "other".into();
+        rt.state.downloads.items.insert(other.key(), other);
+        lock(&heard).clear();
+        // Waits for what's sent.
+        rt.request_quit(QuitReason::SessionEnd);
+        assert_saved(rt, key);
+        let heard = lock(&heard).clone();
+        let asked = |id: &str| heard.iter().any(|(request, _)| request.contains(id));
+        assert!(asked("song"), "its own place in {heard:?}");
+        assert!(!asked("other"), "no other's in {heard:?}");
+    });
+}

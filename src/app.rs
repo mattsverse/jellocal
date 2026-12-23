@@ -254,6 +254,8 @@ pub struct NowPlaying {
     /// `GStreamer`, a stream the server can't seek in), so it's kept for later items only once it
     /// plays at it (see [`settle`]).
     pub asked_speed: Option<Speed>,
+    /// Its progress and its stop, in order: progress landing late would undo the stop.
+    reports: Arc<Marks>,
     /// None while a replacement stream has yet to report its first confirmed position.
     last_report: Option<f64>,
     pub last_time: f64,
@@ -333,8 +335,9 @@ pub enum Onward {
     Leaving { finished: bool, resume: bool },
 }
 
-/// The marks (watched or not) being sent to a server for one item. Each is sent from a thread of
-/// its own, so a quick change of mind could reach the server before what it corrects.
+/// The marks (watched or not) being sent to a server for one item, or the reports of how far one
+/// playback is. Each is sent from a thread of its own, so a quick change of mind (or a stop)
+/// could reach the server before what it corrects.
 #[derive(Debug, Default)]
 struct Marks {
     latest: AtomicU64,
@@ -2489,6 +2492,7 @@ impl App {
             seek_started: None,
             seek_loading: false,
             asked_speed: None,
+            reports: Arc::default(),
             last_report: Some(start),
             last_time: start,
             last_status: None,
@@ -2969,11 +2973,14 @@ impl App {
                 let mark_played = finished && watched;
                 let handle = self.handle.clone();
                 let generation = self.generation();
+                let reports = Arc::clone(&np.reports);
+                let turn = reports.next();
                 Box::new(move || {
-                    best_effort(
-                        "reporting playback stop",
-                        client.report_stopped(&id, &choice, position),
-                    );
+                    if let Some(sent) =
+                        reports.send(turn, || client.report_stopped(&id, &choice, position))
+                    {
+                        best_effort("reporting playback stop", sent);
+                    }
                     // The server marks an item played only past its own threshold (90% unless
                     // changed), which leaving at the credits may not reach. After the stop, so the
                     // stop can't undo it.
@@ -2992,9 +2999,10 @@ impl App {
             });
         drop(np.player);
         if np.local {
-            // With no stop to report (it started offline, say), the sync is what tells the server.
+            // With no stop to report (it started offline, say), its sync is what tells the
+            // server. Only its own: the others synced on reconnecting, and would hold it up.
             if report.is_none() {
-                return self.position_sync();
+                return self.position_sync(Some(&key));
             }
             self.sync_positions();
         }
@@ -3203,11 +3211,14 @@ impl App {
             np.last_report = Some(time);
             let id = np.item.id.clone();
             let paused = !np.player.wants_playback();
+            let reports = Arc::clone(&np.reports);
+            let turn = reports.next();
             spawn("report-progress", move || {
-                best_effort(
-                    "reporting playback progress",
-                    client.report_progress(&id, &choice, time, paused),
-                );
+                if let Some(sent) =
+                    reports.send(turn, || client.report_progress(&id, &choice, time, paused))
+                {
+                    best_effort("reporting playback progress", sent);
+                }
             });
         }
         // Redraw when the shown second (or the status) changes, not on every frame.
@@ -3376,20 +3387,21 @@ impl App {
     /// changed last (see `sync`). Only the server in use's downloads: another's sync when it's
     /// next in use.
     pub fn sync_positions(&self) {
-        if let Some(sync) = self.position_sync() {
+        if let Some(sync) = self.position_sync(None) {
             spawn("sync-positions", sync);
         }
     }
 
-    /// The work of [`sync_positions`](Self::sync_positions), if there's any.
-    fn position_sync(&self) -> Option<Report> {
+    /// The work of [`sync_positions`](Self::sync_positions), if there's any; for one download
+    /// alone with `only`.
+    fn position_sync(&self, only: Option<&DownloadKey>) -> Option<Report> {
         let client = self.client.clone().filter(|_| self.is_online())?;
         let server_id = self.active_server_id().to_owned();
         let snapshot: Vec<(String, DownloadRecord)> = self
             .downloads
             .items
             .iter()
-            .filter(|(key, _)| key.server_id == server_id)
+            .filter(|(key, _)| key.server_id == server_id && only.is_none_or(|k| k == *key))
             .map(|(key, r)| (key.item_id.clone(), r.clone()))
             .collect();
         if snapshot.is_empty() {
