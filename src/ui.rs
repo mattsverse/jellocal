@@ -1,7 +1,7 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
 use crate::app::{App, Connection, FilterSection, Loadable, Menu, Page, PlayerSection, SignIn};
-use crate::artwork::Art;
+use crate::artwork::{Art, longest_side};
 use crate::chapters::{self, SKIPPABLE, SegmentAction};
 use crate::details;
 use crate::downloads::format_bytes;
@@ -18,8 +18,8 @@ use crate::updates::{self, Track};
 use crate::util::best_effort;
 use rune::tok::{self, TextStyle, Theme, type_};
 use rune::{
-    Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, MediaKey, ScrollSpec,
-    Sequence, SurfaceFit, Transition, Tx, col, el, row, text,
+    Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, ImageLimits, Key, KeyEvent, MediaKey,
+    ScrollSpec, Sequence, SurfaceFit, Transition, Tx, col, el, row, text,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::{
@@ -29,6 +29,7 @@ use rune_kit::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 const QC_HOW_TO: &str =
     "On a device that's already signed in, open your profile → Quick Connect and enter this code:";
@@ -460,10 +461,23 @@ fn poster_size(item: &BaseItem) -> (f32, f32) {
     }
 }
 
+/// An animated cover whose frames take more than this is decoded as it plays, not kept whole.
+const ANIMATION_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The picture at `path`, decoded just big enough to fill `frame`: what's cropped is why its
+/// own shape matters.
+fn load(s: &App, path: &Path, frame: (f32, f32), scale: f32) -> Option<rune::Image> {
+    let images = s.images.as_ref()?;
+    let Some(shape) = s.artwork.shape(path) else {
+        return Some(images.file(path, frame.0, scale));
+    };
+    let limits = ImageLimits::new().with_stream_animations_over(ANIMATION_BYTES);
+    let side = longest_side(shape, frame);
+    Some(images.file_scaled_with_limits(path, side, scale, limits))
+}
+
 fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El {
-    let image = s
-        .poster_path(item)
-        .and_then(|p| s.images.as_ref().map(|c| c.file_scaled(p, w.max(h), scale)));
+    let image = s.poster_path(item).and_then(|p| load(s, &p, (w, h), scale));
     // Keyed per item and size, as the same poster shows at several sizes.
     let key = format!("art/{}/{}x{}", item.id, w.round(), h.round());
     picture(image, s.poster_pending(item), &key, (w, h), &item.name, t)
@@ -2468,7 +2482,7 @@ fn person_card(
         .map(|tag| Art::primary(&person.id, tag));
     let image = art
         .and_then(|a| s.art_path(owner, a))
-        .and_then(|p| s.images.as_ref().map(|c| c.file_scaled(p, w.max(h), scale)));
+        .and_then(|p| load(s, &p, (w, h), scale));
     let pending = art.is_some_and(|a| s.art_pending(owner, a));
     let credit = person.credit();
     let label = credit

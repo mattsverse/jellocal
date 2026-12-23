@@ -31,6 +31,8 @@ ureq = { version = "3", features = ["json"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
+# A picture's shape, from the start of its file (already in the tree through Rune).
+imagesize = "0.15"
 # SHA-256 of update downloads, with the library TLS uses (ureq's rustls) rather than a second one.
 aws-lc-rs = { version = "1", default-features = false }
 # The database (src/store.rs): SQLite compiled in, so there's no system library to need, and
