@@ -252,18 +252,34 @@ fn a_download_started_offline_tells_the_server_of_itself_alone() {
     });
 }
 
+/// Has a progress report sent, which the server leaves waiting.
+fn stick_progress(rt: &mut Runtime<App>, heard: &Heard) {
+    // Far enough that progress is due.
+    rt.state.jump_to(PLACE + 11.0);
+    let since = Instant::now();
+    while !lock(heard).iter().any(|(r, _)| r.contains("/Progress")) {
+        assert!(since.elapsed() < Duration::from_secs(10), "progress sent");
+        rt.frame(0.02);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn quitting_right_after_a_stop_waits_for_its_report() {
+    let (base, heard) = server(true);
+    while_playing(base, |rt, _| {
+        stick_progress(rt, &heard);
+        rt.state.stop_playback();
+        rt.request_quit(QuitReason::SessionEnd);
+        assert_heard(&heard);
+    });
+}
+
 #[test]
 fn a_stuck_progress_report_leaves_time_for_the_stop() {
     let (base, heard) = server(true);
     while_playing(base, |rt, _| {
-        // Far enough that progress is due.
-        rt.state.jump_to(PLACE + 11.0);
-        let since = Instant::now();
-        while !lock(&heard).iter().any(|(r, _)| r.contains("/Progress")) {
-            assert!(since.elapsed() < Duration::from_secs(10), "progress sent");
-            rt.frame(0.02);
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        stick_progress(rt, &heard);
         rt.request_quit(QuitReason::SessionEnd);
         assert_heard(&heard);
     });

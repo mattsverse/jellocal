@@ -31,6 +31,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -439,6 +440,8 @@ pub struct App {
     pub playing: Option<NowPlaying>,
     /// What the server should hear before the app quits (see `on_quit`).
     quit_report: Option<Report>,
+    /// Disconnects once the last stop's report is through, for a quit right after it to wait.
+    last_stop: Option<Receiver<()>>,
     pub quitting: Quitting,
     /// A starting stream, so a second click doesn't open two.
     pub opening: Option<String>,
@@ -574,6 +577,7 @@ impl App {
             toast_since: None,
             keep_awake: false,
             quit_report: None,
+            last_stop: None,
             quitting: Quitting::No,
             moving_downloads: None,
             session,
@@ -2888,7 +2892,12 @@ impl App {
 
     pub fn stop_playback(&mut self) {
         if let Some(report) = self.end_playback() {
-            spawn("report-stop", report);
+            let (sending, sent) = channel::<()>();
+            self.last_stop = Some(sent);
+            spawn("report-stop", move || {
+                report();
+                drop(sending);
+            });
         }
     }
 
@@ -2896,11 +2905,20 @@ impl App {
     /// from [`report_quit`](Self::report_quit), which Rune calls next, except when the system is
     /// ending the session: then this is all that runs, so it waits here.
     pub fn on_quit(&mut self) {
-        self.quit_report = self.end_playback();
+        self.quit_report = self.end_playback().or_else(|| {
+            let sent = self.last_stop.take()?;
+            // Nothing to wait for once it's through.
+            (sent.try_recv() == Err(TryRecvError::Empty)).then(|| {
+                Box::new(move || {
+                    // Nothing comes; this ends when it disconnects.
+                    for () in sent {}
+                }) as Report
+            })
+        });
         if rune::session_ending()
             && let Some(report) = self.quit_report.take()
         {
-            let (done, heard) = std::sync::mpsc::channel();
+            let (done, heard) = channel();
             spawn("report-quit", move || {
                 report();
                 best_effort("ending the wait to quit", done.send(()));
@@ -3816,7 +3834,7 @@ fn sign_in_with_code(code: &Code<'_>) {
     let entered = signed_in.clone();
     // The account is saved with it, or (cancelled, or the save failed) the token goes again
     // below, while the server is still reserved: the two never disagree.
-    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let (saved_tx, saved_rx) = channel();
     handle.update(move |s, _| {
         // Cancelled while the token was being kept (a slow prompt), perhaps with another
         // attempt under way since: nothing is saved, and the token goes again.
