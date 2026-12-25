@@ -66,6 +66,9 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// The audio bitrate an original-quality conversion is re-encoded at when its audio can't be
 /// copied (Opus or DTS into MP4, say).
 const ORIGINAL_AUDIO_BITRATE: u32 = 320_000;
+/// How long a report that something started, or how far it is, may take. A stop waits for one on
+/// its way, and must still go out within the app's `QUIT_WAIT`.
+const REPORT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The most an answer is read to: ureq's default, and enough for every item of a big library
 /// when that's what's asked for.
@@ -1019,7 +1022,7 @@ impl Client {
         choice: &StreamChoice,
         position: f64,
     ) -> ApiResult<()> {
-        self.post_no_content(
+        self.report(
             "/Sessions/Playing",
             Self::progress_body(item_id, choice, position, false),
         )
@@ -1032,10 +1035,21 @@ impl Client {
         position: f64,
         paused: bool,
     ) -> ApiResult<()> {
-        self.post_no_content(
+        self.report(
             "/Sessions/Playing/Progress",
             Self::progress_body(item_id, choice, position, paused),
         )
+    }
+
+    fn report(&self, path: &str, body: serde_json::Value) -> ApiResult<()> {
+        self.agent
+            .post(self.url(path))
+            .config()
+            .timeout_global(Some(REPORT_TIMEOUT))
+            .build()
+            .header("Authorization", self.auth_header())
+            .send_json(body)?;
+        Ok(())
     }
 
     pub fn report_stopped(

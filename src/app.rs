@@ -30,7 +30,8 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,69 @@ pub const RESUME_LIMIT: usize = 16;
 const QUICK_CONNECT_OFF: &str = "Quick Connect is turned off on this server. \
     An administrator can enable it in Dashboard → General.";
 const PROGRESS_REPORT_SECS: f64 = 10.0;
+
+/// How long quitting waits for the server to hear where playback stopped. Under the five seconds
+/// Windows gives an app when the session ends.
+pub const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// How long quitting takes before the window says why, so a quick quit doesn't flash a message.
+const QUIT_NOTICE: Duration = Duration::from_millis(300);
+
+/// Whether the app is quitting, which its window shows while the server is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quitting {
+    No,
+    Since(Instant),
+    /// Past [`QUIT_NOTICE`]: the window says what it's waiting for.
+    Slow,
+}
+
+/// Something to tell the server about playback, off the UI thread.
+type Report = Box<dyn FnOnce() + Send>;
+
+/// Sends playback's starts, progress and stops one at a time, in the order they happened: one
+/// overtaking another could leave the server showing something as playing after its stop.
+struct Reports {
+    queue: Sender<Report>,
+    /// How many aren't through yet, the one being sent among them.
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Reports {
+    fn new() -> Self {
+        let (queue, reports) = channel::<Report>();
+        let waiting = Arc::<AtomicUsize>::default();
+        let left = Arc::clone(&waiting);
+        spawn("reports", move || {
+            for report in reports {
+                report();
+                left.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        Self { queue, waiting }
+    }
+
+    fn push(&self, report: Report) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        if self.queue.send(report).is_err() {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Like [`push`](Self::push), but dropped if another report follows it before its turn.
+    fn push_passing(&self, report: impl FnOnce() + Send + 'static) {
+        let waiting = Arc::clone(&self.waiting);
+        self.push(Box::new(move || {
+            if waiting.load(Ordering::SeqCst) == 1 {
+                report();
+            }
+        }));
+    }
+
+    fn all_sent(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) == 0
+    }
+}
+
 /// Shown when the player can't change the speed of what it plays.
 const SPEED_REFUSED: &str = "This stream can't change speed.";
 /// How long the player's controls stay up with nothing happening, while playing.
@@ -415,6 +479,8 @@ pub struct App {
     pub stopping: BTreeMap<DownloadKey, Arc<AtomicBool>>,
 
     pub playing: Option<NowPlaying>,
+    reports: Reports,
+    pub quitting: Quitting,
     /// A starting stream, so a second click doesn't open two.
     pub opening: Option<String>,
     /// How many streams have started opening: one that lands plays only if it's the latest, so a
@@ -548,6 +614,8 @@ impl App {
             settings,
             toast_since: None,
             keep_awake: false,
+            reports: Reports::new(),
+            quitting: Quitting::No,
             moving_downloads: None,
             session,
             store,
@@ -1062,10 +1130,8 @@ impl App {
 
     fn relaunch(&mut self, tx: &mut Tx) {
         match updates::relaunch(&self.updater.install) {
-            Ok(()) => {
-                self.stop_playback();
-                tx.quit();
-            }
+            // Quitting ends playback (see `on_quit`).
+            Ok(()) => tx.quit(),
             Err(e) => {
                 self.toast = Some(format!("Couldn't restart: {e}. Quit and reopen Jellocal."));
             }
@@ -2439,21 +2505,19 @@ impl App {
             .clone()
             .filter(|_| self.is_online())
             .zip(choice.clone());
-        if stopped.is_some() || started.is_some() {
+        // In order: the server forgets the session's item on a stop, so the stop of the one before
+        // must land first.
+        if let Some(stopped) = stopped {
+            self.reports.push(stopped);
+        }
+        if let Some((client, choice)) = started {
             let id = item.id.clone();
-            // In order: the server forgets the session's item on a stop, so the stop of the one
-            // before must land first.
-            spawn("report-start", move || {
-                if let Some(stopped) = stopped {
-                    stopped();
-                }
-                if let Some((client, choice)) = started {
-                    best_effort(
-                        "reporting playback start",
-                        client.report_start(&id, &choice, start),
-                    );
-                }
-            });
+            self.reports.push(Box::new(move || {
+                best_effort(
+                    "reporting playback start",
+                    client.report_start(&id, &choice, start),
+                );
+            }));
         }
         let sequence = self.load_sequence(&item);
         self.playing = Some(NowPlaying {
@@ -2862,13 +2926,40 @@ impl App {
 
     pub fn stop_playback(&mut self) {
         if let Some(report) = self.end_playback() {
-            spawn("report-stop", report);
+            self.reports.push(report);
+        }
+    }
+
+    /// The app is quitting, whatever asked it to: saves where playback got to. The server hears
+    /// while [`report_quit`](Self::report_quit), which Rune calls next, holds the app open,
+    /// except when the system is ending the session: then this is all that runs, so it waits here.
+    pub fn on_quit(&mut self) {
+        self.stop_playback();
+        if rune::session_ending() && !self.reports.all_sent() {
+            let (done, heard) = channel();
+            self.reports.push(Box::new(move || {
+                best_effort("ending the wait to quit", done.send(()));
+            }));
+            best_effort(
+                "telling the server before the session ends",
+                heard.recv_timeout(QUIT_WAIT),
+            );
+        }
+    }
+
+    /// Lets the server hear the last of the reports, while the window says so if it takes a
+    /// moment. The app exits once `cleanup` is dropped, or after [`QUIT_WAIT`].
+    pub fn report_quit(&mut self, cleanup: rune::QuitCleanup, tx: &mut Tx) {
+        if !self.reports.all_sent() {
+            self.quitting = Quitting::Since(Instant::now());
+            tx.wake_after(QUIT_NOTICE);
+            self.reports.push(Box::new(move || cleanup.finish()));
         }
     }
 
     /// Closes what's playing (and any stream still opening), saving where it got to. Returns
     /// what's left to tell the server, to send before anything that follows.
-    fn end_playback(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+    fn end_playback(&mut self) -> Option<Report> {
         // A stream still opening (a restart for a subtitle or quality change) mustn't reopen the
         // player once it's closed.
         self.opening = None;
@@ -2933,10 +3024,15 @@ impl App {
                             s.refresh_played_listings();
                         }
                     });
-                }) as Box<dyn FnOnce() + Send>
+                }) as Report
             });
         drop(np.player);
         if np.local {
+            // With no stop to report (it started offline, say), its sync is what tells the
+            // server. Only its own: the others synced on reconnecting, and would hold it up.
+            if report.is_none() {
+                return self.position_sync(Some(&key));
+            }
             self.sync_positions();
         }
         report
@@ -3043,6 +3139,15 @@ impl App {
 
     /// Runs every frame while something plays: progress reports and redraws for the time label.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        if let Quitting::Since(at) = self.quitting {
+            let left = QUIT_NOTICE.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.quitting = Quitting::Slow;
+                return true;
+            }
+            tx.wake_after(left);
+            return false;
+        }
         let online = self.is_online();
         let client = self.client.clone();
         // Keep the display awake while something plays, and let it sleep again after.
@@ -3135,7 +3240,7 @@ impl App {
             np.last_report = Some(time);
             let id = np.item.id.clone();
             let paused = !np.player.wants_playback();
-            spawn("report-progress", move || {
+            self.reports.push_passing(move || {
                 best_effort(
                     "reporting playback progress",
                     client.report_progress(&id, &choice, time, paused),
@@ -3308,23 +3413,29 @@ impl App {
     /// changed last (see `sync`). Only the server in use's downloads: another's sync when it's
     /// next in use.
     pub fn sync_positions(&self) {
-        let Some(client) = self.client.clone().filter(|_| self.is_online()) else {
-            return;
-        };
+        if let Some(sync) = self.position_sync(None) {
+            spawn("sync-positions", sync);
+        }
+    }
+
+    /// The work of [`sync_positions`](Self::sync_positions), if there's any; for one download
+    /// alone with `only`.
+    fn position_sync(&self, only: Option<&DownloadKey>) -> Option<Report> {
+        let client = self.client.clone().filter(|_| self.is_online())?;
         let server_id = self.active_server_id().to_owned();
         let snapshot: Vec<(String, DownloadRecord)> = self
             .downloads
             .items
             .iter()
-            .filter(|(key, _)| key.server_id == server_id)
+            .filter(|(key, _)| key.server_id == server_id && only.is_none_or(|k| k == *key))
             .map(|(key, r)| (key.item_id.clone(), r.clone()))
             .collect();
         if snapshot.is_empty() {
-            return;
+            return None;
         }
         let handle = self.handle.clone();
         let (session_gen, generation) = (Arc::clone(&self.session_gen), self.generation());
-        spawn("sync-positions", move || {
+        Some(Box::new(move || {
             let ids: Vec<String> = snapshot.iter().map(|(id, _)| id.clone()).collect();
             let server = match client.user_data(&ids) {
                 Ok(items) => items,
@@ -3412,7 +3523,7 @@ impl App {
                     }
                 }
             });
-        });
+        }))
     }
 
     /// Opens the system's folder picker for where downloads go.
@@ -3731,7 +3842,7 @@ fn sign_in_with_code(code: &Code<'_>) {
     let entered = signed_in.clone();
     // The account is saved with it, or (cancelled, or the save failed) the token goes again
     // below, while the server is still reserved: the two never disagree.
-    let (saved_tx, saved_rx) = std::sync::mpsc::channel();
+    let (saved_tx, saved_rx) = channel();
     handle.update(move |s, _| {
         // Cancelled while the token was being kept (a slow prompt), perhaps with another
         // attempt under way since: nothing is saved, and the token goes again.
