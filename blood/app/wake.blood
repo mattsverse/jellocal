@@ -4,6 +4,7 @@ namespace jellocal
 extern service WakeSys {
     fn utc_offset() -> i64 = "jw_utc_offset";
     fn connect_wake() = "jw_connect_wake";
+    fn wake_window(window: u64) = "jw_wake_window";
     fn is_full_screen(window: u64) -> u32 = "jw_is_full_screen";
     fn swap_red_blue(mut pixels: [u8]) = "jw_swap_red_blue";
     fn hide_pointer() = "jw_hide_pointer";

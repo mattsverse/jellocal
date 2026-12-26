@@ -46,7 +46,8 @@ pub shareable extern service Native {
     // native/frame.c, hdr.m and hdr_win.c
     priv fn stream(converter: u64, sample: u64, mut out: Stream) -> u32 = "jl_converter_stream";
     priv fn settle(converter: u64, stream: Stream) = "jl_converter_settle";
-    priv fn set_tables(converter: u64, tables: Tables, tone: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64)>) = "jl_converter_tables";
+    priv fn set_tables_p010(converter: u64, tables: Tables, tone: std.ffi.CFn<fn(Tables, [u16], [u16], mut [u32], Rows)>) = "jl_converter_tables";
+    priv fn set_tables_nv12(converter: u64, tables: Tables, tone: std.ffi.CFn<fn(Tables, [u8], [u8], mut [u32], Rows)>) = "jl_converter_tables";
     priv fn keep(converter: u64, sample: u64, mut in_place: u32) -> u64 = "jl_frame_keep";
     priv fn on_gpu(converter: u64, sample: u64) -> u64 = "jl_frame_on_gpu";
     priv fn on_cpu(converter: u64, sample: u64) -> u64 = "jl_frame_on_cpu";
@@ -161,8 +162,8 @@ pub shareable extern service Native {
     @c_symbol("jb_on_coded_caps") priv fn on_coded_caps() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
     @c_symbol("jb_on_preroll") priv fn on_preroll() -> std.ffi.CFn<fn(u64, u64) -> i32>;
     @c_symbol("jb_on_sample") priv fn on_sample() -> std.ffi.CFn<fn(u64, u64) -> i32>;
-    @c_symbol("jb_tone_p010") priv fn tone_p010() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64)>;
-    @c_symbol("jb_tone_nv12") priv fn tone_nv12() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64)>;
+    @c_symbol("jb_tone_p010") priv fn tone_p010() -> std.ffi.CFn<fn(Tables, [u16], [u16], mut [u32], Rows)>;
+    @c_symbol("jb_tone_nv12") priv fn tone_nv12() -> std.ffi.CFn<fn(Tables, [u8], [u8], mut [u32], Rows)>;
 }
 
 // ---- Constants ----

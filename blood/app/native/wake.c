@@ -21,6 +21,21 @@ void jl_wake(void);
 void js_set_wake(void (*wake)(void));
 void jw_connect_wake(void) { js_set_wake(jl_wake); }
 
+// Blood UI watches the pipe except on Windows, where this ends the window's wait instead (`ui_win_post_wake`,
+// safe from any thread, and with a window that has closed).
+#ifdef _WIN32
+#include <stdatomic.h>
+unsigned long long ui_win_post_wake(unsigned long long host);
+void jl_set_end_wait(void (*end)(void));
+static atomic_ullong waiting;
+static void end_wait(void) { ui_win_post_wake(atomic_load(&waiting)); }
+void jw_wake_window(unsigned long long host) {
+    if (atomic_exchange(&waiting, host) != host) jl_set_end_wait(end_wait);
+}
+#else
+void jw_wake_window(unsigned long long host) { (void)host; }
+#endif
+
 #ifndef __APPLE__
 // Full screen is told from the window's size there, and the pointer stays.
 unsigned int jw_is_full_screen(unsigned long long host) { return (void)host, 0; }

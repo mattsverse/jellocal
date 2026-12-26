@@ -7,9 +7,11 @@ const DOWNLOADS: u64 = 2
 /// One 120 Hz frame, while the benchmark drives.
 const FRAME_NS: i64 = 8_333_333
 
-/// Whether Blood UI can watch the wake pipe. Off the Mac 0.0.19 can't, and would send its message every
-/// turn, drawing without end; there the loop looks at the pipe itself, every so often.
-const WATCHES: bool = std.os.target_os() == 1
+/// Whether Blood UI can watch the wake pipe. On Windows it can't, and would send its message every turn,
+/// drawing without end; there a wake ends the window's wait, and the loop asks whether there was one.
+const WATCHES: bool = std.os.target_os() != 2
+/// Whether the system says when the window fills the screen.
+const SAYS_FULL_SCREEN: bool = std.os.target_os() == 1
 /// Whether it has textures to put a decoded frame in. Linux only has pictures to replace.
 const HAS_SLOTS: bool = std.os.target_os() != 0
 
@@ -102,12 +104,13 @@ priv fn run_app() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, ui.W
             })
             if !on { break }
             if !WATCHES {
+                // Before looking, so no wake falls in between.
+                WakeSys.wake_window(r.window_handle(ui.app.MAIN))
                 if jplayer.is_woken() { let _ = r.send(mut s, ui.app.MAIN, Msg.Woke) { mut s, move m, mut cmds =>
                     jplayer.drain_wake()
                     while answers.try_recv() is .Ok(a) { s.land(move a) }
                     take(mut s, move m, mut cmds)
                 }; r.invalidate(ui.app.MAIN) }
-                r.set_idle_wait_ms(if s.playing is .Some(_) { 4 } else { 16 })
             }
             s.now_ns = std.sys.Clock.now()
             system.set_focused(s.in_front)
@@ -226,7 +229,7 @@ priv fn see_window(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { W
     }
     let was = s.pointer_hidden
     let full = WakeSys.is_full_screen(r.window_handle(ui.app.MAIN)) != 0
-    if !WATCHES {
+    if !SAYS_FULL_SCREEN {
         // Only the window's size tells there. The display server is asked, so not on every turn.
         full = s.full_screen
         if s.measured_w != s.w || s.measured_h != s.h { s.measured_w = s.w; s.measured_h = s.h; let _ = r.with_window(ui.app.MAIN) { mut w => if w.window_display() is .Some(d) {

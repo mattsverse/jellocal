@@ -85,8 +85,8 @@ priv fn picture_from(converter: u64, sample: u64, keep_hdr: bool, mut raw: RawFr
         return drawn
     }
     if s.hdr != 0 && s.tabled == 0 {
-        let tone = if s.p010 != 0 { Native.tone_p010() } else { Native.tone_nv12() }
-        Native.set_tables(converter, tables_for(s.transfer == TRANSFER_HLG, peak_nits(s.light)), tone)
+        let tables = tables_for(s.transfer == TRANSFER_HLG, peak_nits(s.light))
+        if s.p010 != 0 { Native.set_tables_p010(converter, tables, Native.tone_p010()) } else { Native.set_tables_nv12(converter, tables, Native.tone_nv12()) }
         s.tabled = 1
         Native.settle(converter, s)
     }

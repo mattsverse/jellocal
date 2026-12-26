@@ -7,10 +7,11 @@ Builds take turns within every round (A B, then B A), so heat and background loa
 alike. Needs bench/mock_server.py running. Each build must have the scenes of src/bench.rs.
 Per scene: ms from exec to its `ready` line, then CPU and memory over a window after settling.
 """
-import argparse, ctypes, json, os, pathlib, platform, selectors, shutil, signal, statistics, subprocess, sys, tempfile, time
+import argparse, ctypes, json, os, pathlib, platform, queue, shutil, signal, statistics, subprocess, sys, tempfile, threading, time
 
 HERE = pathlib.Path(__file__).parent
 MAC = platform.system() == "Darwin"
+WINDOWS = platform.system() == "Windows"
 # scene: (seconds to settle after `ready`, seconds measured; None: until it says `scrolled`)
 SCENES = {"home": (1.0, 3.0), "library": (1.0, 3.0), "detail": (1.0, 2.0), "scroll": (0.0, None), "play": (3.5, 4.0)}
 
@@ -33,6 +34,32 @@ if MAC:
         return {"at": time.perf_counter(), "cpu": (r["user"] + r["system"]) * tb.numer / tb.denom / 1e9,
                 "mem": r["footprint"] / 2**20, "peak": r["max_footprint"] / 2**20, "rss": r["resident"] / 2**20,
                 "instructions": r["instructions"]}
+elif WINDOWS:
+    from ctypes import wintypes
+
+    class Memory(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+            (n, ctypes.c_size_t) for n in ("peak_rss", "rss", "q0", "q1", "q2", "q3", "pagefile", "peak_pagefile", "private")]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Memory), wintypes.DWORD]
+
+    def sample(pid):
+        handle = kernel.OpenProcess(0x1000 | 0x10, False, pid)  # query, read memory
+        if not handle:
+            raise ProcessLookupError(pid)
+        try:
+            made, gone, system, user = (wintypes.FILETIME() for _ in range(4))
+            m = Memory(cb=ctypes.sizeof(Memory))
+            if not kernel.GetProcessTimes(handle, made, gone, system, user) or not kernel.K32GetProcessMemoryInfo(handle, m, m.cb):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+        return {"at": time.perf_counter(), "cpu": sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in (system, user)) / 1e7,
+                "mem": m.private / 2**20, "peak": m.peak_pagefile / 2**20, "rss": m.rss / 2**20}
 else:
     HZ = os.sysconf("SC_CLK_TCK")
 
@@ -51,6 +78,8 @@ else:
 def shipped_plugins(root):
     """The environment for GStreamer with only the plugins a release carries, in a registry of its
     own: a developer's machine can have hundreds more, whose first scan takes longer than a scene."""
+    if WINDOWS:  # GStreamer's own folder, found beside its DLLs
+        return {"GST_REGISTRY_1_0": str(root / "registry.bin")}
     sys.path.insert(0, str(HERE.parent / "scripts"))
     from gstreamer import PLUGINS
     system = pathlib.Path(subprocess.check_output(["pkg-config", "--variable=pluginsdir", "gstreamer-1.0"], text=True).strip())
@@ -66,14 +95,20 @@ def shipped_plugins(root):
     return {"GST_PLUGIN_SYSTEM_PATH_1_0": str(dest), "GST_PLUGIN_PATH_1_0": "", "GST_REGISTRY_1_0": str(root / "registry.bin")}
 
 
-def line_until(proc, sel, prefix, deadline, log):
+def read_lines(pipe, lines):
+    """Each line and when it came, then an empty one. In a thread: Windows can't wait for a pipe."""
+    for line in iter(pipe.readline, b""):
+        lines.put((time.perf_counter(), line.decode(errors="replace")))
+    lines.put((time.perf_counter(), ""))
+
+
+def line_until(proc, lines, prefix, deadline, log):
     """The next `bench: <prefix>` line and when it came."""
     while True:
-        left = deadline - time.perf_counter()
-        if left <= 0 or not sel.select(left):
-            raise TimeoutError(f"no `{prefix}` in time:\n" + "".join(log[-15:]))
-        line = proc.stderr.readline().decode(errors="replace")
-        at = time.perf_counter()
+        try:
+            at, line = lines.get(timeout=max(deadline - time.perf_counter(), 0))
+        except queue.Empty:
+            raise TimeoutError(f"no `{prefix}` in time:\n" + "".join(log[-15:])) from None
         if not line:
             raise RuntimeError(f"it quit ({proc.wait()}):\n" + "".join(log[-15:]))
         log.append(line)
@@ -90,17 +125,17 @@ def run(binary, scene, profile, gst, quick=False, patience=20):
     proc = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
     log = []
     try:
-        with selectors.DefaultSelector() as sel:
-            sel.register(proc.stderr, selectors.EVENT_READ)
-            ready = line_until(proc, sel, "ready", start + patience, log)
-            out = {"ready_ms": (ready - start) * 1000, "ready_cpu_s": sample(proc.pid)["cpu"]}
-            time.sleep(settle)
-            a = sample(proc.pid)
-            if window is None:
-                line_until(proc, sel, "scrolled", time.perf_counter() + 20, log)
-            else:
-                time.sleep(window)
-            b = sample(proc.pid)
+        lines = queue.Queue()
+        threading.Thread(target=read_lines, args=(proc.stderr, lines), daemon=True).start()
+        ready = line_until(proc, lines, "ready", start + patience, log)
+        out = {"ready_ms": (ready - start) * 1000, "ready_cpu_s": sample(proc.pid)["cpu"]}
+        time.sleep(settle)
+        a = sample(proc.pid)
+        if window is None:
+            line_until(proc, lines, "scrolled", time.perf_counter() + 20, log)
+        else:
+            time.sleep(window)
+        b = sample(proc.pid)
     finally:
         proc.kill()
         proc.wait()

@@ -72,9 +72,16 @@ static atomic_bool wake_pending;
 uint32_t jl_wake_pending(void) { return atomic_load(&wake_pending); }
 
 #ifdef _WIN32
-// Blood UI can't watch a descriptor here: the app asks after the flag.
+// Blood UI can't watch a descriptor here: the app gives a function that ends its window's wait, and asks
+// after the flag then.
+static _Atomic(void (*)(void)) end_wait;
+void jl_set_end_wait(void (*end)(void)) { atomic_store(&end_wait, end); }
 int32_t jl_wake_fd(void) { return -1; }
-void jl_wake(void) { atomic_store(&wake_pending, true); }
+void jl_wake(void) {
+    if (atomic_exchange(&wake_pending, true)) return;
+    void (*end)(void) = atomic_load(&end_wait);
+    if (end) end();
+}
 void jl_wake_drain(void) { atomic_store(&wake_pending, false); }
 #else
 static int wake_pipe[2] = {-1, -1};

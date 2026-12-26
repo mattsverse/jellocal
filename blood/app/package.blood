@@ -20,5 +20,7 @@ Package {
         symbols: ["jw_*"]
         common: Link { c_sources: ["native/wake.c"], c_flags: ["-std=c17"] }
         macos: Link { c_sources: ["native/app_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+        // No console window beside the app's.
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     } }
 }
