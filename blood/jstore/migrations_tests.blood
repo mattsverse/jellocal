@@ -84,9 +84,6 @@ test "a database from the first version is brought up to date" {
         let paths = paths_in(dir)
         let old = "${MIGRATIONS[0]} PRAGMA user_version=1; INSERT INTO app_state (id, device_id) VALUES (1, 'old');"
         assert sqlite3(paths.database(), old)? == ""
-        let tried = try Store.open(paths)
-        if tried is .Err(e) { std.sys.Stdio.eprintln("DIAG first: $e") }
-        if move tried is .Ok(t) { Store.close(move t) }
         let store = Store.open(paths)?
         defer Store.close(move store)
         assert saved(mut store, "SELECT server_id FROM home_libraries")?.is_empty()
@@ -102,7 +99,6 @@ test "a database from a later version is refused, unchanged" {
         let paths = paths_in(dir)
         assert sqlite3(paths.database(), "CREATE TABLE later (a); PRAGMA user_version=9;")? == ""
         let opened = try Store.open(paths)
-        if opened is .Err(e) { std.sys.Stdio.eprintln("DIAG later: $e") }
         let refused = if opened is .Err(e) { e == Error.TooNew { version: 9 } } else { false }
         if move opened is .Ok(store) { Store.close(move store) }
         assert refused
