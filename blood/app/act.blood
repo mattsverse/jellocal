@@ -108,6 +108,14 @@ pub fn App.on(mut s: App, move m: Msg) {
             s.focus.tries = 4
         }
         .Stir => if std.mem.take(mut s.playing) is .Some(p) { p.active_ns = s.now_ns; p.controls = true; s.playing = .Some(move p) }
+        .Swipe { row, dx, card } => {
+            // Another row, or the other way, starts over.
+            if s.swiped != row || s.swiped_by * dx < 0.0 { s.swiped = row.clone(); s.swiped_by = 0.0 }
+            s.swiped_by += dx
+            let by = (s.swiped_by / card).to_i32()
+            s.swiped_by -= by.to_f32() * card
+            if by != 0 { s.on(Msg.Slide { row, by }) }
+        }
         .Slide { row, by } => {
             let now = s.slid.get_cloned(row) ?? 0
             s.slid.insert(row, if by < 0 { now - std.num.min(now, (0 - by).to_u64()) } else { now + by.to_u64() })

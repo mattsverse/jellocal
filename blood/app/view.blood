@@ -86,6 +86,8 @@ pub enum Msg {
     /// which go on to the card that comes in.
     Slide { row: str, by: i32 }
     SlideOn { row: str, by: i32 }
+    /// A trackpad moved over a row by so many points: a card's width of them moves it by one.
+    Swipe { row: str, dx: f32, card: f32 }
     BrowseOffline
     ToSignIn
     RetryFolder(Ref)
@@ -440,7 +442,12 @@ priv fn sideways(s: App, key: str, title: str, n: u64, w: f32, st: Styles, mut v
             for i in from..to { body(i, Ends { row: name.clone(), before: i == from && from > 0, after: i + 1 == to && to < n }, mut v) }
         }
         v.on_input { move e => match e.kind {
-            .Wheel { dx, dy, .. } => if dx.abs() > dy.abs() && dx.abs() >= 6.0 && last > 0 { ui.Reply<Msg>.Send(Msg.Slide { row: name.clone(), by: if dx > 0.0 { if from < last { 1 } else { 0 } } else { -1 } }) } else { ui.Reply<Msg>.Pass }
+            .Wheel { dx, dy, precise } =>
+                if dx.abs() <= dy.abs() || last == 0 { ui.Reply<Msg>.Pass }
+                // Nothing adds up past the end it's going towards.
+                else if (dx > 0.0 && from == last) || (dx < 0.0 && from == 0) { ui.Reply<Msg>.Take }
+                else if precise { ui.Reply<Msg>.Send(Msg.Swipe { row: name.clone(), dx, card: w + GAP }) }
+                else { ui.Reply<Msg>.Send(Msg.Slide { row: name.clone(), by: if dx > 0.0 { 1 } else { -1 } }) }
             _ => ui.Reply<Msg>.Pass
         } }
     }

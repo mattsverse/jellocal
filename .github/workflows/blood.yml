@@ -56,7 +56,7 @@ jobs:
           echo "$SHA256  $ARCHIVE" | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
           mkdir blood
           if [[ "$ARCHIVE" == *.zip ]]; then
-            unzip -q "$ARCHIVE" -d blood
+            "$SYSTEMROOT/System32/tar.exe" xf "$ARCHIVE" -C blood  # Git Bash has no unzip
             cygpath -w "$PWD/blood/bin" >> "$GITHUB_PATH"
           else
             tar xzf "$ARCHIVE" -C blood
@@ -140,7 +140,7 @@ jobs:
 
       - name: Fetch packages
         working-directory: blood
-        run: blood --version && blood pkg fetch
+        run: blood --version && { blood pkg fetch || { blood pkg lock && git diff package.lock && blood pkg fetch; }; }
 
       # Each with a store of its own, as they can't share one at the same time.
       - name: Test

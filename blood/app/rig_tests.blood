@@ -106,6 +106,29 @@ test "a row wider than the window goes along as focus passes its end" {
     }
 }
 
+fn swipe(mut s: App, row: str, dx: f32) needs { std.sys.Fs, jplayer.Native } { s.on(Msg.Swipe { row: row.clone(), dx, card: 100.0 }) }
+
+test "a trackpad takes a row along by as many cards as it moves over" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let row = "home/resume"
+        for _i in 0..9 { swipe(mut g.s, row, 10.0) }
+        assert g.s.slid.get_cloned(row) is .None
+        swipe(mut g.s, row, 10.0)
+        assert g.s.slid.get_cloned(row) == .Some(1)
+        // What was left over goes on; turning round starts over.
+        swipe(mut g.s, row, 250.0)
+        assert g.s.slid.get_cloned(row) == .Some(3)
+        swipe(mut g.s, row, 50.0)
+        assert g.s.slid.get_cloned(row) == .Some(4)
+        swipe(mut g.s, row, 90.0)
+        swipe(mut g.s, row, -90.0)
+        assert g.s.slid.get_cloned(row) == .Some(4)
+        swipe(mut g.s, row, -10.0)
+        assert g.s.slid.get_cloned(row) == .Some(3)
+    }
+}
+
 test "a card that leaves Continue watching gives its focus to one beside it" {
     provide { std.sys.Host, jplayer.Native } {
         let g = Rig.new()
