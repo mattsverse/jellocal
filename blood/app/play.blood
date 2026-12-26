@@ -1,0 +1,566 @@
+/// Playback: what's playing, and what the player's own state means for it. The player is looked at once
+/// a turn (`App.watch`), and the views draw from that look.
+namespace jellocal
+
+/// Seconds between progress reports to the server, in the media's own time at 1×.
+const REPORT_EVERY: f64 = 10.0
+/// How long the controls stay up with nothing happening, while playing.
+const CONTROLS_IDLE_NS: u64 = 3_000_000_000
+/// How long a seek may take before it says so.
+const SEEK_QUIET_NS: u64 = 400_000_000
+const SPEED_REFUSED: str = "This stream can't change speed."
+pub const CONTROLS: f32 = 56.0
+
+@derive(Copy, Eq)
+pub enum Onward {
+    Pending
+    Cancelled
+    /// Another item is taking over: whether this one counts as watched to the end, and whether it was
+    /// playing, to go on if the other can't open.
+    Leaving { finished: bool, resume: bool }
+}
+
+/// A seek the stream refused, or a change of stream before its first picture: where it goes, and
+/// whether it plays from there.
+@derive(Copy)
+pub struct SeekRetry { pub target: f64, pub resume: bool }
+
+pub struct Playing {
+    pub item: Ref
+    /// The account count when it started: another account's server hears nothing of it.
+    pub generation: u64 = 0
+    pub player: jplayer.Player
+    /// `.None` when no server hears of it: another server's download, or one played offline.
+    pub choice: Option<jnet.StreamChoice> = .None
+    pub source: jf.Source
+    pub local: bool = false
+    /// The audio track playing, the one asked for with the stream on its way, and whether the file has
+    /// them all, so the player can switch by itself.
+    pub audio: Option<i32> = .None
+    pub audio_wanted: Option<i32> = .None
+    pub audio_in_file: bool = false
+    pub subs: Vec<jf.SubTrack> = []
+    pub sub: Option<i32> = .None
+    pub sub_wanted: Option<i32> = .None
+    pub burned_in: Option<i32> = .None
+    pub cues: Option<jf.Cues> = .None
+    pub ass: Option<jplayer.Ass> = .None
+    pub line: Option<str> = .None
+    pub segments: Vec<jf.Segment> = []
+    pub skipped: Vec<u64> = []
+    /// The series' episodes or the album's tracks in order, once the server has sent them. When it
+    /// can't, the downloads say what's next.
+    pub sequence: Load<Vec<jf.Item>>
+    pub onward: Onward = Onward.Pending
+    pub scrub: Option<f64> = .None
+    pub retry: Option<SeekRetry> = .None
+    pub seeking_since: Option<u64> = .None
+    /// A speed asked for and not yet seen playing.
+    pub speed_asked: Option<u16> = .None
+    pub reported: Option<f64> = .None
+
+    // The last look at the player.
+    pub status: jplayer.Status = jplayer.Status.Loading
+    pub time: f64 = 0.0
+    pub player_speed: u16 = 100
+    pub duration: f64 = 0.0
+    pub muted: bool = false
+    pub wants: bool = true
+    pub frame: Option<u64> = .None
+    pub aspect: f32 = 1.7777778
+    pub controls: bool = true
+    pub active_ns: u64 = 0
+    /// How long until it should be looked at again.
+    pub next_look_ms: u64 = 250
+}
+
+pub fn Playing.is_running(p: Playing) -> bool { p.status is .Playing }
+/// Where the timeline shows it: where it's being dragged or sent to, else where it is.
+pub fn Playing.at(p: Playing) -> f64 { p.scrub ?? (if p.retry is .Some(r) { r.target } else { p.time }) }
+pub fn Playing.means_to_play(p: Playing) -> bool { if p.retry is .Some(r) { r.resume } else { p.wants } }
+pub fn Playing.is_late(p: Playing, now: u64) -> bool { p.seeking_since is .Some(t) && now - t >= SEEK_QUIET_NS }
+/// Whether another audio track can be had: within the file, or by streaming it afresh.
+pub fn Playing.has_audio_choice(p: Playing) -> bool { p.source.audio_tracks().len() > 1 && (p.audio_in_file || !p.local) }
+
+/// The audio track playing, or the one on its way.
+pub fn Playing.wanted_audio(p: Playing) -> Option<i32> { if p.audio_wanted is .Some(_) { p.audio_wanted } else { p.audio } }
+
+/// Why `item` can't play now.
+pub fn App.why_not(s: App, item: jf.Item) -> str needs { std.sys.Fs } {
+    let copy = if s.record_of(item) is .Some(r) {
+        if jstore.unavailable(r, s.paths) { "Its download's drive isn't connected" } else { "Its downloaded file is missing" }
+    } else { "Not downloaded" }
+    s.why_not_streamed(item, copy)
+}
+/// The same, when it's known that no copy of it is here.
+pub fn App.why_not_streamed(s: App, item: jf.Item, copy: str) -> str {
+    if s.is_here(item) { return "$copy, and the server can't be reached." }
+    let server = s.server_name(item.server_id)
+    for x in s.sessions { if x.server_id == item.server_id { return "$copy. Switch to $server to stream it." } }
+    "$copy. Sign in to $server again to stream it."
+}
+
+/// Starts opening what `s.play` asked for: the download when its file is there, else a stream.
+pub fn App.begin(mut s: App) needs { std.sys.Fs, jplayer.Native } {
+    let .Some(ask) = std.mem.take(mut s.play) else { return }
+    s.note_place()
+    let item = s.items[ask.at.at()].clone()
+    let from: Option<f64> = if ask.from is .Some(x) { .Some(x.to_f64()) } else { .None }
+    let key = s.key_of(item)
+    if s.downloads.local_path(s.paths, key) is .Some(file) && s.downloads.get(key) is .Some(found) {
+        let rec = found.to_owned()
+        let start = from ?? jf.resume_position(item, .Some(rec)) ?? 0.0
+        let source = if rec.item.media_sources.get_view(0) is .Some(x) { x.to_owned() } else { jf.Source {} }
+        let audio = source.pick_audio(s.settings.audio_language)
+        let choice: Option<jnet.StreamChoice> = if s.can_ask(item) { .Some(jnet.StreamChoice { media_source_id: item.id.clone(), method: "DirectPlay", audio }) } else { .None }
+        let ready = StreamReady { id: item.id.clone(), choice: choice.clone() ?? jnet.StreamChoice {}, source, subs: rec.subtitles.clone(), shown: s.settings.subtitles.choose(rec.subtitles), start: .Some(start) }
+        s.opening = .None
+        s.run_player(ask.at, jplayer.Source.File(file), ready, choice, rec.segments.clone(), start, true)
+        return
+    }
+    if !s.can_ask(item) { s.stay(true); s.toast = .Some(s.why_not(item)); return }
+    s.open_stream(ask.at, from, .None)
+}
+
+/// Asks the server for a stream of the item at `at`, with exactly `tracks` when they're given.
+pub fn App.open_stream(mut s: App, at: Ref, start: Option<f64>, tracks: Option<Picks>) {
+    if s.opening == Option<Ref>.Some(at) { return }
+    s.opening = .Some(at)
+    s.opened += 1
+    s.outbox.push(Job.OpenStream { request: s.opened, wish: StreamWish {
+        item: s.items[at.at()].clone(), quality: s.settings.stream_quality, formats: s.formats.clone()
+        language: s.settings.audio_language.clone(), subtitles: s.settings.subtitles.clone(), start, tracks
+    } })
+}
+
+/// A stream is ready to play.
+pub fn App.stream_ready(mut s: App, move r: StreamReady) needs { std.sys.Fs, jplayer.Native } {
+    let .Some(at) = s.opening else { return }
+    if s.items[at.at()].id != r.id { return }
+    s.opening = .None
+    let start = r.start ?? s.items[at.at()].resume_seconds() ?? 0.0
+    let url = r.choice.url.clone()
+    let choice: Option<jnet.StreamChoice> = .Some(r.choice.clone())
+    s.run_player(at, jplayer.Source.Url(url), r, choice, [], start, false)
+}
+
+/// It couldn't be opened. What was playing before goes on.
+pub fn App.stream_failed(mut s: App, e: jnet.ApiError) {
+    s.opening = .None
+    // Without the server, what comes next is worked out again from the downloads.
+    s.stay(e is .Unreachable(_))
+    s.on_error(e)
+}
+
+/// Moving on failed: the item plays on. `pending`: what's next may still come by itself.
+priv fn App.stay(mut s: App, pending: bool) {
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    if p.onward is .Leaving { resume, .. } {
+        p.onward = if pending { Onward.Pending } else { Onward.Cancelled }
+        if resume { s.driving = .Some(Msg.Resume) }
+    }
+    s.playing = .Some(move p)
+}
+
+/// Has the player play the `nth`-of-its-kind track of the file, when one was chosen.
+priv fn pick_in_file(p: jplayer.Player, source: jf.Source, track: Option<i32>) needs { jplayer.Native } {
+    if track is .Some(index) && source.audio_ordinal(index) is .Some(nth) { p.select_audio(nth.to_u32()) }
+}
+
+priv fn App.run_player(mut s: App, at: Ref, from: jplayer.Source, ready: StreamReady, choice: Option<jnet.StreamChoice>, segments: Vec<jf.Segment>, start: f64, local: bool) needs { std.sys.Fs, jplayer.Native } {
+    let item = s.items[at.at()].clone()
+    // Reopening what plays (at another quality or track) keeps its speed, and a cancelled "Up next".
+    let speed = if item.is_audio() { s.settings.audio_speed } else { 100 }
+    let asked: Option<u16> = .None
+    let onward = Onward.Pending
+    if s.playing is .Some(was) && was.item == at {
+        speed = was.player.speed()
+        asked = was.speed_asked
+        if was.onward == Onward.Cancelled { onward = Onward.Cancelled }
+    }
+    let stop = s.finish()
+    let player = jplayer.Player.open(from, jplayer.Open { audio_only: item.is_audio(), start, hdr: s.hdr })
+    let direct = local || ready.choice.method == "DirectPlay"
+    if direct { pick_in_file(player, ready.source, ready.choice.audio) }
+    player.set_volume(s.volume)
+    if speed != 100 { let _ = player.set_speed(speed) }
+    s.playing = .Some(Playing {
+        item: at, generation: s.generation, player, choice: choice.clone(), source: ready.source.clone(), local
+        audio: if choice is .Some(c) { c.audio } else { ready.source.pick_audio(s.settings.audio_language) }, audio_in_file: direct
+        subs: ready.subs.clone(), sub: ready.shown, sub_wanted: ready.shown, burned_in: ready.burned_in, segments: segments.clone()
+        sequence: Load<Vec<jf.Item>>.Failed("Not asked for"), onward, speed_asked: asked, reported: .Some(start), time: start, active_ns: s.now_ns
+    })
+    let begun: Option<Start> = if s.is_online() && choice is .Some(c) { .Some(Start { id: item.id.clone(), choice: c.clone(), position: start }) } else { .None }
+    if (stop is .Some(_)) || (begun is .Some(_)) { s.outbox.push(Job.Turnover { stop, start: begun }) }
+    if s.can_ask(item) { s.outbox.push(Job.Markers { id: item.id.clone() }) }
+    s.ask_sequence()
+    s.load_cues()
+}
+
+/// Asks the server for the series' episodes or the album's tracks around what's playing, unless it has
+/// answered already.
+pub fn App.ask_sequence(mut s: App) {
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    let item = s.items[p.item.at()].clone()
+    if (p.sequence is .Failed(_)) && s.can_ask(item) && (item.kind == "Episode" || item.kind == "Audio") {
+        p.sequence = Load<Vec<jf.Item>>.Waiting
+        s.outbox.push(Job.Sequence { item })
+    }
+    s.playing = .Some(move p)
+}
+
+/// Chapters and segments the server sent, for the player and to keep with the download. What it
+/// couldn't say keeps what was known.
+pub fn App.take_markers(mut s: App, id: str, m: jf.Markers) {
+    if s.is_playing(id) && std.mem.take(mut s.playing) is .Some(p) {
+        if m.segments is .Some(x) && x != p.segments { p.segments = x.clone(); p.skipped.clear() }
+        s.playing = .Some(move p)
+    }
+    if s.by_id.get_cloned(id) is .Some(at) && m.chapters is .Some(x) { s.items[at.at()].chapters = x.clone() }
+    let .Some(found) = s.downloads.get(jf.DownloadKey { server_id: s.server_id(), item_id: id.clone() }) else { return }
+    let rec = found.to_owned()
+    let changed = false
+    if m.chapters is .Some(x) && x != rec.item.chapters { rec.item.chapters = x.clone(); changed = true }
+    if m.segments is .Some(x) && x != rec.segments { rec.segments = x.clone(); changed = true }
+    if changed { s.saves.push(Save.Download(rec.clone())); s.downloads.put(move rec) }
+}
+
+/// Loads the chosen text track's cues. Bitmap tracks only show burned into the stream.
+pub fn App.load_cues(mut s: App) needs { jplayer.Native } {
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    p.cues = .None
+    p.line = .None
+    if std.mem.take(mut p.ass) is .Some(a) { a.close() }
+    // An index no track has: nothing loads when they're off.
+    let index = p.sub ?? -1
+    let item = s.items[p.item.at()].clone()
+    for t in p.subs {
+        if t.index != index || !t.text { continue }
+        let file: Option<str> = if p.local { t.file.clone() } else { .None }
+        if p.local && file is .None { s.toast = .Some("Couldn't load the subtitles ${t.label}: they aren't available offline"); continue }
+        let dir = if s.record_of(item) is .Some(r) { jstore.record_dir(r, s.paths) } else { "" }
+        let source = if p.choice is .Some(c) { c.media_source_id.clone() } else { "" }
+        s.outbox.push(Job.Cues { id: item.id.clone(), source, track: t.clone(), dir, file, fonts: p.source.font_indices(), key: s.key_of(item) })
+    }
+    s.playing = .Some(move p)
+}
+
+/// Streams what's playing afresh from where it is, with the current quality and the tracks last
+/// picked. One still opening is replaced, keeping its picks.
+priv fn App.restart(mut s: App) needs { std.sys.Fs, jplayer.Native } {
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    let at = p.item
+    // Nothing to see of it yet: the change joins the seek it's opening with, a pause meanwhile included.
+    if (p.retry is .None) && (p.reported is .None) && p.player.waiting_for_frame() { p.retry = .Some(SeekRetry { target: p.player.time(), resume: p.player.pause_for_seek() }) }
+    if p.retry is .Some(seek) {
+        s.playing = .Some(move p)
+        s.opening = .None
+        s.retry_seek(seek.target)
+        return
+    }
+    let time = p.player.time()
+    let picks = Picks { audio: p.wanted_audio(), subtitle: p.sub_wanted }
+    p.player.pause()
+    s.playing = .Some(move p)
+    s.opening = .None
+    s.open_stream(at, .Some(time), .Some(picks))
+}
+
+/// A direct stream refused a seek: asks for the same thing as HLS, once. Another seek meanwhile only
+/// changes where it goes.
+priv fn App.retry_seek(mut s: App, to: f64) needs { std.sys.Fs, jplayer.Native } {
+    if s.opening is .Some(_) { return }
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    let item = s.items[p.item.at()].clone()
+    let source = ""
+    let can = false
+    if p.choice is .Some(c) { source = c.media_source_id.clone(); can = !p.local && s.formats.hls && (c.method == "DirectPlay" || (p.retry is .Some(_))) }
+    if !can { s.toast = .Some("Couldn't seek in this media."); s.playing = .Some(move p); return }
+    if !s.can_ask(item) {
+        p.audio_wanted = .None
+        p.sub_wanted = p.sub
+        if std.mem.take(mut p.retry) is .Some(seek) && seek.resume && !(p.player.status() is .Failed(_)) { p.player.play() }
+        s.playing = .Some(move p)
+        s.toast = .Some(s.why_not(item))
+        return
+    }
+    if p.retry is .None { p.retry = .Some(SeekRetry { target: to, resume: p.player.pause_for_seek() }) }
+    let burn: i32 = -1
+    for t in p.subs { if p.sub_wanted == Option<i32>.Some(t.index) && !t.text { burn = t.index } }
+    let tracks = jnet.Tracks { audio: p.wanted_audio(), subtitle: .Some(burn) }
+    s.opening = .Some(p.item)
+    s.opened += 1
+    s.outbox.push(Job.SeekStream { request: s.opened, item, quality: s.settings.stream_quality, formats: s.formats.clone(), source, tracks })
+    s.playing = .Some(move p)
+}
+
+/// The HLS stream for a refused seek, or why there's none. It's the same viewing: the server isn't told
+/// of another start, which would count as another play.
+pub fn App.seek_ready(mut s: App, move got: Result<jnet.StreamChoice, jnet.ApiError>) needs { std.sys.Fs, jplayer.Native } {
+    s.opening = .None
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    let .Some(seek) = std.mem.take(mut p.retry) else { s.playing = .Some(move p); return }
+    let reload = false
+    let failed: Option<jnet.ApiError> = .None
+    match move got {
+        .Err(e) => {
+            p.audio_wanted = .None
+            p.sub_wanted = p.sub
+            if seek.resume && !(p.player.status() is .Failed(_)) { p.player.play() }
+            failed = .Some(move e)
+        }
+        .Ok(choice) => {
+            let speed = p.player.speed()
+            let next = p.player.reopen_for_seek(jplayer.Source.Url(choice.url.clone()), seek.target, seek.resume)
+            next.set_volume(s.volume)
+            let _ = next.set_speed(speed)
+            p.player.close()
+            p.player = next
+            p.audio_in_file = false
+            p.audio = choice.audio
+            p.audio_wanted = .None
+            p.reported = .None
+            p.choice = .Some(move choice)
+            if p.sub != p.sub_wanted {
+                p.sub = p.sub_wanted
+                p.burned_in = .None
+                for t in p.subs { if p.sub == Option<i32>.Some(t.index) && !t.text { p.burned_in = p.sub } }
+                reload = true
+            }
+        }
+    }
+    s.playing = .Some(move p)
+    if reload { s.load_cues() }
+    if failed is .Some(e) { s.on_error(e) }
+}
+
+/// Goes to `to`, or changes where a seek already on its way goes.
+priv fn App.jump(mut s: App, to: f64) needs { std.sys.Fs, jplayer.Native } {
+    s.shut()
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    p.scrub = .None
+    let end = if p.duration > 0.0 { p.duration } else { 1.0e12 }
+    let aim = to.max(0.0).min(end)
+    if p.retry is .Some(seek) { p.retry = .Some(SeekRetry { target: aim, resume: seek.resume }); s.playing = .Some(move p); return }
+    p.player.seek(aim)
+    p.time = aim
+    p.seeking_since = .Some(s.now_ns)
+    let refused = p.player.take_refused_seek()
+    s.playing = .Some(move p)
+    if refused is .Some(at) { s.retry_seek(at) }
+}
+
+/// Looks at the player, and does what its position calls for: skips, reports, the next item. Returns
+/// whether what's drawn changed.
+pub fn App.watch(mut s: App) -> bool needs { std.sys.Fs, jplayer.Native } {
+    let .Some(p) = std.mem.take(mut s.playing) else { return false }
+    if p.player.take_refused_seek() is .Some(at) { s.playing = .Some(move p); s.retry_seek(at); return true }
+    let before_second = p.time.to_i64()
+    let was = p.status.clone()
+    let (line_was, controls_was, frame_was) = (p.line.clone(), p.controls, p.frame)
+    p.status = p.player.status()
+    p.time = p.player.time()
+    p.duration = p.player.duration() ?? s.items[p.item.at()].runtime_seconds() ?? 0.0
+    p.muted = p.player.muted()
+    p.wants = p.player.wants_playback()
+    p.player_speed = p.player.speed()
+    let waiting = p.player.waiting_for_frame()
+    if (p.retry is .Some(_)) || waiting { if p.seeking_since is .None { p.seeking_since = .Some(s.now_ns) } } else { p.seeking_since = .None }
+    if p.speed_asked is .Some(asked) && (p.is_running() || (p.status is .Failed(_))) {
+        // Kept for later items, for audio, only once it plays.
+        if p.player_speed != asked { s.toast = .Some(SPEED_REFUSED) }
+        else if p.player.is_audio() && s.settings.audio_speed != asked { s.settings.audio_speed = asked; s.saves.push(Save.Settings) }
+        p.speed_asked = .None
+    }
+    if p.player.picture() is .Some(f) {
+        p.frame = .Some(f.id)
+        if f.height > 0 { p.aspect = f.width.to_f32() / f.height.to_f32() }
+        // A seek keeps the subtitle with the picture held, until the first one from its destination.
+        if !waiting && std.mem.take(mut p.ass) is .Some(a) { let _ = a.update(f.id, f.width, f.height, p.time); p.ass = .Some(move a) }
+    }
+    p.next_look_ms = 250
+    if p.cues is .Some(c) {
+        if !waiting { p.line = c.text_at(p.time) }
+        if c.next_change(p.time) is .Some(at) { p.next_look_ms = ((at - p.time) * 1000.0).max(20.0).min(250.0).to_u64() }
+    }
+    let idle = s.now_ns - p.active_ns >= CONTROLS_IDLE_NS
+    let busy = !p.is_running() || s.menu != Menu.None || (p.scrub is .Some(_))
+    if busy && !p.controls { p.active_ns = s.now_ns }
+    p.controls = !idle || busy
+
+    if p.is_running() && p.scrub is .None && jf.auto_skip(p.segments, s.settings.skip, p.time, p.skipped) is .Some(k) { p.skipped.push(k.index); p.player.seek(k.to) }
+    if s.is_online() && p.generation == s.generation && (p.retry is .None) && (p.scrub is .None) && !waiting && (p.status is .Playing | .Paused) && p.choice is .Some(choice) {
+        // In the media's own time, so a report comes as often at any speed.
+        let due = if p.reported is .Some(last) { (p.time - last).abs() >= REPORT_EVERY * jf.speed_factor(p.player_speed) } else { true }
+        if due {
+            p.reported = .Some(p.time)
+            s.outbox.push(Job.Progress { id: s.items[p.item.at()].id.clone(), choice: choice.clone(), position: p.time, paused: !p.wants })
+        }
+    }
+    let changed = p.status != was || p.time.to_i64() != before_second || p.line != line_was || p.controls != controls_was || p.frame != frame_was
+    s.playing = .Some(move p)
+    if s.should_advance() { s.step(true) }
+    changed
+}
+
+priv fn App.should_advance(s: App) -> bool {
+    let .Some(p) = s.playing else { return false }
+    if !s.settings.autoplay || p.onward != Onward.Pending || (p.scrub is .Some(_)) || (s.opening is .Some(_)) || (s.play is .Some(_)) { return false }
+    if p.status is .Ended { return s.next_of() is .Some(_) }
+    // Not while paused: a seek past the countdown waits for play.
+    if !p.is_running() || p.player.is_audio() { return false }
+    if jf.up_next(p.duration, jf.credits_start(p.segments)) is .Some(u) { p.time >= u.advance_at && s.next_of() is .Some(_) } else { false }
+}
+
+/// The items either side of the one playing, among those that can play now.
+priv fn App.beside(s: App) -> (Option<jf.Item>, Option<jf.Item>) {
+    let .Some(p) = s.playing else { return (.None, .None) }
+    let item = s.items[p.item.at()]
+    let list: Vec<jf.Item> = match p.sequence {
+        .Ready(l) => l.clone()
+        // The server's order is on its way: the downloads alone could skip what streams.
+        .Waiting => if s.can_ask(item) { return (.None, .None) } else { jf.downloaded_sequence(s.downloads.items, s.key_of(item).server_id, item) }
+        .Failed(_) => jf.downloaded_sequence(s.downloads.items, s.key_of(item).server_id, item)
+    }
+    let n = jf.neighbours(list, item.id, { i => s.can_ask(i) || s.record_of(i) is .Some(_) })
+    let before: Option<jf.Item> = if n.previous is .Some(i) { .Some(list[i].clone()) } else { .None }
+    let after: Option<jf.Item> = if n.next is .Some(i) { .Some(list[i].clone()) } else { .None }
+    (before, after)
+}
+pub fn App.next_of(s: App) -> Option<jf.Item> { s.beside().1 }
+pub fn App.previous_of(s: App) -> Option<jf.Item> { s.beside().0 }
+
+/// The "Up next" card while it shows: the next item, and the seconds left before it starts.
+pub fn App.up_next_card(s: App) -> Option<(jf.Item, f64)> {
+    let .Some(p) = s.playing else { return .None }
+    if !s.settings.autoplay || p.onward != Onward.Pending || p.player.is_audio() || (s.opening is .Some(_)) || (p.status is .Failed(_)) { return .None }
+    let .Some(u) = jf.up_next(p.duration, jf.credits_start(p.segments)) else { return .None }
+    if p.time < u.show_at && !(p.status is .Ended) { return .None }
+    let .Some(next) = s.next_of() else { return .None }
+    .Some((next, (u.advance_at - p.time).max(0.0)))
+}
+
+/// Plays the next item, or the one before. This one pauses until that's ready, and then closes. Moving
+/// on from the credits counts as watching to the end.
+pub fn App.step(mut s: App, forward: bool) needs { jplayer.Native } {
+    let to = if forward { s.next_of() } else { s.previous_of() }
+    let .Some(item) = to else { return }
+    if std.mem.take(mut s.playing) is .Some(p) {
+        let credits = forward && !p.player.is_audio() && jf.up_next(p.duration, jf.credits_start(p.segments)) is .Some(u) && p.time >= u.show_at
+        // A second press while the first is still opening keeps whether it was playing before either.
+        let resume = if p.onward is .Leaving { resume, .. } { resume } else if std.mem.take(mut p.retry) is .Some(seek) { seek.resume } else { p.player.is_playing() }
+        p.onward = Onward.Leaving { finished: credits, resume }
+        p.player.pause()
+        s.playing = .Some(move p)
+    }
+    let at = s.keep(item)
+    s.play = .Some(PlayAsk { at, from: .None })
+}
+
+/// Closes the player, and tells the server where it got to.
+pub fn App.stop(mut s: App) needs { jplayer.Native } {
+    let stop = s.finish()
+    if stop is .Some(_) { s.outbox.push(Job.Turnover { stop, start: .None }) }
+}
+
+/// Closes the player, and any stream still opening, saving where it got to. Returns what's left to tell
+/// the server.
+priv fn App.finish(mut s: App) -> Option<Stop> needs { jplayer.Native } {
+    s.opening = .None
+    let .Some(p) = std.mem.take(mut s.playing) else { return .None }
+    let time = p.player.time()
+    let status = p.player.status()
+    let finished = (p.onward is .Leaving { finished: true, .. }) || (status is .Ended) || (p.player.duration() is .Some(d) && time > d * 0.95)
+    // Only a playback that got going says where the user is.
+    let watched = !(status is .Failed(_)) && !(status is .Loading) && (time > 0.5 || finished)
+    p.player.close()
+    if std.mem.take(mut p.ass) is .Some(a) { a.close() }
+    let item = s.items[p.item.at()].clone()
+    let left = if finished { 0.0 } else { time }
+    if watched {
+        s.set_place(p.item, left, item.played() || finished)
+        if s.record_of(item) is .Some(r) {
+            let rec = r.to_owned()
+            rec.position = left
+            rec.played = finished
+            rec.position_at = (s.now_ms / 1000).to_u64()
+            // The server may not hear of it.
+            rec.pending_sync = true
+            s.put_record(move rec)
+        }
+    }
+    if p.local { s.sync_positions() }
+    if !s.is_online() || p.generation != s.generation { return .None }
+    if p.choice is .Some(c) { .Some(Stop { id: item.id.clone(), choice: c.clone(), position: time, watched_all: finished && watched }) } else { .None }
+}
+
+/// What the player's messages do.
+pub fn App.drive(mut s: App, m: Msg) needs { std.sys.Fs, jplayer.Native } {
+    if s.playing is .None { return }
+    match m {
+        .ClosePlayer => { if s.full_screen { s.turn_screen = true }; s.shut(); s.stop(); return }
+        .Next => { s.shut(); s.step(true); return }
+        .Previous => { s.shut(); s.step(false); return }
+        .Restart => { s.restart(); return }
+        _ => {}
+    }
+    let now = s.now_ns
+    let .Some(p) = std.mem.take(mut s.playing) else { return }
+    p.active_ns = now
+    p.controls = true
+    let to: Option<f64> = .None
+    let reload = false
+    let again = false
+    match m {
+        .Toggle => if p.retry is .Some(seek) { p.retry = .Some(SeekRetry { target: seek.target, resume: !seek.resume }) } else { p.player.toggle() }
+        .Resume => p.player.play()
+        .Pause => p.player.pause()
+        .Jump(by) => to = .Some(p.at() + by.to_f64())
+        .Seek(at) => to = .Some(at.to_f64())
+        // Only preview on a file here: a stream could still be fetching when the real seek comes.
+        .Scrub(at) => { p.scrub = .Some(at.to_f64()); if p.local { p.player.seek_fast(at.to_f64()) } }
+        .Volume(level) => { s.volume = level.to_f64().max(0.0).min(1.0); p.player.set_volume(s.volume); if p.muted && level > 0.0 { p.player.set_muted(false) } }
+        .Mute => p.player.set_muted(!p.muted)
+        .Chapter(forward) => {
+            let list = jf.chapters(s.items[p.item.at()].chapters, .Some(p.duration))
+            to = if forward { jf.next_chapter_start(list, p.at()) } else { jf.previous_chapter_start(list, p.at()) }
+        }
+        .SkipSegment => if jf.skip_button(p.segments, s.settings.skip, p.time) is .Some(i) { to = .Some(p.segments[i].end_seconds()) }
+        .CancelUpNext => p.onward = Onward.Cancelled
+        .SpeedAt(percent) => {
+            s.shut()
+            if percent != p.player.speed() { if p.player.set_speed(percent) { p.speed_asked = .Some(percent) } else { s.toast = .Some(SPEED_REFUSED) } }
+        }
+        .AudioAt(index) => {
+            s.shut()
+            let playing = p.wanted_audio() == Option<i32>.Some(index)
+            if !playing && p.has_audio_choice() {
+                if p.audio_in_file && s.opening is .None {
+                    pick_in_file(p.player, p.source, .Some(index))
+                    p.audio = .Some(index)
+                    if std.mem.take(mut p.choice) is .Some(c) { c.audio = .Some(index); p.choice = .Some(move c) }
+                } else { p.audio_wanted = .Some(index); again = true }
+            }
+            // Picking the track already playing still says which language is wanted.
+            for t in p.source.audio_tracks() { if t.index == index { s.prefer_audio(t.language) } }
+        }
+        .SubAt(index) => {
+            s.shut()
+            let track: Option<jf.SubTrack> = .None
+            for t in p.subs { if Option<i32>.Some(t.index) == index { track = .Some(t.clone()) } }
+            let says = if track is .Some(t) { jf.SubPreference.after_picking(.Some(t)) } else { jf.SubPreference.after_picking(.None) }
+            if says is .Some(x) { s.settings.subtitles = x.clone(); s.saves.push(Save.Settings) }
+            // A bitmap track shows only burned into the video: taking one on or off takes another stream.
+            let bitmap = if track is .Some(t) { !t.text } else { false }
+            let changes = p.sub != index && (bitmap || (p.burned_in is .Some(_)))
+            let replacing = (s.opening is .Some(_)) && ((p.retry is .None) || p.sub_wanted != p.sub)
+            p.sub_wanted = index
+            if !p.local && (changes || replacing) { again = true } else if p.sub != index { p.sub = index; reload = true }
+        }
+        _ => {}
+    }
+    s.playing = .Some(move p)
+    if to is .Some(at) { s.jump(at) }
+    if again { s.restart() }
+    if reload { s.load_cues() }
+}

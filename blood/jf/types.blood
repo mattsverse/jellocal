@@ -1,0 +1,207 @@
+/// The subset of Jellyfin's API shapes this client reads. Jellyfin writes `PascalCase` and omits
+/// most fields when empty, so everything has a default.
+namespace jf
+
+pub const TICKS_PER_SECOND: f64 = 10_000_000.0
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct SystemInfo {
+    pub server_name: str = ""
+    pub version: str = ""
+    pub id: str = ""
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct QuickConnect {
+    pub secret: str = ""
+    pub code: str = ""
+    pub authenticated: bool = false
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Policy { pub enable_content_downloading: bool = false }
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct User {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(omit_empty) pub policy: Option<Policy> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct SignedIn {
+    pub user: User = User {}
+    pub access_token: str = ""
+    pub server_id: str = ""
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Named {
+    pub name: str = ""
+    @std.Json(omit_empty) pub id: str = ""
+}
+
+/// Someone in the cast or crew. People are items of their own, so a photo is fetched by `id`.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Person {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(omit_empty) pub role: Option<str> = .None
+    @std.Json(rename: "Type") pub kind: str = ""
+    @std.Json(omit_empty) pub primary_image_tag: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct ChapterInfo {
+    pub start_position_ticks: i64 = 0
+    @std.Json(omit_empty) pub name: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SegmentKind { Unknown, Commercial, Preview, Recap, Outro, Intro }
+
+/// A stretch of an item to skip. `kind` is the server's name for it; `segment_kind` reads it.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Segment {
+    @std.Json(rename: "Type") pub kind: str = ""
+    pub start_ticks: i64 = 0
+    pub end_ticks: i64 = 0
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Segments { pub items: Vec<Segment> = [] }
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct UserData {
+    pub playback_position_ticks: i64 = 0
+    pub played: bool = false
+    @std.Json(omit_empty) pub last_played_date: Option<str> = .None
+    @std.Json(omit_empty) pub unplayed_item_count: Option<u32> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct ImageTags { @std.Json(omit_empty) pub primary: Option<str> = .None }
+
+/// Only use attachment indices, never server-supplied paths or filenames.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Attachment {
+    pub index: i32 = 0
+    @std.Json(omit_empty) pub codec: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Stream {
+    pub index: i32 = 0
+    @std.Json(rename: "Type") pub kind: str = ""
+    @std.Json(omit_empty) pub codec: Option<str> = .None
+    /// Used only to tell the format of external subtitles. Never save server paths.
+    @std.Json(omit_empty) pub path: Option<str> = .None
+    @std.Json(omit_empty) pub language: Option<str> = .None
+    @std.Json(omit_empty) pub title: Option<str> = .None
+    @std.Json(omit_empty) pub channels: Option<u32> = .None
+    @std.Json(omit_empty) pub channel_layout: Option<str> = .None
+    @std.Json(omit_empty) pub width: Option<u32> = .None
+    @std.Json(omit_empty) pub height: Option<u32> = .None
+    @std.Json(omit_empty) pub video_range_type: Option<str> = .None
+    @std.Json(omit_empty) pub display_title: Option<str> = .None
+    pub is_default: bool = false
+    pub is_forced: bool = false
+    pub is_external: bool = false
+    pub is_text_subtitle_stream: bool = false
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Source {
+    pub id: str = ""
+    @std.Json(omit_empty) pub container: Option<str> = .None
+    @std.Json(omit_empty) pub size: Option<u64> = .None
+    pub supports_direct_play: bool = false
+    pub supports_direct_stream: bool = false
+    pub supports_transcoding: bool = false
+    /// Carries the access token: `Source.for_record` clears it before a download is written down.
+    @std.Json(omit_empty) pub transcoding_url: Option<str> = .None
+    @std.Json(omit_empty) pub media_streams: Vec<Stream> = []
+    @std.Json(omit_empty) pub media_attachments: Vec<Attachment> = []
+    @std.Json(omit_empty) pub default_audio_stream_index: Option<i32> = .None
+    @std.Json(omit_empty) pub default_subtitle_stream_index: Option<i32> = .None
+}
+
+/// A library, folder, film, series, episode, album or track.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Item {
+    pub id: str = ""
+    @std.Json(omit_empty) pub server_id: str = ""
+    pub name: str = ""
+    @std.Json(rename: "Type") pub kind: str = ""
+    @std.Json(omit_empty) pub collection_type: Option<str> = .None
+    pub is_folder: bool = false
+    @std.Json(omit_empty) pub overview: Option<str> = .None
+    @std.Json(omit_empty) pub production_year: Option<i32> = .None
+    @std.Json(omit_empty) pub end_date: Option<str> = .None
+    @std.Json(omit_empty) pub status: Option<str> = .None
+    @std.Json(omit_empty) pub run_time_ticks: Option<i64> = .None
+    @std.Json(omit_empty) pub series_name: Option<str> = .None
+    @std.Json(omit_empty) pub series_id: Option<str> = .None
+    @std.Json(omit_empty) pub season_name: Option<str> = .None
+    @std.Json(omit_empty) pub album: Option<str> = .None
+    @std.Json(omit_empty) pub album_id: Option<str> = .None
+    @std.Json(omit_empty) pub album_artist: Option<str> = .None
+    @std.Json(omit_empty) pub index_number: Option<i32> = .None
+    @std.Json(omit_empty) pub parent_index_number: Option<i32> = .None
+    @std.Json(omit_empty) pub media_type: Option<str> = .None
+    @std.Json(omit_empty) pub container: Option<str> = .None
+    pub image_tags: ImageTags = ImageTags {}
+    @std.Json(omit_empty) pub backdrop_image_tags: Vec<str> = []
+    @std.Json(omit_empty) pub parent_backdrop_item_id: Option<str> = .None
+    @std.Json(omit_empty) pub parent_backdrop_image_tags: Vec<str> = []
+    @std.Json(omit_empty) pub taglines: Vec<str> = []
+    @std.Json(omit_empty) pub genres: Vec<str> = []
+    @std.Json(omit_empty) pub studios: Vec<Named> = []
+    @std.Json(omit_empty) pub people: Vec<Person> = []
+    @std.Json(omit_empty) pub official_rating: Option<str> = .None
+    @std.Json(omit_empty) pub community_rating: Option<f64> = .None
+    @std.Json(omit_empty) pub critic_rating: Option<f64> = .None
+    @std.Json(omit_empty) pub user_data: Option<UserData> = .None
+    @std.Json(omit_empty) pub media_sources: Vec<Source> = []
+    @std.Json(omit_empty) pub chapters: Vec<ChapterInfo> = []
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Items {
+    pub items: Vec<Item> = []
+    pub total_record_count: u64 = 0
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct PlaybackInfo {
+    pub media_sources: Vec<Source> = []
+    @std.Json(omit_empty) pub play_session_id: Option<str> = .None
+    @std.Json(omit_empty) pub error_code: Option<str> = .None
+}
+
+test "an item reads with most fields missing and null" {
+    let i = std.json.decode<Item>("{\"Id\":\"a\",\"Name\":\"N\",\"Type\":\"Movie\",\"Overview\":null,\"Unknown\":[1,{}],\"ImageTags\":{\"Primary\":\"p\",\"Logo\":\"l\"},\"UserData\":{\"Played\":true}}")?
+    assert i.id == "a" && i.kind == "Movie" && i.overview is .None
+    assert i.image_tags.primary == Option<str>.Some("p")
+    assert (i.user_data ?? UserData {}).played
+    let again = std.json.decode<Item>(std.json.encode(i))?
+    assert again == i
+}

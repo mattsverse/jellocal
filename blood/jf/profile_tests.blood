@@ -1,0 +1,113 @@
+namespace jf
+
+/// A usual machine's formats, with an H.264 decoder that takes only 8 bits.
+priv fn usual_formats() -> Formats {
+    Formats {
+        containers: ["mkv", "webm", "mp4", "m4v", "mov", "m4a", "mp3", "aac", "flac", "ogg", "wav"]
+        video: ["h264", "hevc", "vp9", "av1"], audio: ["aac", "mp3", "flac", "opus", "vorbis", "ac3", "eac3"]
+        eight_bit_only: ["h264"], hls: true
+    }
+}
+
+priv fn some_formats(move containers: Vec<str>, move video: Vec<str>) -> Formats { Formats { containers, video, audio: ["opus", "pcm_s16le"] } }
+
+/// The text at `list[i].key` in a profile, "" when it isn't there.
+priv fn profile_field(profile: str, list: str, i: u64, key: str) -> str {
+    let v = std.json.Value.parse(profile) ?? std.json.Value.Null
+    if v.get_view(list) is .Some(items) && items.at_view(i) is .Some(entry) && entry.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+priv fn profile_count(profile: str, list: str) -> u64 {
+    let v = std.json.Value.parse(profile) ?? std.json.Value.Null
+    if v.get_view(list) is .Some(items) { items.len() } else { 99 }
+}
+
+test "containers named together match" {
+    let f = some_formats(["mkv", "mp4"], [])
+    assert f.opens("mp4") && f.opens("mov, MP4,m4a,3gp,3g2,mj2") && !f.opens("nonsense")
+    assert f.preferred_ext("mov,mp4,m4a,3gp,3g2,mj2") == Option<str>.Some("mp4")
+    assert f.preferred_ext("nonsense") is .None
+}
+
+test "the profile has conversions, and the fields that don't vary" {
+    let p = usual_formats().device_profile()
+    assert profile_field(p, "TranscodingProfiles", 0, "Type") == "Video" && profile_field(p, "TranscodingProfiles", 1, "Type") == "Audio"
+    assert usual_formats().conversion() is .Some(_)
+    assert p.contains("\"Name\":\"Jellocal\"") && p.contains("\"MaxStreamingBitrate\":120000000") && p.contains("\"MaxStaticBitrate\":120000000")
+    assert p.contains("\"ContainerProfiles\":[]") && p.contains("\"IsRequired\":false") && p.contains("\"BreakOnNonKeyFrames\":true")
+}
+
+test "the profile lists what the player plays" {
+    let p = some_formats(["mkv", "webm"], ["av1", "vp9"]).device_profile()
+    assert profile_field(p, "DirectPlayProfiles", 0, "Type") == "Video"
+    assert profile_field(p, "DirectPlayProfiles", 0, "Container") == "mkv,webm"
+    assert profile_field(p, "DirectPlayProfiles", 0, "VideoCodec") == "av1,vp9"
+    assert profile_field(p, "DirectPlayProfiles", 0, "AudioCodec") == "opus,pcm_s16le"
+    assert profile_field(p, "DirectPlayProfiles", 1, "Type") == "Audio"
+    assert profile_field(p, "TranscodingProfiles", 0, "MaxAudioChannels") == "6"
+}
+
+test "conversions stream as HLS where it plays" {
+    let f = Formats { containers: ["mkv", "ts"], video: ["av1", "hevc", "h264"], audio: ["opus", "aac", "mp3"], hls: true }
+    let p = f.device_profile()
+    assert profile_field(p, "TranscodingProfiles", 0, "Protocol") == "hls" && profile_field(p, "TranscodingProfiles", 0, "Container") == "ts"
+    // No AV1 or Opus in MPEG-TS.
+    assert profile_field(p, "TranscodingProfiles", 0, "VideoCodec") == "h264,hevc"
+    assert profile_field(p, "TranscodingProfiles", 0, "AudioCodec") == "aac"
+    assert profile_field(p, "TranscodingProfiles", 0, "MaxAudioChannels") == "6"
+    assert profile_field(p, "TranscodingProfiles", 1, "Type") == "Audio" && profile_field(p, "TranscodingProfiles", 1, "Protocol") == "hls"
+    assert profile_field(p, "TranscodingProfiles", 1, "AudioCodec") == "aac"
+    assert profile_count(p, "TranscodingProfiles") == 2
+    // Nothing that fits in MPEG-TS decodes: a progressive Matroska stream, as without HLS.
+    let av1 = Formats { containers: ["mkv", "ts"], video: ["av1"], audio: ["opus"], hls: true }.device_profile()
+    assert profile_field(av1, "TranscodingProfiles", 0, "Protocol") == "http" && profile_field(av1, "TranscodingProfiles", 0, "Container") == "mkv"
+}
+
+test "with nothing installed nothing plays directly" {
+    // No empty lists, which mean any.
+    assert profile_count(some_formats([], []).device_profile(), "DirectPlayProfiles") == 0
+    let p = some_formats(["mka"], []).device_profile()
+    assert profile_count(p, "DirectPlayProfiles") == 1 && profile_field(p, "DirectPlayProfiles", 0, "Type") == "Audio"
+}
+
+test "HDR plays, and Dolby Vision without a base layer is converted" {
+    let p = some_formats(["mkv"], ["hevc"]).device_profile()
+    assert profile_field(p, "CodecProfiles", 0, "Type") == "Video"
+    assert p.contains("\"Condition\":\"EqualsAny\",\"Property\":\"VideoRangeType\"")
+    let ranges = PLAYABLE_RANGES.split("|")
+    for playable in ["SDR", "HDR10", "HDR10Plus", "HLG", "DOVIWithHDR10", "DOVIWithSDR", "DOVIWithEL", "DOVIWithELHDR10Plus"] { assert ranges.contains(playable) }
+    for converted in ["DOVI", "DOVIInvalid"] { assert !ranges.contains(converted) }
+}
+
+test "files are converted only into what plays" {
+    // VP9 and Opus in WebM: nothing the server writes.
+    let vp9 = some_formats(["mkv", "webm"], ["vp9"])
+    assert vp9.conversion() is .None && profile_count(vp9.device_profile(), "TranscodingProfiles") == 0
+    let f = Formats { containers: ["mkv", "mp4", "mp3"], video: ["h264", "hevc", "vp9"], audio: ["aac", "mp3"] }
+    assert f.conversion() == Option<Conversion>.Some(Conversion { container: "mkv", video: ["h264", "hevc"], audio: "aac" })
+    assert f.music_conversion() == Option<MusicConversion>.Some(MusicConversion { container: "mp3", audio: "mp3" })
+    let p = f.device_profile()
+    assert profile_field(p, "TranscodingProfiles", 0, "VideoCodec") == "h264,hevc" && profile_field(p, "TranscodingProfiles", 0, "MaxAudioChannels") == "6"
+    assert profile_field(p, "TranscodingProfiles", 1, "Container") == "mp3"
+}
+
+test "music converts without any video decoder" {
+    let f = Formats { containers: ["mkv", "webm", "mp3"], video: ["vp9"], audio: ["mp3", "opus"] }
+    assert f.conversion() is .None
+    let p = f.device_profile()
+    assert profile_count(p, "TranscodingProfiles") == 1
+    assert profile_field(p, "TranscodingProfiles", 0, "Type") == "Audio" && profile_field(p, "TranscodingProfiles", 0, "Container") == "mp3"
+}
+
+test "10-bit video the decoders refuse is converted" {
+    let p = Formats { containers: ["mkv"], video: ["h264"], eight_bit_only: ["h264"] }.device_profile()
+    assert profile_count(p, "CodecProfiles") == 2 && profile_field(p, "CodecProfiles", 1, "Codec") == "h264"
+    assert p.contains("{\"Condition\":\"LessThanEqual\",\"Property\":\"VideoBitDepth\",\"Value\":\"8\",\"IsRequired\":false}")
+}
+
+test "text subtitles arrive as files and bitmaps are burned in" {
+    let p = usual_formats().device_profile()
+    for s in ["subrip", "ass"] { assert p.contains("{\"Format\":\"$s\",\"Method\":\"External\"}") }
+    for s in ["pgssub", "dvdsub"] { assert p.contains("{\"Format\":\"$s\",\"Method\":\"Encode\"}") }
+}

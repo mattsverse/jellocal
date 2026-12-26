@@ -1,0 +1,95 @@
+namespace jf
+
+priv fn page_of(ids: Vec<str>, total: u64) -> Items { Items { items: [Item { id: id.clone() } for id in ids], total_record_count: total } }
+
+/// A folder's item ids, joined; what it is otherwise.
+priv fn folder_ids(f: Folders, id: str) -> str {
+    let .Some(l) = f.get(id) else { return "not listed" }
+    match l {
+        .Loading => "loading"
+        .Failed(why) => "failed: $why"
+        .Ready(folder) => {
+            let ids: Vec<str> = [i.id.clone() for i in folder.items]
+            std.text.join(ids, " ")
+        }
+    }
+}
+
+test "folder pages add up" {
+    let f = Folders.new()
+    let first = f.start("lib")
+    assert folder_ids(f, "lib") == "loading"
+    assert f.finish(first, .Ok(Folder.listed(page_of(["a", "b"], 3))))
+    let more = f.start_more("lib", 10).get()?
+    assert more.start == 2 && more.ids is .None
+    // One page at a time.
+    assert f.start_more("lib", 10) is .None
+    assert f.finish_more(more, .Some(page_of(["c"], 3)))
+    assert folder_ids(f, "lib") == "a b c"
+    // Everything is here.
+    assert f.start_more("lib", 10) is .None
+}
+
+test "a new listing drops pages from the old one" {
+    let f = Folders.new()
+    let old = f.start("lib")
+    assert f.finish(old, .Ok(Folder.listed(page_of(["a", "b"], 4))))
+    let old_more = f.start_more("lib", 10).get()?
+    // Sorted again while the next page is on its way, and again before the first answer.
+    let stale = f.start("lib")
+    let new = f.start("lib")
+    assert !f.is_current(stale)
+    assert !f.finish_more(old_more, .Some(page_of(["c", "d"], 4)))
+    assert folder_ids(f, "lib") == "loading"
+    assert f.finish(new, .Ok(Folder.listed(page_of(["d", "c"], 4))))
+    assert !f.finish(stale, .Err("Offline"))
+    assert !f.finish_more(old_more, .Some(page_of(["x"], 4)))
+    assert folder_ids(f, "lib") == "d c"
+    // The new listing pages on from its own first page.
+    let more = f.start_more("lib", 10).get()?
+    assert more.start == 2 && f.finish_more(more, .Some(page_of(["b", "a"], 4)))
+    assert folder_ids(f, "lib") == "d c b a"
+}
+
+test "a random listing pages through the order drawn" {
+    let f = Folders.new()
+    let first = f.start("lib")
+    let drawn = page_of(["e", "b"], 5)
+    assert f.finish(first, .Ok(Folder.shuffled(["e", "b", "d", "a", "c"], move drawn.items, 2)))
+    let more = f.start_more("lib", 2).get()?
+    assert more.ids == Option<Vec<str>>.Some(["d", "a"])
+    // "a" was deleted since: the next page still starts after it.
+    assert f.finish_more(more, .Some(page_of(["d"], 0)))
+    let last = f.start_more("lib", 2).get()?
+    assert last.ids == Option<Vec<str>>.Some(["c"])
+    assert f.finish_more(last, .Some(page_of(["c"], 0)))
+    assert folder_ids(f, "lib") == "e b d c"
+    // Every id was asked for.
+    assert f.start_more("lib", 2) is .None
+}
+
+test "forgetting drops pages on their way" {
+    let f = Folders.new()
+    let page = f.start("lib")
+    f.clear()
+    assert !f.finish(page, .Ok(Folder.listed(page_of(["a"], 1)))) && f.get("lib") is .None
+    let again = f.start("lib")
+    f.forget("lib")
+    assert !f.finish(again, .Ok(Folder.listed(page_of(["a"], 1)))) && f.get("lib") is .None
+}
+
+test "a failed page can be asked for again" {
+    let f = Folders.new()
+    let page = f.start("lib")
+    assert f.finish(page, .Ok(Folder.listed(page_of(["a"], 2))))
+    let more = f.start_more("lib", 10).get()?
+    assert f.finish_more(more, .None) && folder_ids(f, "lib") == "a"
+    assert f.start_more("lib", 10) is .Some(p) && p.start == 1
+}
+
+test "a failed listing shows why" {
+    let f = Folders.new()
+    let page = f.start("lib")
+    assert f.finish(page, .Err("Offline")) && folder_ids(f, "lib") == "failed: Offline"
+    assert f.start_more("lib", 10) is .None
+}

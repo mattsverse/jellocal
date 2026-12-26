@@ -1,0 +1,339 @@
+/// Offline downloads. Each runs on a worker of its own (a film can take a long time) and reports
+/// through a callback, so this knows nothing about the views.
+///
+/// The file is written to `<server>_<id>.<ext>.part` and renamed when complete, so a half-written one
+/// is never mistaken for an offline copy. A download of the original file resumes from the `.part`
+/// with an HTTP range request; a server-converted one starts over.
+namespace jnet
+
+/// The most of a file in memory at once.
+const READ_CHUNK: u64 = 262_144
+const PROGRESS_EVERY_NS: u64 = 250_000_000
+
+/// What to download, and where.
+pub struct DownloadRequest {
+    pub paths: jstore.Paths
+    /// The folder the media goes in (artwork stays in the app's data folder).
+    pub dir: str
+    pub server_id: str
+    pub item: jf.Item
+    pub quality: jf.Quality = jf.Quality.Original
+    /// The audio track to keep (a stream index). `.None` when it wasn't known as the download started
+    /// (the item's details hadn't loaded): the first in `language` then, else the server's default.
+    pub audio: Option<i32> = .None
+    pub language: Option<str> = .None
+    /// What the player opens, which decides between the original file and a conversion.
+    pub formats: jf.Formats
+}
+
+/// How a download ended.
+@derive(Eq)
+pub enum Downloaded {
+    Finished(jf.DownloadRecord)
+    /// Why, for the user. What arrived is kept, and the next try resumes from it.
+    Failed(str)
+    Cancelled
+}
+
+/// A download under way, as the app lists it.
+pub struct DownloadJob {
+    pub item: jf.Item = jf.Item {}
+    pub quality: jf.Quality = jf.Quality.Original
+    pub done: u64 = 0
+    pub total: Option<u64> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn DownloadJob.fraction(j: DownloadJob) -> Option<f32> {
+    if j.total is .Some(total) && total > 0 { .Some(std.num.min(j.done.to_f64() / total.to_f64(), 1.0).to_f32()) } else { .None }
+}
+
+pub fn DownloadJob.is_running(j: DownloadJob) -> bool { j.error is .None }
+
+/// Why a download stops short.
+priv enum Stop { Cancelled, Failed(str) }
+
+/// Downloads `req` and everything that goes with it. `cancelled` is asked before and after each read;
+/// `progress` hears the bytes so far and the size, when that's known, at most every 250 ms.
+pub fn download(a: Account, req: DownloadRequest, cancelled: () -> bool, progress: (u64, Option<u64>) -> ()) -> Downloaded
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let got = provide { http.Client.Redirects(http.RedirectConfig {}) } { try fetch_item(a, req, cancelled, progress) }
+    match move got {
+        .Ok(record) => Downloaded.Finished(record)
+        .Err(.Cancelled) => Downloaded.Cancelled
+        .Err(.Failed(why)) => Downloaded.Failed(why)
+    }
+}
+
+/// What's downloaded: the server's source, what of it is kept, and which audio.
+priv struct Pick { source: Option<jf.Source>, kept: Vec<jf.Source>, audio: Option<i32> }
+
+/// Where the media goes, half-written and then whole.
+priv struct Target { part: str, file: str, name: str, ext: str }
+
+priv fn fetch_item(a: Account, req: DownloadRequest, cancelled: () -> bool, progress: (u64, Option<u64>) -> ()) -> jf.DownloadRecord
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Stop } {
+    // Asked at the original's bitrate: a capped download is converted whatever the source is.
+    let info = playback_info(a, req.item.id, jf.Quality.Original, req.formats.device_profile()) catch { e => fail Stop.Failed(e.message()) }
+    let source = info.media_sources.get_cloned(0)
+    let audio = req.audio
+    if audio is .None && source is .Some(s) { audio = s.pick_audio(req.language) }
+    let from = download_url(a, req.item, info, req.quality, audio, req.formats) catch { e => fail Stop.Failed(e.message()) }
+    let converted = from.size is .None
+    let kept: Vec<jf.Source> = []
+    if source is .Some(s) { kept.push(kept_streams(s, converted, req.quality, audio)) }
+
+    let key = jf.DownloadKey { server_id: req.server_id.clone(), item_id: req.item.id.clone() }
+    let file = jstore.media_file_in(req.dir, key, from.ext)
+    let target = Target { part: "$file.part", name: "${jstore.file_stem(key)}.${jstore.sanitize(from.ext)}", ext: from.ext.clone(), file }
+    std.sys.Fs.make_dir_all(req.dir) catch { e => fail Stop.Failed("Couldn't use the downloads folder ${req.dir}: $e") }
+    let size = fetch_media(a, from, target.part, target.file, cancelled, progress)?
+    finish(a, req, target, size, Pick { source, kept, audio })?
+}
+
+/// Downloads `from` into `part`, resuming what's there of an original file, which will be `file`.
+/// Returns its size.
+priv fn fetch_media(a: Account, from: DownloadSource, part: str, file: str, cancelled: () -> bool, progress: (u64, Option<u64>) -> ()) -> u64
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let converted = from.size is .None
+    // Whole and renamed, but the app quit before that was written down: asked for again from its end,
+    // the server says whether that's all of it.
+    if !converted && !jstore.is_file(part) && jstore.is_file(file) { let _ = try std.sys.Fs.rename(file, part) }
+    let existing: u64 = if converted { 0 } else { size_of_file(part) }
+    let (head, body) = open_from(a, from.url, existing) catch { e => fail Stop.Failed(e.message()) }
+    if head.status == 416 && existing > 0 {
+        http.Client.close_body_quiet(move body)
+        // Nothing past the `.part`'s end: it's the whole file, and only needs its rename.
+        if head.range_total is .None || head.range_total == Option<u64>.Some(existing) { return existing }
+        // Longer than the file: it's stale (the file changed on the server), so start over.
+        remove_noted(part, "removing a stale partial download")
+        existing = 0
+        let (again, rest) = open_from(a, from.url, 0) catch { e => fail Stop.Failed(e.message()) }
+        return receive(again, move rest, from, 0, part, cancelled, progress)?
+    }
+    receive(head, move body, from, existing, part, cancelled, progress)?
+}
+
+/// Writes `body` to `part`, after its first `existing` bytes when the server sends only the rest.
+priv fn receive(head: FileHead, move body: http.BodyHandle, from: DownloadSource, existing: u64, part: str, cancelled: () -> bool, progress: (u64, Option<u64>) -> ()) -> u64
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    defer http.Client.close_body_quiet(move body)
+    if !is_success(head.status) { fail Stop.Failed(status_error(head.status).message()) }
+    // The size the server sends is what counts: the library's record of it can be off by a few bytes,
+    // or more when the file has changed since the last scan.
+    let partial = head.status == 206
+    let sent_total = head.length
+    if partial {
+        sent_total = head.range_total
+        if sent_total is .None && existing > 0 && head.length is .Some(rest) { sent_total = .Some(existing + rest) }
+    }
+    let resuming = partial && existing > 0
+    let file = std.sys.Fs.open(part, if resuming { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }) catch { e => fail Stop.Failed("$e") }
+    defer std.sys.close_quiet(move file)
+    let done = if resuming { existing } else { 0 }
+    // For the progress bar, the library's record will do when the response gives no size.
+    let total = if sent_total is .Some(_) { sent_total } else { from.size }
+    progress(done, total)
+    let told = std.sys.Clock.now()
+    loop {
+        if cancelled() { fail give_up(part) }
+        let chunk = http.Client.read_body(mut body, READ_CHUNK) catch { e => fail Stop.Failed("Download interrupted: ${api_error(e).message()}") }
+        // Asked again after a read, which may have waited for a long time.
+        if cancelled() { fail give_up(part) }
+        std.sys.Fs.write_all(file, chunk.data) catch { e => fail Stop.Failed("Couldn't write the file: $e") }
+        done += chunk.data.len()
+        if chunk.done { break }
+        let now = std.sys.Clock.now()
+        if now - told > PROGRESS_EVERY_NS { told = now; progress(done, total) }
+    }
+    std.sys.Fs.sync(file, std.os.SyncMode.Stable) catch { e => fail Stop.Failed("$e") }
+    // Whether it all arrived, though, only the response can say. (A converted file's size is never
+    // known ahead.)
+    if from.size is .Some(_) && sent_total is .Some(all) && done < all {
+        fail Stop.Failed("Download ended early ($done of $all bytes). Try again to resume.")
+    }
+    done
+}
+
+/// A cancelled download is gone for good, so its partial file goes too.
+priv fn give_up(part: str) -> Stop needs { std.sys.Fs, std.sys.Stdio } {
+    remove_noted(part, "removing a cancelled download")
+    Stop.Cancelled
+}
+
+priv fn remove_noted(path: str, what: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove(path) catch { e => note("$what failed: $e") }
+}
+
+priv fn size_of_file(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(st) { st.len } else { 0 }
+}
+
+// --- The file's response ---------------------------------------------------------------------------
+
+/// What a file's response says before its body.
+@derive(Copy)
+priv struct FileHead {
+    status: u16
+    /// The bytes this response carries.
+    length: Option<u64>
+    /// The whole file's size, in an answer to a range request.
+    range_total: Option<u64>
+}
+
+priv fn is_success(status: u16) -> bool { status >= 200 && status <= 299 }
+
+/// Opens `url` on the server, from byte `from` when that isn't the start (and the server honours it).
+/// Any status is an answer here: a 416's `Content-Range` says how big the file is.
+priv fn open_from(a: Account, url: str, from: u64) -> (FileHead, http.BodyHandle) needs { http.Client } fails { ApiError } {
+    let req = signed(a, http.ClientRequest.get(url))?
+    if from > 0 { req = with_headers(move req, [("Range", "bytes=$from-")])? }
+    open_file(move req)?
+}
+
+priv fn open_file(move req: http.ClientRequest) -> (FileHead, http.BodyHandle) needs { http.Client } fails { ApiError } {
+    let full = with_headers(move req, [("User-Agent", USER_AGENT)])?.with_timeout(FILE_TIMEOUT)
+    let opened = http.Client.open(full) catch { e => fail api_error(e) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    let length: Option<u64> = .None
+    if headers.get("Content-Length") is .Some(n) { length = (try std.num.parse_u64(n.trim())).ok() }
+    let range_total: Option<u64> = .None
+    if headers.get("Content-Range") is .Some(range) { range_total = content_range_total(range) }
+    (FileHead { status, length, range_total }, move body)
+}
+
+/// The complete length in a `Content-Range` header: `bytes 0-99/1000` or `bytes */1000`.
+priv fn content_range_total(header: str) -> Option<u64> {
+    if (try std.text.rsplit_once(header, "/")) is .Ok(halves) { (try std.num.parse_u64(halves.after.trim())).ok() } else { .None }
+}
+
+// --- What's kept with it ---------------------------------------------------------------------------
+
+/// The streams a download of `source` holds, as its page and player see them. Audio: every track when
+/// it's the original file, else the one it was converted with (the chosen one, or the server's
+/// default), now the file's only and default track. Video: the source's, unless a quality cap
+/// re-encoded it. A conversion may re-encode any stream, so what its codec and channels are now isn't
+/// known: they're left out, and the language and title kept.
+priv fn kept_streams(source: jf.Source, converted: bool, quality: jf.Quality, audio: Option<i32>) -> jf.Source {
+    let kept = source.for_record()
+    if quality != jf.Quality.Original { kept.media_streams.retain { s => s.kind != "Video" } }
+    if !converted { return kept }
+    let one = audio
+    if one is .None { one = source.default_audio_stream_index }
+    if one is .None { one = source.file_default_audio() }
+    kept.media_streams.retain { s => s.kind != "Audio" || one == Option<i32>.Some(s.index) }
+    for s in mut kept.media_streams {
+        s.codec = .None
+        s.channels = .None
+        s.channel_layout = .None
+        s.video_range_type = .None
+        if s.kind == "Audio" { s.is_default = true }
+    }
+    kept.default_audio_stream_index = one
+    kept
+}
+
+/// Turns a complete `.part` into the download: fixes it up, fetches what goes with it, and last renames
+/// it, so quitting meanwhile leaves something to go on with.
+priv fn finish(a: Account, req: DownloadRequest, target: Target, size: u64, move pick: Pick) -> jf.DownloadRecord
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    // Apple's players show no picture for HEVC tagged `hev1`, which a remux from Matroska gives.
+    if std.os.target() is .MacOs && target.ext is "mp4" | "m4v" | "mov" {
+        tag_hevc_for_apple(target.part) catch { e => note("tagging HEVC for Apple failed: $e") }
+    }
+
+    // Its details as the server has them now, to keep with it: the download may have started before
+    // its page had them (the cast, genres, backdrop), and they bring its chapters. Without them (a
+    // blip), what it started with is kept, and the player fills in chapters later.
+    let item = details(a, req.item.id) catch { e => { note("fetching the details of a download failed: ${e.message()}"); req.item.clone() } }
+    item.media_sources = move pick.kept
+    item.server_id = req.server_id.clone()
+
+    let image = keep_pictures(a, req.paths, item)
+    let key = jf.DownloadKey { server_id: req.server_id.clone(), item_id: item.id.clone() }
+    let subtitles: Vec<jf.SubTrack> = []
+    if pick.source is .Some(source) { subtitles = save_subtitles(a, req.dir, key, source) }
+    let styled = false
+    for t in subtitles { if t.format.is_styled() { styled = true } }
+    for source in mut item.media_sources { save_fonts(a, req.dir, key, mut source, styled) }
+    // Skippable segments, so they work offline too (an older server has none).
+    let segments: Vec<jf.Segment> = media_segments(a, item.id) catch { e => { note("fetching media segments failed: ${e.message()}"); [] } }
+
+    let position = item.resume_seconds() ?? 0.0
+    let played = item.played()
+    let position_at: u64 = 0
+    if item.user_data is .Some(u) && u.last_played_date is .Some(when) { position_at = jf.parse_rfc3339(when) ?? 0 }
+    std.sys.Fs.rename(target.part, target.file) catch { e => fail Stop.Failed("$e") }
+    jf.DownloadRecord {
+        item
+        server_id: req.server_id.clone()
+        file: target.name.clone()
+        size
+        image
+        position
+        completed_at: jstore.now_secs()
+        quality: req.quality
+        dir: .Some(req.dir.clone())
+        // In step with the server as it was when the download began.
+        played
+        position_at
+        pending_sync: false
+        audio: pick.audio
+        subtitles
+        segments
+    }
+}
+
+/// Keeps `item`'s poster, so the offline shelf has artwork, and its backdrop, for its page. Returns the
+/// poster's file name. The backdrop stays in the artwork cache, found by the tag the record keeps;
+/// without one (a blip), the page shows without it.
+priv fn keep_pictures(a: Account, paths: jstore.Paths, item: jf.Item) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    if item.backdrop() is .Some(found) {
+        if (try keep_art(a, paths, Art.backdrop(found.0.to_owned(), found.1.to_owned()))) is .Err(e) { note("keeping a download's backdrop failed: ${e.message()}") }
+    }
+    let .Some(tag) = item.primary_image_tag() else { return .None }
+    let art = Art.primary(item.id, tag.to_owned())
+    if (try keep_art(a, paths, art)) is .Ok { .Some(art.file_name()) } else { .None }
+}
+
+/// Renames `hev1` sample entries in the MP4 at `path` to `hvc1`.
+priv fn tag_hevc_for_apple(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.close_quiet(move file)
+    let tags = jf.hev1_tags(std.sys.Fs.size(file)?) { at, count =>
+        let part = std.bytes.Bytes.with_capacity(count)
+        std.sys.Fs.read_at(file, at, count, mut part)?
+        std.bytes.Bytes.into_vec(move part)
+    }?
+    if tags.is_empty() { return }
+    for at in tags { std.sys.Fs.write_at(file, at, jf.HVC1)? }
+    std.sys.Fs.sync(file, std.os.SyncMode.Stable)?
+}
+
+/// Saves `source`'s text subtitle tracks in `dir` beside the media, so they show offline. One that
+/// can't be fetched is left out; bitmap tracks only show burned into a stream.
+priv fn save_subtitles(a: Account, dir: str, key: jf.DownloadKey, source: jf.Source) -> Vec<jf.SubTrack> needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let saved: Vec<jf.SubTrack> = []
+    for track in source.subtitle_tracks() {
+        if !track.text { continue }
+        let (format, text) = subtitle(a, key.item_id, source.id, track) catch { e => { note("couldn't fetch the subtitles ${track.label}: ${e.message()}"); continue } }
+        jstore.write_atomic(jstore.subtitle_file_in(dir, key, track.index, format), text) catch { e => { note("couldn't save the subtitles ${track.label}: ${e.message()}"); continue } }
+        let kept = track.clone()
+        kept.format = format
+        kept.file = .Some(jstore.subtitle_file_in("", key, track.index, format))
+        saved.push(kept)
+    }
+    saved
+}
+
+/// Saves `source`'s fonts, which all its styled subtitles share, and leaves on record only those saved.
+priv fn save_fonts(a: Account, dir: str, key: jf.DownloadKey, mut source: jf.Source, styled: bool) needs { http.Client, std.sys.Fs } {
+    let fonts = source.font_indices()
+    let kept: Vec<jf.Attachment> = []
+    for font in source.media_attachments {
+        if !styled || !fonts.contains(font.index) { continue }
+        let .Ok(bytes) = try subtitle_font(a, key.item_id, source.id, font.index) else { continue }
+        if (try jstore.write_atomic(std.path.join(dir, jstore.font_file(key, font.index)), bytes)) is .Ok { kept.push(font.clone()) }
+    }
+    source.media_attachments = kept
+}

@@ -1,0 +1,15 @@
+namespace jf
+
+test "qualities are saved by a stable name" {
+    assert std.json.encode(Quality.Hd720) == "\"720p-4\"" && std.json.encode(Quality.Original) == "\"original\""
+    for q in QUALITIES { assert std.json.decode<Quality>(std.json.encode(q))? == q }
+}
+
+test "caps go down the list" {
+    for i in 1..QUALITIES.len() { assert QUALITIES[i - 1].max_bitrate() > QUALITIES[i].max_bitrate() }
+    assert Quality.Original.cap() is .None && Quality.Original.max_width() is .None
+    let widths: Vec<u32> = [q.max_width() ?? 0 for q in QUALITIES]
+    let want: Vec<u32> = [0, 1920, 1920, 1280, 854, 640]
+    assert widths == want
+    assert Quality.Hd720.video_bitrate() == Option<u32>.Some(4_000_000 - AUDIO_BITRATE)
+}

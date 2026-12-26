@@ -1,0 +1,104 @@
+/// What the other test files share: an account, a player's formats, and a small server.
+namespace jnet
+
+priv fn account(base: str) -> Account {
+    Account { base: base.clone(), user: "u", token: "tok", device_id: "dev", device_name: "Mac \"mini\"" }
+}
+
+/// A usual machine's formats, with an H.264 decoder that takes only 8 bits.
+priv fn usual_formats() -> jf.Formats {
+    jf.Formats {
+        containers: ["mkv", "webm", "mp4", "m4v", "mov", "m4a", "mp3", "aac", "flac", "ogg", "wav"]
+        video: ["h264", "hevc", "vp9", "av1"], audio: ["aac", "mp3", "flac", "opus", "vorbis", "ac3", "eac3"]
+        eight_bit_only: ["h264"], hls: true
+    }
+}
+
+priv fn local() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+priv fn movie() -> jf.Item { jf.Item { id: "i1", name: "Film", kind: "Movie" } }
+
+priv fn playable(move source: jf.Source) -> jf.PlaybackInfo { jf.PlaybackInfo { media_sources: [source] } }
+
+/// A stub's setup with one answer per path, whatever the method.
+priv fn stubbed(answers: [(str, u16, str)]) -> http.ClientStubConfig {
+    let config = http.ClientStubConfig.empty()
+    for a in answers {
+        let reply = http.StubReply.Ok { status: a.1, body: std.bytes.of_str(a.2) }
+        config = config.with_route(http.StubRoute.any(http.StubMatch.Exact { path: a.0.clone() }, reply))
+    }
+    config
+}
+
+/// The path and query of request `i`, without the server's address.
+priv fn asked(i: u64) -> str needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests()[i].url.replace("http://srv", "")
+}
+
+priv fn sent(i: u64) -> str needs { http.ClientStubCtrl } {
+    match http.ClientStubCtrl.requests()[i].body {
+        .Json { data } => data.clone()
+        _ => ""
+    }
+}
+
+/// A whole HTTP answer; `more` is header lines to add.
+priv fn reply(status: str, body: str, more: str = "") -> str {
+    "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n$more\r\n$body"
+}
+
+/// The start of an answer said to be `length` bytes, as a dropped connection leaves it.
+priv fn cut_short(body: str, length: u64) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Length: $length\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+}
+
+/// Gives each of `answers` to one request in turn, then returns the requests. Gives up after a few
+/// seconds without one, so a test that asks for less fails rather than hangs.
+priv fn serve(at: std.os.Fd, answers: [str]) -> Vec<str> needs { std.sys.Net } {
+    let heard: Vec<str> = []
+    let _ = try std.sys.Net.set_nonblocking(at, true)
+    for answer in answers {
+        let waited: u64 = 0
+        while waited < 1_000 {
+            if (try std.sys.Net.accept(at)) is .Ok(conn) {
+                let _ = try std.sys.Net.set_nonblocking(conn, false)
+                heard.push(read_request(conn))
+                let _ = try std.sys.Net.send(conn, answer)
+                std.sys.Net.close_quiet(move conn)
+                break
+            }
+            pause(5)
+            waited += 1
+        }
+        if waited == 1_000 { return heard }
+    }
+    heard
+}
+
+/// A request, head and body.
+priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = got.to_str() ?? ""
+        if (try std.text.split_once(text, "\r\n\r\n")) is .Ok(halves) {
+            let want: u64 = 0
+            for line in halves.before.lines() {
+                if (try std.text.split_once(line, ":")) is .Ok(h) && h.before.eq_ignore_ascii_case("content-length") { want = std.num.parse_u64(h.after.trim()) ?? 0 }
+            }
+            if halves.after.len() >= want { return text }
+        }
+        if (std.sys.Net.recv_upto(conn, mut got, 65_536) ?? 0) == 0 { return got.to_str() ?? "" }
+    }
+}
+
+priv fn pause(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000)
+    f.close()
+}

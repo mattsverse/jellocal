@@ -1,0 +1,1123 @@
+/// The views: what each page draws from the state. Each builds only what's on screen.
+namespace jellocal
+
+@derive(Eq)
+pub enum Msg {
+    Woke
+    Frame
+    Clock
+    Resized { w: f32, h: f32, scale: f32, front: bool }
+    Open(Ref)
+    OpenSeries(Ref)
+    Go(Page)
+    Home
+    Back
+    Retry
+    More(Ref)
+    Wheel(f32)
+    DropToast
+    /// Opens a menu, or closes it when it's the one open.
+    Open_(Menu)
+    /// The same, by the pointer.
+    OpenBy { menu: Menu, x: f32, y: f32 }
+    Shut
+    MenuWheel(f32)
+    Highlight(bool)
+    PickHighlighted
+    Pick(u32)
+    SortBy { at: Ref, sort: jf.Sort }
+    Order { at: Ref, descending: bool }
+    Status { at: Ref, status: Option<jf.Watched> }
+    Favourites(Ref)
+    Genre { at: Ref, i: u32 }
+    Year { at: Ref, year: i32 }
+    Rating { at: Ref, i: u32 }
+    ClearFilters(Ref)
+    ShowLibrary { at: Ref, on: bool }
+    ShowAll(bool)
+    Mark { at: Ref, played: bool }
+    Typed(str)
+    Find
+    Address(str)
+    Connect
+    CancelCode
+    AddServer
+    CancelAdd
+    Switch(u32)
+    AskSignOut(u32)
+    KeepSignedIn
+    SignOut
+    StreamAt(jf.Quality)
+    DownloadAt(jf.Quality)
+    Autoplay(bool)
+    SkipAt { kind: jf.SegmentKind, action: jf.SegmentAction }
+    /// Plays from `from` seconds, or from where it was left.
+    Play { at: Ref, from: Option<u32> }
+    Download(Ref)
+    CancelDownload(Ref)
+    RemoveDownload(Ref)
+    ClosePlayer
+    Toggle
+    Next
+    Previous
+    /// Seconds from here, and to there.
+    Jump(f32)
+    Seek(f32)
+    /// Dragging the timeline, before it's let go.
+    Scrub(f32)
+    Volume(f32)
+    Mute
+    Chapter(bool)
+    SkipSegment
+    CancelUpNext
+    FullScreen
+    SpeedAt(u16)
+    AudioAt(i32)
+    SubAt(Option<i32>)
+    /// The stream again, with what was just changed.
+    Restart
+    DoubleClick
+    Resume
+    Pause
+    /// The pointer moved over the player.
+    Stir
+    Steer(Way)
+    /// Moves a row that's wider than the window along by so many cards, as far as `last` is its first;
+    /// `SlideOn` from the arrows, which go on to the card that comes in.
+    Slide { row: str, by: i32, last: u64 }
+    SlideOn { row: str, by: i32, last: u64 }
+    /// A trackpad or a wheel moved over a row by so many points: `card` of them move it by one.
+    Swipe { row: str, dx: f32, card: f32, last: u64 }
+    BrowseOffline
+    ToSignIn
+    RetryFolder(Ref)
+    CopyCode
+    PickFolder
+    OpenDownloads
+    DefaultFolder
+    CheckUpdates
+    Track(jf.Channel)
+    UpdateDialog(bool)
+    ReleasePage
+    Hdr(bool)
+    PickDownloadAudio { at: Ref, index: i32 }
+}
+
+/// The styles every page uses, interned once a frame rather than once a card.
+@derive(Copy)
+pub struct Styles {
+    /// For the kit's controls: dark or light as the system is, and always dark in the player.
+    pub dark: bool
+    hero: ui.StyleId
+    heading: ui.StyleId
+    title: ui.StyleId
+    label: ui.StyleId
+    body: ui.StyleId
+    text: ui.StyleId
+    card: ui.StyleId
+    frame: ui.StyleId
+    picture: ui.StyleId
+    initial: ui.StyleId
+    mono: ui.StyleId
+    field: ui.StyleId
+    /// A button over what it looks like: nothing but its ring when it has focus.
+    press: ui.StyleId
+}
+
+/// The kit's theme. A closure can't hold one, so it's made from a flag.
+pub fn Styles.tone(st: Styles) -> ui.tokens.Theme { if st.dark { .Dark } else { .Light } }
+
+priv fn styles(mut v: ui.View<Msg>, t: ui.Theme, dark: bool) -> Styles {
+    let muted: Option<ui.Color> = .Some(t.muted)
+    let ink: Option<ui.Color> = .Some(t.text)
+    Styles {
+        dark
+        hero: v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: ink })
+        heading: v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: ink })
+        title: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: ink })
+        label: v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: muted })
+        body: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: muted })
+        text: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: ink })
+        card: v.style(ui.Style { radius: 12.0 })
+        frame: v.style(ui.Style { radius: 8.0, bg: .Some(t.surface), clip_children: true })
+        picture: v.style(ui.Style { radius: 8.0 })
+        mono: v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: ink })
+        press: v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), radius: 12.0 })
+        field: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: ink, bg: .Some(t.bg), radius: 6.0, border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(10.0, 6.0) })
+        initial: v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: muted, text_align: .Some(.Center) })
+    }
+}
+
+pub fn App.palette(s: App) -> ui.Theme { if s.dark { ui.Theme.dark() } else { ui.Theme.light() } }
+
+/// The page or the player, and what's over it: only the first thing declared at the top gets the
+/// window's size, so they're all in one stack.
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    keys(s, mut v)
+    v.stack("window", ui.Box { h: .Fill }) { mut v => layers(s, mut v) }
+}
+
+priv fn layers(s: App, mut v: ui.View<Msg>) {
+    if s.playing is .Some(p) {
+        // The player's chrome is black whatever the system appearance.
+        let st = styles(mut v, ui.Theme.dark(), true)
+        player_view(s, p, st, mut v)
+        menu_layer(s, st, mut v)
+        toast(s, st, mut v)
+        return
+    }
+    let t = s.palette()
+    let st = styles(mut v, t, s.dark)
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if s.adding_server || (s.session is .None && !s.browse_offline) { sign_in(s, st, mut v) } else {
+            header(s, st, mut v)
+            match s.page() {
+                .Folder(at) => folder(s, at, st, mut v)
+                .Detail(at) => detail(s, at, st, mut v)
+                .Search => search(s, st, mut v)
+                .Settings => settings(s, st, mut v)
+                .Downloads => downloads(s, st, mut v)
+                .Home => home(s, st, mut v)
+            }
+        }
+    }
+    menu_layer(s, st, mut v)
+    if s.confirm_sign_out is .Some(id) {
+        ui.kit.dialog(mut v, "sign-out", true, if s.sessions.len() > 1 { "Sign out of ${s.server_name(id)}?" } else { "Sign out?" }, st.tone(), Msg.KeepSignedIn) { mut v => sign_out_words(st, mut v) }
+    } else if s.updater.dialog { update_dialog(s, st, mut v) }
+    toast(s, st, mut v)
+}
+
+/// A dialog's keys, declared in it.
+priv fn dialog_keys(mut v: ui.View<Msg>) {
+    for (key, way) in [(ui.KeyIn.Up, Way.Up), (ui.KeyIn.Down, Way.Down), (ui.KeyIn.Left, Way.Left), (ui.KeyIn.Right, Way.Right)] { v.key(key, ui.Mods {}, Msg.Steer(way)) }
+    v.key(.Escape, ui.Mods {}, Msg.Back)
+    v.key(.Backspace, ui.Mods {}, Msg.Back)
+}
+
+priv fn sign_out_words(st: Styles, mut v: ui.View<Msg>) {
+    dialog_keys(mut v)
+    v.text("why", "Your downloads stay on this computer and keep playing.", st.body)
+    v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+        push(mut v, "stay", "Cancel", st, Msg.KeepSignedIn)
+        ui.kit.button(mut v, "leave", "Sign out", ui.kit.ButtonStyle { kind: .Danger }, st.tone(), Msg.SignOut)
+    }
+}
+
+priv fn toast(s: App, st: Styles, mut v: ui.View<Msg>) {
+    let .Some(text) = s.toast else { return }
+    v.col("toasts", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 20.0, top: 0.0, right: 20.0, bottom: if s.playing is .Some(_) { CONTROLS + 16.0 } else { 20.0 }, specified: true } }) { mut v =>
+        ui.kit.toast(mut v, "toast", .Info, text, "Close", st.tone(), .Some(Msg.DropToast))
+    }
+}
+
+/// Whether a dialog is over the page, and has the keys.
+pub fn App.has_dialog(s: App) -> bool { (s.confirm_sign_out is .Some(_)) || (s.updater.dialog && s.playing is .None) }
+
+/// The window's shortcuts. They come before a button's or a text field's own keys, so what those need
+/// is left to them while they have focus. An open menu gets the arrows.
+priv fn keys(s: App, mut v: ui.View<Msg>) {
+    // What's over the page has the keys to itself, and declares its own.
+    if s.menu != Menu.None || s.has_dialog() { return }
+    let plain = ui.Mods {}
+    v.key(.Escape, plain, Msg.Back)
+    if !s.focus.typing { v.key(.Backspace, plain, Msg.Back) }
+    if s.playing is .Some(p) {
+        if !s.focus.shown {
+            v.key(.Space, plain, Msg.Toggle)
+            v.key(.Enter, plain, Msg.Toggle)
+        }
+        v.key(.Char { ch: 'k' }, plain, Msg.Toggle)
+        v.key(.Left, plain, Msg.Jump(-10.0))
+        v.key(.Right, plain, Msg.Jump(30.0))
+        v.key(.Left, ui.Mods { shift: true }, Msg.Chapter(false))
+        v.key(.Right, ui.Mods { shift: true }, Msg.Chapter(true))
+        v.key(.PageUp, plain, Msg.Chapter(false))
+        v.key(.PageDown, plain, Msg.Chapter(true))
+        v.key(.Up, plain, Msg.Volume(s.volume.to_f32() + 0.1))
+        v.key(.Down, plain, Msg.Volume(s.volume.to_f32() - 0.1))
+        v.key(.Char { ch: 'm' }, plain, Msg.Mute)
+        v.key(.Char { ch: 'f' }, plain, Msg.FullScreen)
+        v.key(.Char { ch: 'n' }, ui.Mods { shift: true }, Msg.Next)
+        v.key(.Char { ch: 'p' }, ui.Mods { shift: true }, Msg.Previous)
+        v.key(.Char { ch: '<' }, ui.Mods { shift: true }, Msg.SpeedAt(jf.slower(p.player_speed)))
+        v.key(.Char { ch: '>' }, ui.Mods { shift: true }, Msg.SpeedAt(jf.faster(p.player_speed)))
+        v.key(.F { n: 10 }, ui.Mods { shift: true }, Msg.Open_(Menu.Player))
+        return
+    }
+    // Ctrl, off the Mac: Blood UI says so of the key each system has its shortcuts on.
+    let command = ui.Mods { cmd: true }
+    let signing_in = s.adding_server || (s.session is .None && !s.browse_offline)
+    if signing_in { if s.sign_in is .Code { .. } { v.key(.Char { ch: 'c' }, command, Msg.CopyCode) } }
+    else { v.key(.Char { ch: 'f' }, command, Msg.Go(Page.Search)) }
+    steering(s, mut v)
+    if s.page() is .Folder(_) && s.list_of is .Some(_) {
+        v.key(.PageDown, plain, Msg.Wheel(s.h - TITLEBAR))
+        v.key(.PageUp, plain, Msg.Wheel(TITLEBAR - s.h))
+    }
+}
+
+/// The arrows move focus to the nearest control their way. A text field keeps the ones along it.
+priv fn steering(s: App, mut v: ui.View<Msg>) {
+    v.key(.Up, ui.Mods {}, Msg.Steer(Way.Up))
+    v.key(.Down, ui.Mods {}, Msg.Steer(Way.Down))
+    if s.focus.typing { return }
+    v.key(.Left, ui.Mods {}, Msg.Steer(Way.Left))
+    v.key(.Right, ui.Mods {}, Msg.Steer(Way.Right))
+}
+
+/// A plain button.
+priv fn push(mut v: ui.View<Msg>, key: str, label: str, st: Styles, move act: Msg) { ui.kit.button(mut v, key, label, ui.kit.ButtonStyle {}, st.tone(), move act) }
+
+/// A button that opens `menu` under it.
+priv fn menu_button(_s: App, key: str, label: str, menu: Menu, st: Styles, mut v: ui.View<Msg>) { push(mut v, key, label, st, Msg.Open_(menu)) }
+
+/// A row, and the gap under it.
+const MENU_ROW: f32 = 36.0
+const MENU_WIDTH: f32 = 280.0
+
+/// The open menu, over everything: under what opened it, or above it where there's more room, so many
+/// rows at a time. A click anywhere else closes it.
+priv fn menu_layer(s: App, st: Styles, mut v: ui.View<Msg>) {
+    if s.menu == Menu.None { return }
+    let .Some(at) = s.menu_at else { return }
+    let list = s.choices()
+    if list.is_empty() { return }
+    let below = s.h - at.y - at.h
+    let up = below < 260.0 && at.y > below
+    let fit = s.menu_fit()
+    let from = std.num.min(s.menu_top, list.len() - std.num.min(list.len(), fit))
+    let rows = entries(list)[from..std.num.min(from + fit, list.len())].to_vec()
+    let state = s.menu_state
+    if state.highlighted is .Some(h) { state.highlighted = if h.to_u64() >= from { .Some(h - from.to_u32()) } else { .None } }
+    let left = at.x.min(s.w - MENU_WIDTH - 24.0).max(0.0)
+    let over = v.style(ui.Style { overlay: true, blocks_input: true })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.stack("menus", ui.Box { h: .Fill, style: over }) { mut v =>
+        let plain = ui.Mods {}
+        v.key(.Down, plain, Msg.Highlight(true))
+        v.key(.Up, plain, Msg.Highlight(false))
+        v.key(.Enter, plain, Msg.PickHighlighted)
+        v.key(.Backspace, plain, Msg.Back)
+        v.key(.Escape, plain, Msg.Back)
+        v.key(.F { n: 10 }, ui.Mods { shift: true }, Msg.Shut)
+        v.rect("outside", ui.Box { h: .Fill, style: clear })
+        v.on_input { move e => match e.kind {
+            .Down { .. } => ui.Reply<Msg>.Send(Msg.Shut)
+            .Wheel { dy, .. } => ui.Reply<Msg>.Send(Msg.MenuWheel(dy))
+            _ => ui.Reply<Msg>.Pass
+        } }
+        let place = ui.Insets { left, top: if up { 0.0 } else { (at.y + at.h - 8.0).max(0.0) }, right: 0.0, bottom: if up { (s.h - at.y - 8.0).max(0.0) } else { 0.0 }, specified: true }
+        v.col("place", ui.Box { h: .Fill, pad: place }) { mut v =>
+            v.stack("room", ui.Box { w: .Fixed(MENU_WIDTH + 24.0), h: .Fill }) { mut v =>
+                ui.kit.menu_with(mut v, "menu", state, rows, st.tone(), ui.kit.MenuConfig { width: MENU_WIDTH, max_height: 0.0, dismiss_on_escape: false, side: if up { .Bottom } else { .Top } }, Msg.Shut) { i => Msg.Pick(i + from.to_u32()) }
+            }
+        }
+    }
+}
+
+/// How many of the open menu's rows there's room for.
+pub fn App.menu_fit(s: App) -> u64 {
+    let .Some(at) = s.menu_at else { return 1 }
+    let room = (s.h - at.y - at.h).max(at.y) - 40.0
+    std.num.max((room / MENU_ROW).to_u64(), 3)
+}
+
+priv fn header(s: App, st: Styles, mut v: ui.View<Msg>) {
+    let title = match s.page() {
+        .Folder(at) | .Detail(at) => s.items[at.at()].name.clone()
+        .Search => "Search"
+        .Settings => "Settings"
+        .Downloads => "Downloads"
+        .Home => if s.session is .Some(_) { s.server_name(s.server_id()) } else { "Jellocal" }
+    }
+    // The band at the top of the window.
+    v.row("header", ui.Box { h: .Fixed(TITLEBAR), gap: 10.0, align: .Center, pad: ui.Insets { left: s.title_left(), top: 0.0, right: 20.0, bottom: 0.0, specified: true } }) { mut v =>
+        if s.pages.len() > 1 { icon_button(s, mut v, "back", "Back", Icon.Back, st.dark, Msg.Back) }
+        if s.pages.len() > 2 { push(mut v, "home", "Home", st, Msg.Home) }
+        v.text("title", title, st.heading)
+        if s.session is .Some(_) && s.page() != Page.Settings { menu_button(s, "servers", if s.page() == Page.Home { "▾" } else { "${s.server_name(s.server_id())} ▾" }, Menu.Servers, st, mut v) }
+        v.space()
+        if s.session is .None { ui.kit.button(mut v, "signin", "Sign in", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.ToSignIn) }
+        else { match s.link {
+            .Online => ui.kit.badge(mut v, "link", "Online", .Ok, st.tone())
+            .Checking => ui.kit.badge(mut v, "link", "Connecting…", .Neutral, st.tone())
+            .Offline => {
+                ui.kit.badge(mut v, "link", "Offline", .Warn, st.tone())
+                push(mut v, "retry", "Retry", st, Msg.Retry)
+            }
+        } }
+        if s.track() == jf.Channel.Nightly { ui.kit.badge(mut v, "nightly", "Nightly", .Accent, st.tone()) }
+        update_button(s, st, mut v)
+        if s.page() != Page.Search { push(mut v, "search", "Search", st, Msg.Go(Page.Search)) }
+        let active: u64 = 0
+        s.jobs.for_each { _k, j => if j.is_running() { active += 1 } }
+        push(mut v, "downloads", if active > 0 { "Downloads · $active active" } else { "Downloads (${s.downloads.items.len()})" }, st, Msg.Go(Page.Downloads))
+        if s.page() != Page.Settings { push(mut v, "settings", "Settings", st, Msg.Go(Page.Settings)) }
+    }
+    ui.kit.divider_h(mut v, "line", st.tone())
+}
+
+priv fn update_button(s: App, st: Styles, mut v: ui.View<Msg>) {
+    if s.updater.phase is .Available && s.updater.latest() is .Some(n) { ui.kit.button(mut v, "update", "$n available", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.UpdateDialog(true)) }
+}
+
+/// A page that scrolls, keyed by the visit: going back finds it where it was.
+@inline
+priv fn page(s: App, gap: f32, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll(s.visit_key(), ui.Box { h: .Fill, gap, pad: ui.Insets.all(PAD) }) { mut v => body(mut v) }
+}
+
+priv fn home(s: App, st: Styles, mut v: ui.View<Msg>) {
+    page(s, 26.0, mut v) { mut v =>
+        if s.link == Link.Offline {
+            ui.kit.callout(mut v, "offline", .Warn, "You're offline", "The server can't be reached. Everything you've downloaded still plays.", st.tone())
+            v.row("offline-do", ui.Box {}) { mut v => ui.kit.button(mut v, "retry", "Retry", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.Retry) }
+        }
+        if s.continue_watching() is .Some(items) {
+            if !items.is_empty() { cards_row(s, "resume", "Continue watching", items, Shelf.Resume, st, mut v) }
+        } else if s.libraries is .Ready(_) {
+            v.text("resume-title", "Continue watching", st.heading)
+            waiting_cards("resume-wait", 4, 240.0, 135.0, st, mut v)
+        }
+        match s.libraries {
+            .Ready(items) => {
+                v.row("libraries-head", ui.Box { align: .Center }) { mut v =>
+                    v.text("libraries-title", "Libraries", st.heading)
+                    v.space()
+                    if s.home is .Some(h) && !items.is_empty() { v.row("show-all", ui.Box { w: .Fixed(150.0) }) { mut v => ui.kit.switch(mut v, "on", "Show all", h.show_all, Msg.ShowAll(!h.show_all), st.tone()) } }
+                }
+                let shown: Vec<Ref> = []
+                let all = if s.home is .Some(h) { h.show_all } else { true }
+                for l in items { if all || !s.is_hidden(l) { shown.push(l) } }
+                if shown.is_empty() {
+                    v.text("none", if items.is_empty() { "Your account has no libraries." } else { "All libraries are hidden. Turn on Show all to see them." }, st.body)
+                } else { wrapped(s, "libraries", shown, Shelf.Library, st, mut v) }
+            }
+            .Waiting => if s.session is .Some(_) { v.text("libraries-title", "Libraries", st.heading); waiting_cards("libraries-wait", 4, 240.0, 135.0, st, mut v) }
+            .Failed(why) => if s.link != Link.Offline { v.text("failed", why, st.body) }
+        }
+        let recent = s.recent_downloads()
+        if !recent.is_empty() {
+            v.row("downloaded-head", ui.Box { align: .Center }) { mut v =>
+                v.text("title", "Downloaded", st.heading)
+                v.space()
+                push(mut v, "all", "See all", st, Msg.Go(Page.Downloads))
+            }
+            wrapped(s, "downloaded", recent, Shelf.Downloaded, st, mut v)
+        }
+    }
+}
+
+/// Where a card is, which decides its menu.
+@derive(Copy, Eq)
+pub enum Shelf { Resume, Library, Downloaded, Plain }
+
+/// A heading and one row of cards. What doesn't fit comes by scrolling it sideways, with its arrows, or
+/// by moving focus past its end.
+priv fn cards_row(s: App, key: str, title: str, items: Vec<Ref>, shelf: Shelf, st: Styles, mut v: ui.View<Msg>) {
+    let (w, _) = card_size(s.items[items[0].at()].kind)
+    sideways(s, key, title, items.len(), w, st, mut v) { i, ends, mut v => card(s, items[i], shelf, ends, st, mut v) }
+}
+
+/// What the first and last cards showing of a sideways row need, for the arrows to go on past them.
+pub struct Ends { pub row: str = "", pub last: u64 = 0, pub before: bool = false, pub after: bool = false }
+
+/// How many points a notch of a wheel is, which arrives in parts from some.
+const NOTCH: f32 = if std.os.target_os() == 2 { 24.0 } else { 40.0 }
+
+@inline
+priv fn sideways(s: App, key: str, title: str, n: u64, w: f32, st: Styles, mut v: ui.View<Msg>, body: |u64, Ends, mut ui.View<Msg>| -> ()) {
+    let fit = std.num.max(((s.w - PAD * 2.0 + GAP) / (w + GAP)).to_u64(), 1)
+    let name = "${s.visit_key()}/$key"
+    let last = n - std.num.min(n, fit)
+    let from = std.num.min(s.slid.get_cloned(name) ?? 0, last)
+    v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.text("title", title, st.heading)
+            v.space()
+            if from > 0 { icon_button(s, mut v, "less", "Scroll $title back", Icon.Back, st.dark, Msg.Slide { row: name.clone(), by: 0 - fit.to_i32(), last }) }
+            if from < last { icon_button(s, mut v, "more", "Scroll $title on", Icon.On, st.dark, Msg.Slide { row: name.clone(), by: fit.to_i32(), last }) }
+        }
+        v.row("row", ui.Box { gap: GAP }) { mut v =>
+            let to = std.num.min(from + fit, n)
+            for i in from..to { body(i, Ends { row: name.clone(), last, before: i == from && from > 0, after: i + 1 == to && to < n }, mut v) }
+        }
+        v.on_input { move e => match e.kind {
+            .Wheel { dx, dy, precise } =>
+                if dx.abs() <= dy.abs() || last == 0 { ui.Reply<Msg>.Pass }
+                // Nothing adds up past the end it's going towards.
+                else if (dx > 0.0 && from == last) || (dx < 0.0 && from == 0) { ui.Reply<Msg>.Take }
+                else { ui.Reply<Msg>.Send(Msg.Swipe { row: name.clone(), dx, card: if precise { w + GAP } else { NOTCH }, last }) }
+            _ => ui.Reply<Msg>.Pass
+        } }
+    }
+}
+
+/// Cards in as many rows as the window needs.
+priv fn wrapped(s: App, key: str, items: Vec<Ref>, shelf: Shelf, st: Styles, mut v: ui.View<Msg>) {
+    let (w, _) = card_size(s.items[items[0].at()].kind)
+    let columns = std.num.max(((s.w - PAD * 2.0 + GAP) / (w + GAP)).to_u64(), 1)
+    let rows = (items.len() + columns - 1) / columns
+    for r in 0..rows {
+        v.row_at(key, r, ui.Box { gap: GAP }) { mut v =>
+            for i in r * columns..std.num.min((r + 1) * columns, items.len()) { card(s, items[i], shelf, Ends {}, st, mut v) }
+        }
+    }
+}
+
+priv fn waiting_cards(key: str, n: u64, w: f32, h: f32, st: Styles, mut v: ui.View<Msg>) {
+    let fit = std.num.max(((s_width(mut v) - PAD * 2.0 + GAP) / (w + GAP)).to_u64(), 1)
+    v.row(key, ui.Box { gap: GAP }) { mut v =>
+        for i in 0..std.num.min(n, fit) { ui.kit.skeleton(mut v, "w$i", .Fixed(w), .Fixed(h), 8.0, st.tone()) }
+    }
+}
+priv fn s_width(mut v: ui.View<Msg>) -> f32 { v.width() }
+
+/// Whether the pointer let go over what it pressed.
+priv fn inside(e: ui.InputEvent) -> bool { e.x >= e.rect.x && e.x < e.rect.x + e.rect.w && e.y >= e.rect.y && e.y < e.rect.y + e.rect.h }
+
+pub fn card(s: App, at: Ref, shelf: Shelf, ends: Ends, st: Styles, mut v: ui.View<Msg>) {
+    let item = s.items[at.at()]
+    let (w, h) = card_size(item.kind)
+    let rec = s.record_of(item)
+    v.stack_at("card", at.at(), ui.Box { w: .Fixed(w) }) { mut v =>
+      v.col("looks", ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+        v.stack("top", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            poster(s, item, w, h, st, mut v)
+            marks_on(s, item, rec is .Some(_), shelf, w, h, st, mut v)
+        }
+        // The common case borrows the name rather than making a new title of it.
+        if item.kind == "Episode" || item.kind == "Audio" {
+            v.text_box("t", item.display_title(), .Fixed(w), .Fixed(18.0), st.title)
+        } else { v.text_box("t", item.name, .Fixed(w), .Fixed(18.0), st.title) }
+        if item.subtitle() is .Some(sub) { v.text_box("s", sub, .Fixed(w), .Fixed(15.0), st.label) }
+        if shelf == Shelf.Library && s.is_hidden(at) { v.text_box("hidden", "Hidden from Home", .Fixed(w), .Fixed(15.0), st.label) }
+        // Another server's download, among several servers'.
+        if !s.is_here(item) && s.server_names.len() > 1 { v.text_box("from", s.server_name(item.server_id), .Fixed(w), .Fixed(15.0), st.label) }
+      }
+      v.decorative()
+      v.button_box("open", if shelf == Shelf.Resume { "Resume ${item.display_title()}" } else if rec is .Some(_) { "${item.display_title()}, downloaded" } else { item.display_title() }, .Fill, .Fill, st.press, pressed(at, shelf))
+      card_input(at, shelf, ends, mut v)
+      ring(s, v.scope_id().child("open"), 12.0, mut v)
+    }
+}
+
+/// The ring round what has focus, when the keys put it there. Blood UI draws one on its own kit's
+/// buttons, and none on a button that's laid over what it looks like.
+pub fn ring(s: App, id: ui.Id, radius: f32, mut v: ui.View<Msg>) {
+    if !s.focus.shown || s.focus.id != id { return }
+    let line = v.style(ui.Style { border_w: 2.0, border: .Some(s.palette().text), radius })
+    v.rect("ring", ui.Box { h: .Fill, style: line })
+    v.decorative()
+}
+
+priv fn card_input(at: Ref, shelf: Shelf, ends: Ends, mut v: ui.View<Msg>) {
+    v.on_input { move e => match e.kind {
+        .Down { button: .Right, .. } if shelf != Shelf.Plain => ui.Reply<Msg>.Send(Msg.OpenBy { menu: card_menu(at, shelf), x: e.x, y: e.y })
+        .Down { button: .Left, .. } => ui.Reply<Msg>.Take
+        .Up { button: .Left } if inside(e) => ui.Reply<Msg>.Send(pressed(at, shelf))
+        .Key { key, repeat } => card_key(key, repeat, e.mods, at, shelf, ends)
+        _ => ui.Reply<Msg>.Pass
+    } }
+}
+
+/// What pressing a card does: one under Continue watching plays on from where it was left.
+priv fn pressed(at: Ref, shelf: Shelf) -> Msg { if shelf == Shelf.Resume { Msg.Play { at, from: .None } } else { Msg.Open(at) } }
+
+/// What's drawn over a card's picture: that it's downloaded, and along its foot how far its download
+/// is, or under Continue watching how far in the user is.
+priv fn marks_on(s: App, item: jf.Item, downloaded: bool, shelf: Shelf, w: f32, h: f32, st: Styles, mut v: ui.View<Msg>) {
+    if downloaded { v.col("saved", ui.Box { h: .Fill, align: .End, pad: ui.Insets.all(6.0) }) { mut v => ui.kit.badge(mut v, "mark", "↓", .Accent, st.tone()) } }
+    let part: Option<f64> = .None
+    if shelf == Shelf.Resume && jf.progress(item, s.record_of(item)) is .Some(p) { part = p.fraction }
+    if !s.jobs.is_empty() && s.jobs.get_view(job_id(s.key_of(item))) is .Some(j) && j.is_running() { part = .Some((j.fraction() ?? 0.05).to_f64()) }
+    let .Some(f) = part else { return }
+    let track = v.style(ui.Style { bg: .Some(s.palette().subtle.with_alpha(0.6)) })
+    let fill = v.style(ui.Style { bg: .Some(s.palette().accent) })
+    v.col("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.row("track", ui.Box { w: .Fixed(w), h: .Fixed(4.0), style: track }) { mut v => v.rect("part", ui.Box { w: .Fixed(w * f.to_f32().max(0.0).min(1.0)), h: .Fixed(4.0), style: fill }) }
+    }
+    let _ = h
+}
+
+priv fn card_menu(at: Ref, shelf: Shelf) -> Menu {
+    if shelf == Shelf.Library { Menu.Library(at) } else { Menu.Card { at, resume: shelf == Shelf.Resume } }
+}
+
+priv fn card_key(key: ui.KeyIn, repeat: bool, mods: ui.Mods, at: Ref, shelf: Shelf, ends: Ends) -> ui.Reply<Msg> {
+    if mods.cmd || mods.ctrl || mods.opt { return ui.Reply<Msg>.Pass }
+    match key {
+        .Enter | .Space => if repeat { ui.Reply<Msg>.Take } else { ui.Reply<Msg>.Send(pressed(at, shelf)) }
+        .F { n: 10 } => if mods.shift && shelf != Shelf.Plain { ui.Reply<Msg>.Send(Msg.Open_(card_menu(at, shelf))) } else { ui.Reply<Msg>.Pass }
+        .Right => if ends.after { ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: 1, last: ends.last }) } else { ui.Reply<Msg>.Pass }
+        .Left => if ends.before { ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: -1, last: ends.last }) } else { ui.Reply<Msg>.Pass }
+        _ => ui.Reply<Msg>.Pass
+    }
+}
+
+/// A name's first letter, for one without a picture.
+priv fn initial(name: str) -> str {
+    let end: u64 = 1
+    while end < name.len() && !name.is_char_boundary(end) { end += 1 }
+    if name.is_empty() { "" } else { name[0..end].upper() }
+}
+
+pub fn poster(s: App, item: jf.Item, w: f32, h: f32, st: Styles, mut v: ui.View<Msg>) {
+    v.stack("art", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st.frame }) { mut v =>
+        if s.pictures.get_view(poster_key(item)) is .Some(p) && p.state == PictureState.Shown {
+            v.image_styled("img", ui.Size { w, h }, p.image, st.picture)
+        } else if item.image_tags.primary is .None || (s.pictures.get_view(poster_key(item)) is .Some(p) && p.state == PictureState.Missing) {
+            v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("initial", initial(item.name), st.initial) }
+        }
+    }
+}
+
+priv fn folder(s: App, at: Ref, st: Styles, mut v: ui.View<Msg>) {
+    if has_details_page(s.items[at.at()].kind) { about(s, at, st, mut v); return }
+    toolbar(s, at, st, mut v)
+    let .Some(f) = s.folders.get_view(at) else {
+        v.col("folder-off", ui.Box { pad: ui.Insets.all(PAD) }) { mut v => v.text("why", "This library isn't available offline.", st.body) }
+        return
+    }
+    if (f.failed is .Some(_)) || !f.ready || f.rows.is_empty() {
+        v.col("folder-none", ui.Box { pad: ui.Insets.all(PAD), gap: 12.0 }) { mut v => no_rows(s, at, f, st, mut v) }
+        return
+    }
+    let shown = s.list.shown()
+    let rows = (f.rows.len() + s.columns - 1) / s.columns
+    v.col("folder", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, top: 0.0, right: PAD, bottom: 0.0, specified: true } }) { mut v =>
+        v.list(s.visit_key(), ui.Box { h: .Fill }, shown) { mut v =>
+            for r in shown.first..shown.end {
+                if r < rows {
+                    v.row_ix(r, ui.Box { gap: GAP, h: .Fixed(card_height(card_size(s.items[f.rows[0].at()].kind).1) + GAP) }) { mut v =>
+                        for i in r * s.columns..std.num.min((r + 1) * s.columns, f.rows.len()) { card(s, f.rows[i], Shelf.Plain, Ends {}, st, mut v) }
+                    }
+                } else {
+                    v.row_ix(r, ui.Box { h: .Fixed(48.0) }) { mut v => push(mut v, "more", more_label(f), st, Msg.More(at)) }
+                }
+            }
+        }
+        v.on_input { move e => match e.kind {
+            .Wheel { dy, .. } => ui.Reply<Msg>.Send(Msg.Wheel(dy))
+            _ => ui.Reply<Msg>.Pass
+        } }
+    }
+}
+
+priv fn more_label(f: Folder) -> str { if f.more { "Loading more…" } else { "Load more (${f.rows.len()} of ${f.total})" } }
+
+/// What a listing with nothing in it says: why, or that it's coming.
+priv fn no_rows(s: App, at: Ref, f: Folder, st: Styles, mut v: ui.View<Msg>) {
+    if f.failed is .Some(why) && !f.ready {
+        v.text("why", if s.link == Link.Offline { "This library isn't available offline. Your downloads are under Downloads." } else { why }, st.body)
+        v.row("again", ui.Box {}) { mut v => push(mut v, "retry", "Retry", st, Msg.RetryFolder(at)) }
+    } else if !f.ready {
+        // As its cards will probably be.
+        let (w, h) = card_size(match s.items[at.at()].kind { "Series" => "Season", "Season" => "Episode", "MusicArtist" => "MusicAlbum", "MusicAlbum" | "Playlist" => "Audio", _ => if s.items[at.at()].collection_type is .Some("music") { "MusicAlbum" } else { "Movie" } })
+        waiting_cards("waiting", 12, w, h, st, mut v)
+    } else if s.view_of(at).filters.is_empty() { v.text("empty", "Nothing here yet.", st.body) } else {
+        v.text("empty", "Nothing matches these filters.", st.body)
+        v.row("again", ui.Box {}) { mut v => push(mut v, "clear", "Clear filters", st, Msg.ClearFilters(at)) }
+    }
+}
+
+/// A library's sort and filter menus, a way to clear its filters, and how many items it lists.
+priv fn toolbar(s: App, at: Ref, st: Styles, mut v: ui.View<Msg>) {
+    if jf.Library.of(s.items[at.at()]) is .None || !s.is_online() { return }
+    let how = s.view_of(at)
+    let way = if how.sort.directions() is .Some(d) { if how.descending { " · ${d.1}" } else { " · ${d.0}" } } else { "" }
+    let n = how.filters.count()
+    v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR), gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        menu_button(s, "sort", "Sort: ${how.sort.label()}$way", Menu.Sort(at), st, mut v)
+        menu_button(s, "filter", if n == 0 { "Filter" } else { "Filter · $n" }, Menu.Filter(at), st, mut v)
+        if n > 0 { push(mut v, "clear", "Clear filters", st, Msg.ClearFilters(at)) }
+        v.space()
+        if s.folders.get_view(at) is .Some(f) && f.ready { v.text("count", if f.total == 1 { "1 item" } else { "${f.total} items" }, st.label) }
+    }
+}
+
+/// An item's page: its backdrop behind the top, edge to edge, under what `body` adds.
+@inline
+priv fn item_page(s: App, item: jf.Item, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let behind = if item.backdrop() is .Some(b) { s.pictures.get_view("${b.0}/b") } else { Option<view Picture>.None }
+    // On its way, the space is kept, so the header doesn't jump down when it lands.
+    let there = if behind is .Some(b) { b.state != PictureState.Missing } else { false }
+    let t = s.palette()
+    v.scroll(s.visit_key(), ui.Box { h: .Fill }) { mut v =>
+        v.stack("body", ui.Box {}) { mut v =>
+            if behind is .Some(b) && b.state == PictureState.Shown {
+                v.image("backdrop", ui.Size { w: s.w, h: BACKDROP }, b.image)
+                // Two gradients, so the title and the text under it read over any picture.
+                let above = v.style(ui.Style { gradient: .Some(ui.Gradient { from: t.bg.with_alpha(0.25), to: t.bg.with_alpha(0.62), vertical: true }) })
+                let below = v.style(ui.Style { gradient: .Some(ui.Gradient { from: t.bg.with_alpha(0.62), to: t.bg, vertical: true }) })
+                v.col("scrim", ui.Box { h: .Fixed(BACKDROP) }) { mut v =>
+                    v.rect("above", ui.Box { h: .Fixed(BACKDROP / 2.0), style: above })
+                    v.rect("below", ui.Box { h: .Fixed(BACKDROP / 2.0), style: below })
+                }
+            }
+            v.col("sections", ui.Box { gap: 32.0, pad: ui.Insets { left: PAD, top: if there { BACKDROP * 0.42 } else { PAD }, right: PAD, bottom: PAD, specified: true } }) { mut v => body(mut v) }
+        }
+    }
+}
+
+/// The top of an item's page: poster, title, tagline, facts, where the user is in it, what `extra`
+/// adds, the overview and credits.
+@inline
+priv fn item_header(s: App, at: Ref, item: jf.Item, st: Styles, mut v: ui.View<Msg>, extra: |mut ui.View<Msg>| -> ()) {
+    let (w, h) = card_size(item.kind)
+    let pw: f32 = if w > h { 360.0 } else if w == h { 260.0 } else { 240.0 }
+    let ph = pw * h / w
+    let rec = s.record_of(item)
+    v.row("head", ui.Box { gap: 28.0 }) { mut v =>
+        poster(s, item, pw, ph, st, mut v)
+        v.col("info", ui.Box { gap: 10.0, max_w: 760.0 }) { mut v =>
+            v.text("name", item.display_title(), st.hero)
+            if item.tagline() is .Some(line) { v.text("tagline", line, st.body) }
+            if item.series_name is .Some(name) { v.text("series", name, st.title) } else if item.album_artist is .Some(name) { v.text("series", name, st.title) }
+            let facts = jf.facts_line(item, rec, s.now_ms, s.utc_offset)
+            if rec is .Some(r) { facts.push("Downloaded · ${jf.format_bytes(r.size)}") }
+            v.row("facts", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                if item.official_rating is .Some(r) && !r.is_empty() { ui.kit.badge(mut v, "rated", r, .Neutral, st.tone()) }
+                v.text("line", std.text.join(facts, "  ·  "), st.label)
+            }
+            if jf.progress(item, rec) is .Some(p) {
+                v.row("progress", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    if p.fraction is .Some(f) { ui.kit.progress_bar(mut v, "bar", f.to_f32(), 160.0, st.tone()) }
+                    v.text("left", p.label, st.label)
+                }
+            }
+            extra(mut v)
+            if item.overview is .Some(text) && !text.is_empty() { v.text("overview", text, st.text) }
+            let who = jf.credits(item)
+            if !who.is_empty() { facts_table("credits", who, st, mut v) }
+            else if s.detailing.contains(at) && !s.detailed.contains(at) { ui.kit.skeleton_lines(mut v, "credits-wait", 3, 12.0, 10.0, st.tone()) }
+        }
+    }
+}
+
+/// The page of a series, season, album, artist or collection: about it, then what's in it.
+priv fn about(s: App, at: Ref, st: Styles, mut v: ui.View<Msg>) {
+    let item = s.items[at.at()]
+    item_page(s, item, mut v) { mut v =>
+        item_header(s, at, item, st, mut v) { mut _v => {} }
+        v.col("children", ui.Box { gap: 12.0 }) { mut v =>
+            v.text("title", match item.kind { "Series" => "Seasons", "Season" => "Episodes", "MusicAlbum" => "Tracks", "MusicArtist" => "Albums", _ => "Titles" }, st.heading)
+            if s.folders.get_view(at) is .Some(f) {
+                if f.rows.is_empty() { no_rows(s, at, f, st, mut v) } else {
+                    v.col("grid", ui.Box { gap: GAP }) { mut v => wrapped(s, "rows", f.rows, Shelf.Plain, st, mut v) }
+                    if f.rows.len() < f.total { v.row("more-row", ui.Box {}) { mut v => push(mut v, "more", more_label(f), st, Msg.More(at)) } }
+                }
+            } else { v.text("off", "This isn't available offline.", st.body) }
+        }
+        cast(s, at, item, st, mut v)
+        alike(s, at, st, mut v)
+    }
+}
+
+/// The page of something that plays: about it, what can be done, its file, cast and what's like it.
+priv fn detail(s: App, at: Ref, st: Styles, mut v: ui.View<Msg>) {
+    let item = s.items[at.at()]
+    let rec = s.record_of(item)
+    let opening = s.opening == Option<Ref>.Some(at)
+    let can = s.can_ask(item) || s.on_disk.contains(at)
+    item_page(s, item, mut v) { mut v =>
+        item_header(s, at, item, st, mut v) { mut v =>
+            if !can && !opening { v.text("why-not", s.why_not_streamed(item, if rec is .Some(_) { "Its downloaded file isn't there" } else { "Not downloaded" }), st.body) }
+            v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                if opening { v.text("starting", "Starting…", st.body) } else if can {
+                    let from = jf.resume_position(item, rec)
+                    ui.kit.button(mut v, "play", if from is .Some(p) { "Resume from ${jf.format_time(p)}" } else { "Play" }, ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.Play { at, from: .None })
+                    if from is .Some(_) { push(mut v, "start", "Play from start", st, Msg.Play { at, from: .Some(0) }) }
+                }
+                download_control(s, at, item, st, mut v)
+                if s.can_ask(item) || (rec is .Some(_)) {
+                    let seen = s.is_watched(item)
+                    let (yes, no) = if item.is_audio() { ("Mark as unplayed", "Mark as played") } else { ("Mark as unwatched", "Mark as watched") }
+                    push(mut v, "mark", if seen { yes } else { no }, st, Msg.Mark { at, played: !seen })
+                }
+            }
+            if s.jobs.get_view(job_id(s.key_of(item))) is .Some(j) { job_line(j, st, mut v) }
+        }
+        let file = jf.file_info(item, rec)
+        if !file.is_empty() {
+            v.col("file", ui.Box { gap: 12.0 }) { mut v => v.text("file-title", if rec is .Some(_) { "Downloaded file" } else { "Media info" }, st.heading); facts_table("file", file, st, mut v) }
+        }
+        cast(s, at, item, st, mut v)
+        alike(s, at, st, mut v)
+    }
+}
+
+priv fn cast(s: App, at: Ref, item: jf.Item, st: Styles, mut v: ui.View<Msg>) {
+    if !item.people.is_empty() {
+        sideways(s, "cast", "Cast & crew", item.people.len(), 110.0, st, mut v) { i, ends, mut v => person(s, item.people[i], i, ends, st, mut v) }
+    } else if s.detailing.contains(at) && !s.detailed.contains(at) {
+        v.text("cast-title", "Cast & crew", st.heading)
+        waiting_cards("cast-wait", 8, 110.0, 165.0, st, mut v)
+    }
+}
+
+priv fn alike(s: App, at: Ref, st: Styles, mut v: ui.View<Msg>) {
+    if s.similar.get_view(at) is .Some(like) && !like.is_empty() { cards_row(s, "alike", "More like this", like, Shelf.Plain, st, mut v) }
+}
+
+/// What can be done about an item's download: start, cancel, retry or remove it.
+priv fn download_control(s: App, at: Ref, item: jf.Item, st: Styles, mut v: ui.View<Msg>) {
+    let key = s.key_of(item)
+    if s.downloads.get(key) is .Some(_) { push(mut v, "dl-remove", "Remove download", st, Msg.RemoveDownload(at)); return }
+    if s.jobs.get_view(job_id(key)) is .Some(j) {
+        if j.is_running() { push(mut v, "dl-cancel", "Cancel download", st, Msg.CancelDownload(at)); return }
+        if s.is_here(item) { push(mut v, "dl-retry", "Retry download", st, Msg.Download(at)) }
+        push(mut v, "dl-discard", "Remove", st, Msg.CancelDownload(at))
+        return
+    }
+    if !s.can_ask(item) || !item.is_playable() { return }
+    if (s.session is .Some(x)) && !x.can_download { v.text("dl-off", "Downloads are turned off for your account.", st.label); return }
+    push(mut v, "dl", "Download", st, Msg.Download(at))
+    if item.is_audio() { return }
+    menu_button(s, "dl-quality", "${s.settings.download_quality.label()} ▾", Menu.DownloadQuality, st, mut v)
+    if item.media_sources.get_view(0) is .Some(x) {
+        let tracks = x.audio_tracks()
+        if tracks.len() > 1 {
+            let label = "Audio"
+            for t in tracks { if s.audio_for(at) == Option<i32>.Some(t.index) { label = t.label.clone() } }
+            menu_button(s, "dl-audio", "$label ▾", Menu.DownloadAudio(at), st, mut v)
+        }
+    }
+}
+
+/// How far a download is, or why it failed.
+priv fn job_line(j: jnet.DownloadJob, st: Styles, mut v: ui.View<Msg>) {
+    if j.error is .Some(why) { v.text("dl-why", "Download failed: $why", st.body); return }
+    let how = if j.quality == jf.Quality.Original { "" } else { " at ${j.quality.label()}" }
+    v.row("dl-line", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if j.fraction() is .Some(f) { ui.kit.progress_bar(mut v, "bar", f, 160.0, st.tone()) }
+        v.text("done", if j.total is .Some(t) { "Downloading$how · ${jf.format_bytes(j.done)} of ${jf.format_bytes(t)}" }
+            else if j.done == 0 { "Preparing download…" } else { "Downloading$how (converting on the server) · ${jf.format_bytes(j.done)}" }, st.label)
+    }
+}
+
+priv fn facts_table(key: str, rows: Vec<jf.Fact>, st: Styles, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { gap: 16.0 }) { mut v =>
+                v.text_box("k", rows[i].heading, .Fixed(110.0), .Hug, st.label)
+                v.text("v", rows[i].value, st.text)
+            }
+        }
+    }
+}
+
+/// Someone in the cast or crew. Nothing to press, but the arrows reach them, so the row goes along.
+priv fn person(s: App, p: jf.Person, i: u64, ends: Ends, st: Styles, mut v: ui.View<Msg>) {
+    v.stack_at("person", i, ui.Box { w: .Fixed(110.0) }) { mut v =>
+      v.col("looks", ui.Box { w: .Fixed(110.0), gap: 4.0 }) { mut v =>
+        v.stack("photo", ui.Box { w: .Fixed(110.0), h: .Fixed(165.0), style: st.frame }) { mut v =>
+            if s.pictures.get_view("${p.id}/f") is .Some(x) && x.state == PictureState.Shown { v.image_styled("img", ui.Size { w: 110.0, h: 165.0 }, x.image, st.picture) }
+            else if p.primary_image_tag is .None { v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("initial", initial(p.name), st.initial) } }
+        }
+        v.text_box("name", p.name, .Fixed(110.0), .Fixed(18.0), st.title)
+        if p.credit() is .Some(c) { v.text_box("part", c, .Fixed(110.0), .Fixed(15.0), st.label) }
+      }
+      v.decorative()
+      v.button_box("open", if p.credit() is .Some(c) { "${p.name}, $c" } else { p.name }, .Fill, .Fill, st.press, Msg.Stir)
+      person_input(ends, mut v)
+      ring(s, v.scope_id().child("open"), 12.0, mut v)
+    }
+}
+
+priv fn person_input(ends: Ends, mut v: ui.View<Msg>) {
+    v.on_input { move e => match e.kind {
+        .Key { key: .Right, .. } if ends.after => ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: 1, last: ends.last })
+        .Key { key: .Left, .. } if ends.before => ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: -1, last: ends.last })
+        _ => ui.Reply<Msg>.Pass
+    } }
+}
+
+priv fn search(s: App, st: Styles, mut v: ui.View<Msg>) {
+    page(s, 26.0, mut v) { mut v =>
+        v.row("bar", ui.Box { max_w: 560.0, gap: 8.0, align: .Center }) { mut v =>
+            v.field("term", if s.is_online() { "Films, shows, episodes, music…" } else { "Search your downloads" }, s.term, ui.FieldSpec { style: st.field }) { move t => Msg.Typed(move t) }
+            v.on_key(.Enter, ui.Mods {}, Msg.Find)
+            ui.kit.button(mut v, "go", "Search", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.Find)
+        }
+        if s.searched.is_empty() { return }
+        match s.found {
+            .Waiting => waiting_cards("waiting", 8, 160.0, 240.0, st, mut v)
+            .Failed(why) => v.text("failed", why, st.body)
+            .Ready(items) => if items.is_empty() { v.text("none", if s.searched_here { "None of your downloads match “${s.searched}”." } else { "Nothing matches “${s.searched}”." }, st.body) } else {
+                if s.searched_here { v.text("here", "You're offline, so only your downloads were searched.", st.label) }
+                wrapped(s, "found", items, Shelf.Plain, st, mut v)
+            }
+        }
+    }
+}
+
+priv fn downloads(s: App, st: Styles, mut v: ui.View<Msg>) {
+    // With more than one server known, each download says which it's from.
+    let several = s.server_names.len() > 1
+    page(s, 12.0, mut v) { mut v =>
+        let running: Vec<str> = []
+        s.jobs.for_each { k, _j => running.push(k.clone()) }
+        if !running.is_empty() { v.text("progress-title", "In progress", st.heading) }
+        for k in running {
+            let .Some(j) = s.jobs.get_view(k) else { continue }
+            v.row("job$k", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                let (w, h) = card_size(j.item.kind)
+                poster(s, j.item, 64.0, 64.0 * h / w, st, mut v)
+                v.col("info", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("name", j.item.display_title(), st.title)
+                    if several { v.text("server", s.server_name(j.item.server_id), st.label) }
+                    job_line(j, st, mut v)
+                }
+                if s.by_id.get_cloned(j.item.id) is .Some(at) { v.row("do", ui.Box { w: .Hug, gap: 6.0 }) { mut v => download_control(s, at, j.item, st, mut v) } }
+            }
+        }
+        if s.downloads.items.is_empty() && running.is_empty() {
+            v.text("none", "Nothing downloaded yet", st.heading)
+            v.text("how", "Open a movie, episode or song and choose Download to keep it on this computer.", st.body)
+        }
+        let total: u64 = 0
+        for r in s.downloads.items { total += r.size }
+        if total > 0 { v.text("total", "${s.downloads.items.len()} downloaded · ${jf.format_bytes(total)}", st.label) }
+        for g in s.downloads.grouped() {
+            v.text("group${g.name}", g.name, st.heading)
+            for i in g.items {
+                let r = s.downloads.items[i]
+                let at = s.saved[i]
+                v.row_at("dl", i, ui.Box { gap: 16.0, align: .Center, pad: ui.Insets.all(8.0) }) { mut v =>
+                    let (w, h) = card_size(r.item.kind)
+                    poster(s, r.item, 96.0, 96.0 * h / w, st, mut v)
+                    v.col("info", ui.Box { gap: 4.0 }) { mut v =>
+                        v.text("name", r.item.display_title(), st.title)
+                        v.text("facts", std.text.join(s.about_download(r, at, several), " · "), st.label)
+                    }
+                    ui.kit.button(mut v, "play", "Play", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.Play { at, from: .None })
+                    push(mut v, "remove", "Remove", st, Msg.RemoveDownload(at))
+                }
+            }
+        }
+    }
+}
+
+priv fn App.about_download(s: App, r: jf.DownloadRecord, at: Ref, several: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if several { out.push(s.server_name(r.server_id)) }
+    out.push(jf.format_bytes(r.size))
+    if r.quality != jf.Quality.Original { out.push(r.quality.label()) }
+    // A converted file keeps one track: say which, when it was picked.
+    if r.item.media_sources.get_view(0) is .Some(x) {
+        let tracks = x.audio_tracks()
+        if tracks.len() == 1 && r.audio == Option<i32>.Some(tracks[0].index) { out.push(tracks[0].label.clone()) }
+    }
+    if !s.on_disk.contains(at) { out.push("unavailable: ${jstore.record_dir(r, s.paths)} isn't there") }
+    if r.position > 0.0 { out.push("watched to ${jf.format_time(r.position)}") }
+    out
+}
+
+priv fn group(key: str, title: str, st: Styles, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        v.text("title", title, st.heading)
+        ui.kit.card(mut v, "panel", 16.0, 12.0, 12.0, st.tone(), body)
+    }
+}
+
+priv fn setting(key: str, label: str, hint: str, st: Styles, mut v: ui.View<Msg>, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v => v.text("label", label, st.title); if !hint.is_empty() { v.text("hint", hint, st.label) } }
+        control(mut v)
+    }
+}
+
+/// A switch whose row already says what it's for: only wide enough for itself, so its label, still
+/// there for a screen reader, is cut away.
+priv fn knob(mut v: ui.View<Msg>, on: bool, label: str, st: Styles, move act: Msg) {
+    let cut = v.style(ui.Style { clip_children: true })
+    v.row("knob", ui.Box { w: .Fixed(68.0), style: cut }) { mut v => ui.kit.switch_compact(mut v, "on", label, on, move act, st.tone()) }
+}
+
+const SKIPPABLE: [jf.SegmentKind; 5] = [.Intro, .Recap, .Outro, .Preview, .Commercial]
+const ACTIONS: [jf.SegmentAction; 3] = [.ShowButton, .Skip, .Nothing]
+const TRACKS: [jf.Channel; 2] = [.Stable, .Nightly]
+
+priv fn settings(s: App, st: Styles, mut v: ui.View<Msg>) {
+    page(s, 0.0, mut v) { mut v =>
+        v.row("center", ui.Box { justify: .Center }) { mut v =>
+            v.col("column", ui.Box { gap: 22.0, max_w: 840.0 }) { mut v =>
+                if !s.sessions.is_empty() { servers(s, st, mut v) }
+                group("playback", "Playback", st, mut v) { mut v =>
+                    setting("quality", "Streaming quality", "Lower the quality if your connection is slow.", st, mut v) { mut v =>
+                        menu_button(s, "pick", "${s.settings.stream_quality.label()} ▾", Menu.StreamQuality, st, mut v)
+                    }
+                    ui.kit.divider_h(mut v, "line1", st.tone())
+                    setting("autoplay", "Autoplay", "Start the next episode after a countdown, or play the next album track.", st, mut v) { mut v =>
+                        knob(mut v, s.settings.autoplay, "Autoplay", st, Msg.Autoplay(!s.settings.autoplay))
+                    }
+                    ui.kit.divider_h(mut v, "line2", st.tone())
+                    setting("hdr", "Full brightness for HDR", "Brighter highlights use more power. Requires an HDR display.", st, mut v) { mut v =>
+                        knob(mut v, s.settings.hdr_video, "Full brightness for HDR", st, Msg.Hdr(!s.settings.hdr_video))
+                    }
+                }
+                group("skipping", "Skipping", st, mut v) { mut v =>
+                    for kind in SKIPPABLE {
+                        let now = s.settings.skip.action(kind)
+                        let at: u64 = if now == jf.SegmentAction.ShowButton { 0 } else if now == jf.SegmentAction.Skip { 1 } else { 2 }
+                        setting(kind.label(), kind.label(), "", st, mut v) { mut v =>
+                            ui.kit.segments(mut v, "pick", ["Offer to skip", "Auto-skip", "Play through"], at, 320.0, st.tone()) { i => Msg.SkipAt { kind, action: ACTIONS[i] } }
+                        }
+                    }
+                    v.text("needs", "Requires Jellyfin 10.10 or later with a plugin that marks these segments.", st.label)
+                }
+                group("downloads", "Downloads", st, mut v) { mut v =>
+                    setting("quality", "Download quality", "Lower quality saves space on new downloads.", st, mut v) { mut v =>
+                        menu_button(s, "pick", "${s.settings.download_quality.label()} ▾", Menu.DownloadQuality, st, mut v)
+                    }
+                    ui.kit.divider_h(mut v, "line", st.tone())
+                    setting("folder", "Download folder", "Also moves existing downloads.", st, mut v) { mut v =>
+                        push(mut v, "change", "Change…", st, Msg.PickFolder)
+                        push(mut v, "open", "Open folder", st, Msg.OpenDownloads)
+                        if s.settings.download_dir is .Some(_) { push(mut v, "default", "Use default", st, Msg.DefaultFolder) }
+                    }
+                    v.text("path", s.paths.downloads_dir(s.settings), st.mono)
+                    if s.moving is .Some(to) { v.text("moving", "Moving your downloads to $to…", st.body) }
+                }
+                group("updates", "Updates", st, mut v) { mut v => updates(s, st, mut v) }
+            }
+        }
+    }
+}
+
+priv fn servers(s: App, st: Styles, mut v: ui.View<Msg>) {
+    group("servers", "Servers", st, mut v) { mut v =>
+        for i in 0..s.sessions.len() {
+            let x = s.sessions[i]
+            setting("server$i", s.server_name(x.server_id), "${x.user_name} · ${x.server_url}", st, mut v) { mut v =>
+                if x.server_id == s.server_id() { ui.kit.badge(mut v, "use", "In use", .Ok, st.tone()) }
+                else { push(mut v, "switch", "Switch", st, Msg.Switch(i.to_u32())) }
+                push(mut v, "out", "Sign out", st, Msg.AskSignOut(i.to_u32()))
+            }
+            ui.kit.divider_h(mut v, "line$i", st.tone())
+        }
+        setting("add", "Another server", "Switch between servers without signing out.", st, mut v) { mut v => push(mut v, "add", "Add server", st, Msg.AddServer) }
+    }
+}
+
+const STABLE_BLURB: str = "Tested releases."
+const NIGHTLY_BLURB: str = "Get new builds as often as every six hours when the app changes. May break."
+const NO_INSTALL: str = "This build can't replace itself. Download the new version from its release page."
+
+priv fn updates(s: App, st: Styles, mut v: ui.View<Msg>) {
+    let name = "Jellocal ${jnet.VERSION} (Blood)"
+    if !s.updater.is_enabled() {
+        setting("version", name, "Local builds don't update automatically. Install a release to get updates.", st, mut v) { mut _v => {} }
+        return
+    }
+    let nightly = s.track() == jf.Channel.Nightly
+    setting("channel", "Update channel", if nightly { NIGHTLY_BLURB } else { STABLE_BLURB }, st, mut v) { mut v =>
+        ui.kit.segments(mut v, "pick", [jupdate.track_label(.Stable), jupdate.track_label(.Nightly)], if nightly { 1 } else { 0 }, 200.0, st.tone()) { i => Msg.Track(TRACKS[i]) }
+    }
+    ui.kit.divider_h(mut v, "line", st.tone())
+    setting("version", name, s.updater.status(), st, mut v) { mut v =>
+        if s.updater.can_check() { push(mut v, "check", "Check for updates", st, Msg.CheckUpdates) }
+    }
+    if s.updater.available is .Some(a) {
+        setting("how", NO_INSTALL, "", st, mut v) { mut v => push(mut v, "page", "Open the release page", st, Msg.ReleasePage) }
+        notes("notes", a.changelog(), 480.0, st, mut v)
+    }
+}
+
+priv fn update_dialog(s: App, st: Styles, mut v: ui.View<Msg>) {
+    let .Some(a) = s.updater.available else { return }
+    ui.kit.dialog(mut v, "update-dialog", true, "A new version of Jellocal is available", st.tone(), Msg.UpdateDialog(false)) { mut v => update_words(s, a, st, mut v) }
+}
+
+priv fn update_words(s: App, a: jupdate.Available, st: Styles, mut v: ui.View<Msg>) {
+    dialog_keys(mut v)
+    v.text("what", "Jellocal ${a.latest.version} is out. You have ${a.current}.", st.text)
+    v.text("how", NO_INSTALL, st.body)
+    notes("notes", a.changelog(), (s.h - 320.0).max(120.0), st, mut v)
+    v.row("actions", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+        push(mut v, "later", "Later", st, Msg.UpdateDialog(false))
+        ui.kit.button(mut v, "page", "Open the release page", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.ReleasePage)
+    }
+}
+
+/// What changed, from its Markdown: headings, points and paragraphs.
+priv fn notes(key: str, markdown: str, most: f32, st: Styles, mut v: ui.View<Msg>) {
+    if markdown.trim().is_empty() { return }
+    v.scroll(key, ui.Box { max_h: most, gap: 6.0 }) { mut v =>
+        let n: u64 = 0
+        for line in markdown.split("\n") {
+            n += 1
+            let text = line.trim()
+            if text.is_empty() { continue }
+            if text.starts_with("#") { v.text("n$n", plain_text(without_hashes(text)), st.title) }
+            else if text.starts_with("- ") || text.starts_with("* ") { v.text("n$n", "•  ${plain_text(text[2..text.len()])}", st.body) }
+            else { v.text("n$n", plain_text(text), st.body) }
+        }
+    }
+}
+
+priv fn without_hashes(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() && std.bytes.of_str(line)[i] == '#' { i += 1 }
+    line[i..line.len()]
+}
+
+/// Markdown's words without its marks: `**bold**`, `` `code` `` and `[text](link)` keep their text.
+pub fn plain_text(line: str) -> str {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(line.trim())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '*' || b[i] == '`' { i += 1; continue }
+        if b[i] == ']' && i + 1 < b.len() && b[i + 1] == '(' {
+            while i < b.len() && b[i] != ')' { i += 1 }
+            i += 1
+            continue
+        }
+        if b[i] != '[' { out.push(b[i]) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn sign_in(s: App, st: Styles, mut v: ui.View<Msg>) {
+    let t = s.palette()
+    let code_st = v.style(ui.Style { font: ui.Font.sized(40.0, ui.FACE_BOLD), color: .Some(t.text), text_align: .Some(.Center) })
+    let bad = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if s.dark { ui.Color { r: 0.95, g: 0.45, b: 0.42, a: 1.0 } } else { ui.Color { r: 0.74, g: 0.15, b: 0.13, a: 1.0 } }) })
+    v.col("sign-in", ui.Box { h: .Fill, gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(400.0) }) { mut v =>
+            ui.kit.card(mut v, "card", 28.0, 16.0, 14.0, st.tone()) { mut v =>
+                v.text("app", "Jellocal", st.hero)
+                match s.sign_in {
+                    .Address { checking, error } => {
+                        v.text("how", if s.adding_server { "Sign in to another Jellyfin server with Quick Connect. You stay signed in to the others." } else { "Sign in to your Jellyfin server with Quick Connect." }, st.body)
+                        v.field("address", "https://jellyfin.example.com", s.address, ui.FieldSpec { style: st.field }) { move x => Msg.Address(move x) }
+                        v.on_key(.Enter, ui.Mods {}, Msg.Connect)
+                        if error is .Some(why) { v.text("why", why, bad) }
+                        v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                            if s.adding_server { push(mut v, "cancel", "Cancel", st, Msg.CancelAdd) }
+                            else if !s.downloads.items.is_empty() { push(mut v, "offline", "Downloads (${s.downloads.items.len()})", st, Msg.BrowseOffline) }
+                            v.space()
+                            if checking { v.text("wait", "Connecting…", st.body) } else { ui.kit.button(mut v, "go", "Continue", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.Connect) }
+                        }
+                    }
+                    .Code { server, code, error } => {
+                        v.text("to", "Connecting to $server", st.title)
+                        v.text("how", "On a device that's already signed in, open your profile → Quick Connect and enter this code:", st.body)
+                        v.text("code", code, code_st)
+                        if error is .Some(why) { v.text("why", why, bad) } else { v.text("wait", "Waiting for approval…", st.body) }
+                        v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
+                            push(mut v, "copy", "Copy code", st, Msg.CopyCode)
+                            v.space()
+                            push(mut v, "back", "Back", st, Msg.CancelCode)
+                        }
+                    }
+                }
+            }
+        }
+        update_button(s, st, mut v)
+    }
+}

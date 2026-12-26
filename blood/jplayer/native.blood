@@ -1,0 +1,326 @@
+/// Everything here that's C: GStreamer, GLib and libass called directly, and native/ for what Blood can't
+/// hold or read itself (memory threads share, structs behind macros, pixels). Pointers of theirs are `u64`,
+/// 0 for none. native/macros.c and frame.c hold the constants below to the installed headers.
+namespace jplayer
+
+/// Every op is safe from any thread, so workers may hold it (`jplayer.wake`).
+pub shareable extern service Native {
+    // native/shared.c
+    priv fn wake_fd() -> i32 = "jl_wake_fd";
+    priv fn wake() = "jl_wake";
+    priv fn wake_drain() = "jl_wake_drain";
+    priv fn wake_pending() -> u32 = "jl_wake_pending";
+    priv fn publish(object: u64, kind: u32, destroy: std.ffi.CFn<fn(u64)>) -> u64 = "jl_publish";
+    priv fn pin(handle: u64, kind: u32) -> u64 = "jl_get";
+    priv fn unpin(object: u64) = "jl_put";
+    priv fn retire(handle: u64, kind: u32) = "jl_retire";
+    priv fn player_new(before: u64) -> u64 = "jl_player_new";
+    priv fn player_free(player: u64) = "jl_player_free";
+    priv fn surface(player: u64) -> u64 = "jl_player_surface";
+    priv fn converter(player: u64) -> u64 = "jl_player_converter";
+    priv fn pipe(player: u64, mut out: Pipe) = "jl_player_pipe";
+    priv fn set_pipe(player: u64, pipe: Pipe) = "jl_player_set_pipe";
+    priv fn lock(player: u64, mut out: Playback) = "jl_player_lock";
+    priv fn unlock(player: u64, now: Playback) = "jl_player_unlock";
+    priv fn flags(player: u64) -> u32 = "jl_player_flags";
+    priv fn raise(player: u64, flags: u32) = "jl_player_raise";
+    priv fn lower(player: u64, flags: u32) = "jl_player_lower";
+    priv fn swap_audio(player: u64, nth: i32) -> i32 = "jl_player_swap_audio";
+    priv fn say(player: u64, status: u32, error: [u8]) = "jl_player_say";
+    priv fn status(player: u64) -> u32 = "jl_player_status";
+    priv fn error(player: u64, mut out: [u8]) -> u64 = "jl_player_error";
+    priv fn ass_new(all: Libass) -> u64 = "jl_ass_new";
+    priv fn ass_enter(handle: u64, mut out: Libass) -> u64 = "jl_ass_enter";
+    priv fn ass_leave(ass: u64) = "jl_ass_leave";
+    priv fn ass_free(ass: u64, mut out: Libass) = "jl_ass_free";
+    priv fn log(text: [u8]) = "jl_log";
+    priv fn peek(mut out: [u8], from: u64) = "jl_peek";
+    priv fn read_error(mut out: GError, size: u64, from: u64) = "jl_peek";
+    priv fn read_image(mut out: Image, size: u64, from: u64) = "jl_peek";
+
+    // native/macros.c
+    priv fn message_head(message: u64, mut out: MessageHead) = "jl_message_head";
+    priv fn event_type(event: u64) -> u32 = "jl_event_type";
+    priv fn ass_quieten(library: u64) = "jl_ass_quieten";
+
+    // native/frame.c, hdr.m and hdr_win.c
+    priv fn stream(converter: u64, sample: u64, mut out: Stream) -> u32 = "jl_converter_stream";
+    priv fn settle(converter: u64, stream: Stream) = "jl_converter_settle";
+    priv fn set_tables_p010(converter: u64, tables: Tables, tone: std.ffi.CFn<fn(Tables, [u16], [u16], mut [u32], Rows)>) = "jl_converter_tables";
+    priv fn set_tables_nv12(converter: u64, tables: Tables, tone: std.ffi.CFn<fn(Tables, [u8], [u8], mut [u32], Rows)>) = "jl_converter_tables";
+    priv fn keep(converter: u64, sample: u64, mut in_place: u32) -> u64 = "jl_frame_keep";
+    priv fn on_gpu(converter: u64, sample: u64) -> u64 = "jl_frame_on_gpu";
+    priv fn on_cpu(converter: u64, sample: u64) -> u64 = "jl_frame_on_cpu";
+    priv fn caps_light(caps: u64, mut out: Light) = "jl_caps_light";
+    priv fn show(surface: u64, pixels: u64, made: RawFrame) = "jl_surface_show";
+    priv fn latest(surface: u64, mut out: RawFrame, retained: u64) -> u32 = "jl_surface_latest";
+    priv fn hold_latest(surface: u64, mut out: RawFrame, mut retained: u64) -> u32 = "jl_surface_latest";
+    priv fn release_pixels(pixels: u64) = "jl_pixels_unref";
+    priv fn copy_pixels(pixels: u64, info: RawFrame, mut out: [u8]) -> u32 = "jl_pixels_copy";
+    priv fn hdr_screen(window: u64, mut out: Display) -> u32 = "jl_hdr_screen";
+    priv fn hdr_open(window: u64, surface: u64) -> u64 = "jl_hdr_open";
+    priv fn hdr_shows(view: u64, window: u64, surface: u64) -> u32 = "jl_hdr_shows";
+    priv fn hdr_place(view: u64, stacked: u32, x: f64, y: f64, width: f64, height: f64) -> u32 = "jl_hdr_place";
+    priv fn hdr_curve(view: u64, curve: Curve) = "jl_hdr_curve";
+    priv fn hdr_close(view: u64) = "jl_hdr_close";
+    priv fn check_hdr_frame(surface: u64, mut out: RawHdrFrame) -> u32 = "jl_check_hdr_frame";
+    priv fn check_hdr_light(surface: u64, curve: Curve, x: u32, y: u32, mut out: Scrgb) -> u32 = "jl_check_hdr_light";
+
+    // GLib. The ids of handlers and probes are C's `long`, 32 bits on Windows; nothing here needs them.
+    priv fn free(memory: u64) = "g_free";
+    priv fn copy_text(@ptr mut out: [u8], from: u64, cap: u64) -> u64 = "g_strlcpy";
+    priv fn find_text(text: u64, len: i64, what: std.ffi.CStr) -> u64 = "g_strstr_len";
+    priv fn compare_text(text: u64, with: std.ffi.CStr) -> i32 = "g_strcmp0";
+    priv fn free_error(error: u64) = "g_error_free";
+    priv fn start_thread(name: std.ffi.CStr, body: std.ffi.CFn<fn(u64) -> u64>, data: u64, error: u64) -> u64 = "g_thread_try_new";
+    priv fn join_thread(thread: u64) -> u64 = "g_thread_join";
+    priv fn init_value(mut v: Value, kind: u64) -> u64 = "g_value_init";
+    priv fn unset_value(mut v: Value) = "g_value_unset";
+    priv fn put_bool(mut v: Value, x: i32) = "g_value_set_boolean";
+    priv fn put_int(mut v: Value, x: i32) = "g_value_set_int";
+    priv fn put_double(mut v: Value, x: f64) = "g_value_set_double";
+    priv fn put_text(mut v: Value, @ptr x: [u8]) = "g_value_set_string";
+    priv fn put_object(mut v: Value, x: u64) = "g_value_set_object";
+    priv fn get_bool(v: Value) -> i32 = "g_value_get_boolean";
+    priv fn get_int(v: Value) -> i32 = "g_value_get_int";
+    priv fn set_property(object: u64, name: std.ffi.CStr, v: Value) = "g_object_set_property";
+    priv fn get_property(object: u64, name: std.ffi.CStr, mut v: Value) = "g_object_get_property";
+    priv fn connect(object: u64, signal: std.ffi.CStr, call: std.ffi.CFn<fn(u64, u64, u64)>, data: u64, destroy: u64, flags: u32) -> u32 = "g_signal_connect_data";
+
+    // GStreamer
+    priv fn is_initialized() -> i32 = "gst_is_initialized";
+    priv fn init(argc: u64, argv: u64, mut error: u64) -> i32 = "gst_init_check";
+    priv fn file_uri(@ptr path: [u8], mut error: u64) -> u64 = "gst_filename_to_uri";
+    priv fn make(factory: std.ffi.CStr, name: u64) -> u64 = "gst_element_factory_make";
+    priv fn ref_sink(object: u64) -> u64 = "gst_object_ref_sink";
+    priv fn unref(object: u64) = "gst_object_unref";
+    priv fn unref_mini(object: u64) = "gst_mini_object_unref";
+    /// Sets a property from its value as text; one the object hasn't is left alone.
+    priv fn set_arg(object: u64, name: std.ffi.CStr, value: std.ffi.CStr) = "gst_util_set_object_arg";
+    priv fn get_bus(element: u64) -> u64 = "gst_element_get_bus";
+    priv fn get_pad(element: u64, name: std.ffi.CStr) -> u64 = "gst_element_get_static_pad";
+    priv fn get_factory(element: u64) -> u64 = "gst_element_get_factory";
+    priv fn get_name(object: u64) -> u64 = "gst_object_get_name";
+    priv fn add_probe(pad: u64, mask: u32, call: std.ffi.CFn<fn(u64, u64, u64) -> i32>, data: u64, destroy: u64) -> u32 = "gst_pad_add_probe";
+    priv fn probe_event(info: u64) -> u64 = "gst_pad_probe_info_get_event";
+    priv fn event_caps(event: u64, mut caps: u64) = "gst_event_parse_caps";
+    priv fn set_state(element: u64, state: i32) -> i32 = "gst_element_set_state";
+    priv fn get_state(element: u64, state: u64, mut pending: i32, timeout: u64) -> i32 = "gst_element_get_state";
+    priv fn query_position(element: u64, format: i32, mut at: i64) -> i32 = "gst_element_query_position";
+    priv fn query_duration(element: u64, format: i32, mut length: i64) -> i32 = "gst_element_query_duration";
+    priv fn new_seeking(format: i32) -> u64 = "gst_query_new_seeking";
+    priv fn query(element: u64, query: u64) -> i32 = "gst_element_query";
+    priv fn parse_seeking(query: u64, format: u64, mut seekable: i32, start: u64, end: u64) = "gst_query_parse_seeking";
+    priv fn seek(element: u64, rate: f64, format: i32, flags: u32, start_type: i32, start: i64, stop_type: i32, stop: i64) -> i32 = "gst_element_seek";
+    priv fn pop_message(bus: u64, timeout: u64) -> u64 = "gst_bus_timed_pop";
+    priv fn pop_filtered(bus: u64, timeout: u64, types: u32) -> u64 = "gst_bus_timed_pop_filtered";
+    priv fn set_flushing(bus: u64, flushing: i32) = "gst_bus_set_flushing";
+    priv fn post(bus: u64, message: u64) -> i32 = "gst_bus_post";
+    priv fn new_message(source: u64, structure: u64) -> u64 = "gst_message_new_application";
+    priv fn new_structure(name: std.ffi.CStr) -> u64 = "gst_structure_new_empty";
+    priv fn parse_error(message: u64, mut error: u64, debug: u64) = "gst_message_parse_error";
+    priv fn parse_state(message: u64, old: u64, mut now: i32, pending: u64) = "gst_message_parse_state_changed";
+    priv fn resource_errors() -> u32 = "gst_resource_error_quark";
+    priv fn new_caps(@ptr text: [u8]) -> u64 = "gst_caps_from_string";
+    priv fn count_caps(caps: u64) -> u32 = "gst_caps_get_size";
+    priv fn first_caps(caps: u64, nth: u32) -> u64 = "gst_caps_get_structure";
+    priv fn meets(caps: u64, other: u64) -> i32 = "gst_caps_can_intersect";
+    priv fn get_uint(structure: u64, field: std.ffi.CStr, mut out: u32) -> i32 = "gst_structure_get_uint";
+    priv fn get_text(structure: u64, field: std.ffi.CStr) -> u64 = "gst_structure_get_string";
+    priv fn set_sink_caps(sink: u64, caps: u64) = "gst_app_sink_set_caps";
+    priv fn set_sink_calls(sink: u64, calls: SinkCalls, data: u64, destroy: u64) = "gst_app_sink_set_callbacks";
+    priv fn pull_preroll(sink: u64) -> u64 = "gst_app_sink_pull_preroll";
+    priv fn pull_sample(sink: u64) -> u64 = "gst_app_sink_pull_sample";
+    priv fn is_type(factory: u64, types: u64) -> i32 = "gst_element_factory_list_is_type";
+    priv fn factories(types: u64, rank: u32) -> u64 = "gst_element_factory_list_get_elements";
+    priv fn taking(factories: u64, caps: u64, direction: i32, subset_only: i32) -> u64 = "gst_element_factory_list_filter";
+    priv fn free_factories(list: u64) = "gst_plugin_feature_list_free";
+    priv fn find_factory(name: std.ffi.CStr) -> u64 = "gst_element_factory_find";
+    priv fn rank_of(factory: u64) -> u32 = "gst_plugin_feature_get_rank";
+    priv fn parse_launch(@ptr line: [u8], context: u64, flags: u32, mut error: u64) -> u64 = "gst_parse_launch_full";
+
+    // libass
+    priv fn ass_library() -> u64 = "ass_library_init";
+    priv fn ass_library_done(library: u64) = "ass_library_done";
+    priv fn ass_extract_fonts(library: u64, extract: i32) = "ass_set_extract_fonts";
+    priv fn ass_add_font(library: u64, @ptr name: [u8], @ptr data: [u8], len: i32) = "ass_add_font";
+    priv fn ass_read(library: u64, @ptr mut script: [u8], len: u64, codepage: std.ffi.CStr) -> u64 = "ass_read_memory";
+    priv fn ass_free_track(track: u64) = "ass_free_track";
+    priv fn ass_renderer(library: u64) -> u64 = "ass_renderer_init";
+    priv fn ass_renderer_done(renderer: u64) = "ass_renderer_done";
+    priv fn ass_set_fonts(renderer: u64, font: u64, family: std.ffi.CStr, provider: i32, config: u64, update: i32) = "ass_set_fonts";
+    priv fn ass_frame_size(renderer: u64, w: i32, h: i32) = "ass_set_frame_size";
+    priv fn ass_storage_size(renderer: u64, w: i32, h: i32) = "ass_set_storage_size";
+    priv fn ass_render(renderer: u64, track: u64, ms: i64, mut change: i32) -> u64 = "ass_render_frame";
+
+    // Our own, as C sees them.
+    @c_symbol("jb_player_destroy") priv fn player_destroy() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("jb_ass_destroy") priv fn ass_destroy() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("jb_bus_loop") priv fn bus_loop() -> std.ffi.CFn<fn(u64) -> u64>;
+    @c_symbol("jb_element_setup") priv fn element_setup() -> std.ffi.CFn<fn(u64, u64, u64)>;
+    @c_symbol("jb_on_flush") priv fn on_flush() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("jb_on_coded_caps") priv fn on_coded_caps() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("jb_on_preroll") priv fn on_preroll() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("jb_on_sample") priv fn on_sample() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("jb_tone_p010") priv fn tone_p010() -> std.ffi.CFn<fn(Tables, [u16], [u16], mut [u32], Rows)>;
+    @c_symbol("jb_tone_nv12") priv fn tone_nv12() -> std.ffi.CFn<fn(Tables, [u8], [u8], mut [u32], Rows)>;
+}
+
+// ---- Constants ----
+
+// What a handle names (jl_object's kinds).
+priv const A_PLAYER: u32 = 1
+priv const AN_ASS: u32 = 2
+
+// A player's status, as jl_player_say keeps it.
+priv const LOADING: u32 = 0
+priv const PLAYING: u32 = 1
+priv const PAUSED: u32 = 2
+priv const ENDED: u32 = 3
+priv const FAILED: u32 = 4
+
+// jl_frame's flags.
+priv const IN_PLACE: u32 = 1
+priv const TEN_BIT: u32 = 2
+priv const HDR: u32 = 4
+priv const KEPT_HDR: u32 = 8
+priv const HLG: u32 = 16
+priv const FULL_CODES: u32 = 32
+
+priv const STATE_VOID_PENDING: i32 = 0
+priv const STATE_NULL: i32 = 1
+priv const STATE_PAUSED: i32 = 3
+priv const STATE_PLAYING: i32 = 4
+priv const STATE_CHANGE_FAILURE: i32 = 0
+priv const FORMAT_TIME: i32 = 3
+priv const MESSAGE_EOS: u32 = 1
+priv const MESSAGE_ERROR: u32 = 2
+priv const MESSAGE_STATE_CHANGED: u32 = 64
+priv const MESSAGE_ASYNC_DONE: u32 = 2_097_152
+priv const RESOURCE_ERROR_SEEK: i32 = 11
+priv const EVENT_FLUSH_STOP: u32 = 5127
+priv const EVENT_CAPS: u32 = 12_814
+priv const PROBE_DOWNSTREAM: u32 = 64
+priv const PROBE_FLUSH: u32 = 256
+priv const PROBE_OK: i32 = 1
+priv const FLOW_OK: i32 = 0
+priv const FLOW_EOS: i32 = -3
+priv const FLOW_ERROR: i32 = -5
+priv const FOREVER: u64 = std.u64.MAX
+
+// GObject's fundamental types.
+priv const TYPE_BOOLEAN: u64 = 20
+priv const TYPE_INT: u64 = 24
+priv const TYPE_DOUBLE: u64 = 60
+priv const TYPE_STRING: u64 = 64
+priv const TYPE_OBJECT: u64 = 80
+
+// ---- C's structs ----
+
+@repr(C) @derive(Copy)
+priv struct RawFrame { id: u64 = 0, width: u32 = 0, height: u32 = 0, flags: u32 = 0, peak: u32 = 0 }
+
+/// A player's pipeline: `playbin` is 0 when it couldn't be built, and `sink`, the appsink, for audio.
+@repr(C) @derive(Copy)
+priv struct Pipe { playbin: u64 = 0, sink: u64 = 0, bus: u64 = 0, thread: u64 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct Libass { library: u64 = 0, track: u64 = 0, renderer: u64 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct MessageHead { source: u64 = 0, kind: u32 = 0, pad: u32 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct GError { domain: u32 = 0, code: i32 = 0, message: u64 = 0 }
+
+/// A GValue: a type and room for one value.
+@repr(C) @derive(Copy)
+priv struct Value { kind: u64 = 0, a: u64 = 0, b: u64 = 0 }
+
+/// GstAppSinkCallbacks.
+@repr(C) @derive(Copy)
+priv struct SinkCalls { eos: u64 = 0, preroll: std.ffi.CFn<fn(u64, u64) -> i32>, sample: std.ffi.CFn<fn(u64, u64) -> i32>, event: u64 = 0, allocation: u64 = 0, reserved: u64 = 0, reserved2: u64 = 0 }
+
+// ---- Text and properties ----
+
+/// `text` as C takes it.
+priv fn c_text(text: str) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.with_capacity(text.len() + 1)
+    bytes.push_str(text)
+    bytes.push_byte(0)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// C's text at `at`, up to 1 KB of it; empty for none.
+priv fn text_at(at: u64) -> str needs { Native } {
+    if at == 0 { return "" }
+    let bytes: Vec<u8> = Vec.filled(1024, 0)
+    let len = std.num.min(Native.copy_text(mut bytes, at, 1024), 1023)
+    std.text.from_utf8_lossy(bytes.view_of()[0..len])
+}
+
+/// A GError's own fields and words, freeing it.
+priv fn take_error(error: u64) -> (GError, str) needs { Native } {
+    let raw = GError {}
+    if error == 0 { return (raw, "") }
+    Native.read_error(mut raw, std.mem.size_of<GError>(), error)
+    let text = text_at(raw.message)
+    Native.free_error(error)
+    (raw, text)
+}
+
+priv fn put(object: u64, name: std.ffi.CStr, mut v: Value) needs { Native } {
+    Native.set_property(object, name, v)
+    Native.unset_value(mut v)
+}
+priv fn new_value(kind: u64) -> Value needs { Native } {
+    let v = Value {}
+    let _ = Native.init_value(mut v, kind)
+    v
+}
+priv fn set_bool(object: u64, name: std.ffi.CStr, x: bool) needs { Native } {
+    let v = new_value(TYPE_BOOLEAN)
+    Native.put_bool(mut v, if x { 1 } else { 0 })
+    put(object, name, mut v)
+}
+priv fn set_int(object: u64, name: std.ffi.CStr, x: i32) needs { Native } {
+    let v = new_value(TYPE_INT)
+    Native.put_int(mut v, x)
+    put(object, name, mut v)
+}
+priv fn set_double(object: u64, name: std.ffi.CStr, x: f64) needs { Native } {
+    let v = new_value(TYPE_DOUBLE)
+    Native.put_double(mut v, x)
+    put(object, name, mut v)
+}
+priv fn set_text(object: u64, name: std.ffi.CStr, x: str) needs { Native } {
+    let v = new_value(TYPE_STRING)
+    Native.put_text(mut v, c_text(x))
+    put(object, name, mut v)
+}
+priv fn set_object(object: u64, name: std.ffi.CStr, x: u64) needs { Native } {
+    let v = new_value(TYPE_OBJECT)
+    Native.put_object(mut v, x)
+    put(object, name, mut v)
+}
+priv fn bool_of(object: u64, name: std.ffi.CStr) -> bool needs { Native } {
+    let v = new_value(TYPE_BOOLEAN)
+    Native.get_property(object, name, mut v)
+    Native.get_bool(v) != 0
+}
+priv fn int_of(object: u64, name: std.ffi.CStr) -> i32 needs { Native } {
+    let v = new_value(TYPE_INT)
+    Native.get_property(object, name, mut v)
+    Native.get_int(v)
+}
+
+/// Starts GStreamer, once. What went wrong, if it can't.
+priv fn start_gstreamer() -> Option<str> needs { Native } {
+    let error: u64 = 0
+    if Native.is_initialized() != 0 || Native.init(0, 0, mut error) != 0 { return .None }
+    let (_, why) = take_error(error)
+    .Some(if why == "" { "it didn't start" } else { why })
+}
+
+/// Caps from their text; 0 for text that isn't any. To be given to `unref_mini`.
+priv fn caps_of(text: str) -> u64 needs { Native } { Native.new_caps(c_text(text)) }

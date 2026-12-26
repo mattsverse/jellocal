@@ -1,0 +1,505 @@
+/// Jellocal, in Blood: the window, the workers behind it, and what passes between them.
+namespace jellocal
+
+const WORKERS: u64 = 6
+const DOWNLOADS: u64 = 2
+
+/// One 120 Hz frame, while the benchmark drives.
+const FRAME_NS: i64 = 8_333_333
+
+/// Whether Blood UI can watch the wake pipe. On Windows it can't, and would send its message every turn,
+/// drawing without end; there a wake ends the window's wait, and the loop asks whether there was one.
+const WATCHES: bool = std.os.target_os() != 2
+/// Whether the system says when the window fills the screen.
+const SAYS_FULL_SCREEN: bool = std.os.target_os() == 1
+/// Whether it has textures to put a decoded frame in. Linux only has pictures to replace.
+const HAS_SLOTS: bool = std.os.target_os() != 0
+
+/// When updates are first looked for, and how often after.
+const FIRST_CHECK_NS: u64 = 5_000_000_000
+const CHECK_EVERY_NS: u64 = 21_600_000_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, WakeSys, jplayer.Native, Wake.Pipe, jsystem.Native, jsystem.SecretNative } {
+        // Jellyfin servers are often plain http on the LAN, which the client refuses unless told.
+        let net = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+        if (std.sys.Env.arg(0) ?? "") == "--formats" { return print_formats() }
+        provide { http.Client.Reactor(net) } { run_app() }
+    }
+}
+
+priv fn run_app() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.Client, ui.WindowHost, ui.MacUnsafeHost, WakeSys, jplayer.Native, Wake, jsystem.Native, jsystem.SecretNative } {
+    let wake_fd = jplayer.wake_fd()
+    let paths = jstore.Paths.from_env { name => std.sys.Env.var(name) }
+    let toast: Option<str> = .None
+    let store = jstore.Store.open(paths) catch { e => {
+        toast = .Some(if e.is_in_use() { "Jellocal is already open. Close this window and use that one: nothing done here will be kept." } else { "Couldn't open Jellocal's database (${e.message()}). Nothing will be kept after quitting." })
+        jstore.Store.in_memory() catch { _ => return 1 }
+    } }
+    let s = App { paths: paths.clone(), toast }
+    let _ = try std.sys.Fs.make_dir_all(paths.images_dir())
+    s.settings = store.settings()
+    s.utc_offset = WakeSys.utc_offset()
+    s.account.device_id = store.device_id() ?? "jellocal"
+    s.account.device_name = std.sys.Env.var("HOSTNAME") ?? "Desktop"
+    let known = false
+    s.downloads = try { let d = store.downloads(paths)?; known = store.is_on_disk(); move d } catch { _ => jstore.DownloadIndex {} }
+    s.keep_saved()
+    see_disk(mut s)
+    s.updater.repository = std.sys.Env.var("JELLOCAL_REPOSITORY") ?? ""
+    WakeSys.connect_wake()
+    let system = jsystem.System.open()
+    s.dark = jsystem.is_dark()
+    // To look at the other appearance without changing the system's.
+    if std.sys.Env.var("JELLOCAL_LOOK") is .Some(look) { s.dark = look != "light" }
+    reload_sessions(mut s, mut store)
+    resume_session(mut s, mut store)
+    // Without the real list of unfinished downloads, theirs would look like strays.
+    if known { s.clean_partials() }
+    s.bench = Bench.named(std.sys.Env.var("JELLOCAL_BENCH") ?? "")
+    let cancelled: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let fetches: std.sync.Channel<Fetch> = std.sync.Channel.unbounded<Fetch>()
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded<Ask>()
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded<Answer>()
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _i in 0..WORKERS {
+            let hand: std.tasks.Task<(), std.tasks.NoError> = fork { work(asks, answers) }
+            crew.push_linear(move hand)
+        }
+        for _i in 0..DOWNLOADS {
+            let hand: std.tasks.Task<(), std.tasks.NoError> = fork { fetch(fetches, answers, cancelled) }
+            crew.push_linear(move hand)
+        }
+        // GStreamer looks through its plugins first, for seconds the first time: not before the window opens.
+        s.formats_due = true
+        s.outbox.push(Job.Formats)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        let hdr = jplayer.HdrView.new()
+        let shown = Shown_ {}
+        let next_check = std.sys.Clock.now() + FIRST_CHECK_NS
+        loop {
+            hand_out(mut s, asks)
+            hand_out_downloads(mut s, fetches, cancelled)
+            s.now_ns = std.sys.Clock.now()
+            s.now_ms = jstore.now_secs().to_i64() * 1000
+            let on = r.next(mut s, { s, mut sh =>
+                sh.window(ui.app.MAIN, "Jellocal", 1100.0, 720.0)
+                sh.on_change { i => Msg.Resized { w: i.w, h: i.h, scale: i.scale, front: i.focused } }
+                if WATCHES { sh.fd(wake_fd, Msg.Woke) }
+                // A playing item's clock, its next line, and the controls' fading; frames wake the window
+                // themselves.
+                if s.playing is .Some(p) && (p.is_running() || (p.seeking_since is .Some(_))) { sh.every("player", std.time.millis(p.next_look_ms.to_i64()), Msg.Woke) }
+                // "Ends at" moves on with the clock while a page shows it.
+                if s.page() is .Detail(_) { sh.every("clock", std.time.seconds(60), Msg.Clock) }
+                if s.toast is .Some(_) { sh.every("toast", std.time.seconds(1), Msg.Clock) }
+                if system.next_repeat() is .Some(due) { sh.at("pad", due, Msg.Woke) }
+                if s.updater.is_enabled() { sh.at("updates", next_check, Msg.Clock) }
+                if s.bench.running() { sh.every("bench", std.time.Duration { ns: FRAME_NS }, Msg.Frame) }
+            }, { _id, s, mut v => draw(s, mut v) }, { mut s, move m, mut cmds =>
+                if m == Msg.Woke { jplayer.drain_wake() }
+                while answers.try_recv() is .Ok(a) { s.land(move a) }
+                take(mut s, move m, mut cmds)
+                if s.look(std.sys.Clock.now()) is .Some(line) { std.sys.Stdio.eprintln("bench: $line") }
+            })
+            if !on { break }
+            if !WATCHES {
+                // Before looking, so no wake falls in between.
+                WakeSys.wake_window(r.window_handle(ui.app.MAIN))
+                if jplayer.is_woken() { let _ = r.send(mut s, ui.app.MAIN, Msg.Woke) { mut s, move m, mut cmds =>
+                    jplayer.drain_wake()
+                    while answers.try_recv() is .Ok(a) { s.land(move a) }
+                    take(mut s, move m, mut cmds)
+                }; r.invalidate(ui.app.MAIN) }
+            }
+            s.now_ns = std.sys.Clock.now()
+            system.set_focused(s.in_front)
+            while system.poll() is .Some(e) { hear(mut s, mut r, e) }
+            if s.updater.is_enabled() && s.now_ns >= next_check { next_check = s.now_ns + CHECK_EVERY_NS; s.check_updates(false) }
+            keep(mut s, mut store)
+            use_desktop(mut s, mut r, mut system)
+            see_window(mut s, mut r)
+            show_pictures(mut s, mut r)
+            show_video(mut s, mut r, mut hdr)
+            tell_system(s, mut shown)
+            find_focus(mut s, mut r)
+        }
+        hdr.hide()
+        jsystem.clear_now_playing()
+        r.close()
+        leave(mut s, mut store, asks, answers)
+        // Nothing waits for the pictures and downloads under way: a download goes on at the next start.
+        std.sys.Process.exit(0)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(fetches)
+        Vec.drain_with(move crew) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    store.close()
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move fetches)
+    let _ = std.sync.Mutex.into_inner(move cancelled)
+    0
+}
+
+/// A message, and what follows from it at once.
+priv fn take(mut s: App, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, jplayer.Native } {
+    s.on(move m)
+    s.turn_player()
+    if s.turn_screen { s.turn_screen = false; cmds.fullscreen() }
+    s.time_toast()
+}
+
+/// What the system sent: its appearance, a media key, or a controller's button, which goes where the
+/// key it stands for would.
+priv fn hear(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, e: jsystem.Event) needs { std.sys.Fs, ui.WindowHost, jplayer.Native } {
+    match e {
+        .FolderPicked(dir) => { s.set_download_dir(.Some(dir.clone())); s.time_toast(); r.invalidate(ui.app.MAIN) }
+        .FolderCancelled => {}
+        .FolderFailed => { s.toast = .Some("Couldn't open the folder picker."); r.invalidate(ui.app.MAIN) }
+        .NotOpened(what) => { s.toast = .Some("Couldn't open $what"); r.invalidate(ui.app.MAIN) }
+        .Dark(on) => {
+            s.dark = on
+            r.invalidate(ui.app.MAIN)
+        }
+        .Media(k) => {
+            let m = match k { .Play => Msg.Resume, .Pause => Msg.Pause, .Toggle => Msg.Toggle, .Next => Msg.Next, .Previous => Msg.Previous }
+            let _ = r.send(mut s, ui.app.MAIN, move m) { mut s, move m, mut cmds => take(mut s, move m, mut cmds) }
+        }
+        .Pad(key) => {
+            let plain = ui.Mods {}
+            let shift = ui.Mods { shift: true }
+            let (k, mods) = match key {
+                .Up => (ui.KeyIn.Up, plain), .Down => (ui.KeyIn.Down, plain), .Left => (ui.KeyIn.Left, plain), .Right => (ui.KeyIn.Right, plain)
+                .Return => (ui.KeyIn.Enter, plain), .Escape => (ui.KeyIn.Escape, plain), .Space => (ui.KeyIn.Space, plain)
+                .Menu => (ui.KeyIn.F { n: 10 }, shift), .ShiftLeft => (ui.KeyIn.Left, shift), .ShiftRight => (ui.KeyIn.Right, shift)
+                .Search => (ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true })
+            }
+            type_key(mut s, mut r, k, mods)
+        }
+    }
+}
+
+/// Gives the window a key, as if typed.
+priv fn type_key(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, ui.WindowHost, jplayer.Native } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        lw.session.scene.input_with(mut s, ui.Input.Key { key, mods }, { s, mut v => draw(s, mut v) }, { mut s, move m, move cmds => s.typed.push(move m); cmds })
+        lw.session.invalidate()
+    }
+    let typed = std.mem.take(mut s.typed)
+    for m in move typed { let _ = r.send(mut s, ui.app.MAIN, move m) { mut s, move m, mut cmds => take(mut s, move m, mut cmds) } }
+}
+
+/// Does what only the desktop can.
+priv fn use_desktop(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, mut system: jsystem.System) needs { std.sys.Fs, ui.WindowHost, jsystem.Native } {
+    let asked = std.mem.take(mut s.desk)
+    if asked.is_empty() { return }
+    for d in asked {
+        match d {
+            .PickFolder => {
+                let from = s.paths.downloads_dir(s.settings)
+                // Its answer comes as an event.
+                if (try { system.pick_folder("Choose where downloads are stored", from)? }).is_err() { s.toast = .Some("Couldn't open the folder picker.") }
+            }
+            .PickedFolder(dir) => s.set_download_dir(dir)
+            .OpenFolder(dir) => {
+                let _ = try std.sys.Fs.make_dir_all(dir)
+                if (try { jsystem.open_folder(dir)? }).is_err() { s.toast = .Some("Couldn't open the folder.") }
+            }
+            .Browse(url) => {
+                if (try { jsystem.open_link(url)? }).is_err() { s.toast = .Some("Couldn't open $url") }
+            }
+            .Copy(text) => { let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(text) } }
+        }
+    }
+    s.time_toast()
+    r.invalidate(ui.app.MAIN)
+}
+
+/// Whether the window fills the screen, which it can go in and out of by itself; its theme; and the
+/// pointer, hidden with the player's controls.
+priv fn see_window(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { WakeSys, ui.WindowHost, ui.MacUnsafeHost } {
+    // The window's own buttons go with the page under them.
+    if s.window_dark != s.dark {
+        let there = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_theme(if s.dark { .Dark } else { .Light }) }
+        if there { s.window_dark = s.dark }
+    }
+    let was = s.pointer_hidden
+    let full = WakeSys.is_full_screen(r.window_handle(ui.app.MAIN)) != 0
+    if !SAYS_FULL_SCREEN {
+        // Only the window's size tells there. The display server is asked, so not on every turn.
+        full = s.full_screen
+        if s.measured_w != s.w || s.measured_h != s.h { s.measured_w = s.w; s.measured_h = s.h; let _ = r.with_window(ui.app.MAIN) { mut w => if w.window_display() is .Some(d) {
+            let at = std.simd.f32x4.to_array(d.frame)
+            full = s.w >= at[2] - 1.0 && s.h >= at[3] - 1.0
+        } } }
+    }
+    if full != s.full_screen { s.full_screen = full; r.invalidate(ui.app.MAIN) }
+    s.pointer_hidden = if s.playing is .Some(p) { !p.controls } else { false }
+    if s.pointer_hidden && !was { WakeSys.hide_pointer() }
+    if was && !s.pointer_hidden { WakeSys.show_pointer() }
+}
+
+/// Which downloads are there to play: looked at when a page opens, not for every draw.
+priv fn see_disk(mut s: App) needs { std.sys.Fs } {
+    if s.disk_seen == .Some((s.pages[s.pages.len() - 1].n, s.saved.len())) { return }
+    s.disk_seen = .Some((s.pages[s.pages.len() - 1].n, s.saved.len()))
+    s.on_disk.clear()
+    for i in 0..s.saved.len() {
+        if s.downloads.local_path(s.paths, jstore.record_key(s.downloads.items[i])) is .Some(_) { let _ = s.on_disk.insert(s.saved[i]) }
+    }
+}
+
+/// What the system was last told is playing.
+struct Shown_ { item: Option<Ref> = .None, playing: bool = false, speed: u16 = 100, duration: f64 = 0.0, at: f64 = 0.0, ns: u64 = 0 }
+
+/// Tells the system what's playing, for its own controls, when that isn't what it would work out by
+/// itself; and keeps the display on meanwhile.
+priv fn tell_system(s: App, mut was: Shown_) needs { jsystem.Native } {
+    let .Some(p) = s.playing else {
+        if was.item is .Some(_) { was.item = .None; jsystem.clear_now_playing(); jsystem.keep_awake(false) }
+        return
+    }
+    let running = p.is_running()
+    let expected = if was.playing { was.at + (s.now_ns - was.ns).to_f64() / 1.0e9 * jf.speed_factor(was.speed) } else { was.at }
+    let same = was.item == Option<Ref>.Some(p.item) && was.playing == running && was.speed == p.player_speed && was.duration == p.duration && (expected - p.time).abs() < 1.5
+    if same { return }
+    was = Shown_ { item: .Some(p.item), playing: running, speed: p.player_speed, duration: p.duration, at: p.time, ns: s.now_ns }
+    let item = s.items[p.item.at()]
+    jsystem.now_playing(item.display_title(), item.subtitle() ?? "", p.duration, p.time, running, jf.speed_factor(p.player_speed))
+    jsystem.keep_awake(running)
+}
+
+priv const KEYCHAIN: str = "jellocal"
+
+/// Where a server's token is kept: one entry per server, as the Rust app names them.
+pub fn service_of(server_id: str) -> str { "$KEYCHAIN:$server_id" }
+
+priv fn reload_sessions(mut s: App, mut store: jstore.Store) needs { std.sys.Fs } {
+    s.sessions = store.sessions() ?? []
+    s.server_names = store.server_names() ?? Map.new()
+}
+
+/// Puts the account last in use back in use, or the most recent one. Its token is in the database only
+/// where the system has no credential store.
+priv fn resume_session(mut s: App, mut store: jstore.Store) needs { std.sys.Fs, std.sys.Stdio } {
+    let active = store.active_server() ?? .None
+    let session: Option<jf.Session> = .None
+    for x in s.sessions { if session is .None || active == Option<str>.Some(x.server_id.clone()) { session = .Some(x.clone()) } }
+    let .Some(x) = session else { s.use_none(.None); return }
+    s.home = store.home_libraries(x)
+    // A worker asks for a token kept by the system: its store may have to be unlocked first.
+    if x.token_fallback is .Some(token) { s.use_account(x, token) } else { s.wait_for_token(x) }
+}
+
+/// Writes down what the state queued to be saved, and puts a new or switched account in use.
+priv fn keep(mut s: App, mut store: jstore.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if s.page() is .Folder(at) && !s.views.contains(at) && s.session is .Some(_) {
+        // How a library was left, read the first time it's opened.
+        let plain = jf.ListView {}
+        let left = (store.library_view(s.server_id(), s.items[at.at()].id) ?? .None) ?? jf.ListView {}
+        let changed = left != plain
+        s.views.insert(at, move left)
+        if changed { s.load_folder(at) }
+    }
+    let saves = std.mem.take(mut s.saves)
+    for save in move saves {
+        try {
+            match move save {
+                .Settings => store.save_settings(s.settings)?
+                .Hdr(on) => { s.settings.hdr_video = on; store.save_settings(s.settings)? }
+                .Session(x) => { store.save_session(x)?; reload_sessions(mut s, mut store) }
+                .CanDownload(can) => { store.set_can_download(s.server_id(), can)?; reload_sessions(mut s, mut store) }
+                .Drop(why) => {
+                    let gone = s.server_id()
+                    if gone.is_empty() { continue }
+                    forget_account(mut s, mut store, gone, false)
+                    if s.sessions.is_empty() { s.use_none(.Some(why)) } else { s.toast = .Some(why); resume_session(mut s, mut store) }
+                }
+                .View(at) => store.save_library_view(s.server_id(), s.items[at.at()].id, s.view_of(at))?
+                .Home => if s.session is .Some(x) && s.home is .Some(h) { let _ = store.update_home_libraries(x) { move _was => h.clone() }? }
+                .Download(rec) => store.put_download(rec)?
+                .Finished(rec) => store.finish_download(rec)?
+                .Pending(p) => store.put_pending(p)?
+                .DropPending(key) => store.delete_pending(key)?
+                .Remove(key) => s.downloads.remove(s.paths, mut store, key)?
+                .Active(id) => { store.set_active(id)?; resume_session(mut s, mut store); reload_sessions(mut s, mut store) }
+                .Forget(id) => {
+                    let active = id == s.server_id()
+                    forget_account(mut s, mut store, id, true)
+                    if active { if s.sessions.is_empty() { s.use_none(.None) } else { resume_session(mut s, mut store) } }
+                }
+            }
+        } catch { e => s.toast = .Some("Couldn't save that: ${e.message()}") }
+    }
+    if std.mem.take(mut s.unlocked) is .Some(a) { s.use_account(a.0, a.1) }
+    if std.mem.take(mut s.arrived) is .Some(a) {
+        let session = a.0.clone()
+        try { store.save_session(session)? } catch { e => s.toast = .Some("Signed in, but the sign-in couldn't be saved: ${e.message()}") }
+        reload_sessions(mut s, mut store)
+        s.home = store.home_libraries(session)
+        s.use_account(session, a.1)
+        // The token goes in the system's credential store; the database only where there's none.
+        s.outbox.push(Job.KeepToken { session, token: a.1.clone() })
+    }
+}
+
+/// Forgets the account on server `id`, here first: one left behind would keep coming back, while a
+/// token is overwritten by the next sign-in. `tell` signs it out on the server too, with its own token.
+priv fn forget_account(mut s: App, mut store: jstore.Store, id: str, tell: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for x in s.sessions {
+        if x.server_id != id { continue }
+        if (try { store.forget_session(id)? }) is .Err(e) { s.toast = .Some("Couldn't sign out: ${e.message()}"); return }
+        // One kept in the database has nothing in the credential store: what's there may be a saved account's.
+        let .Some(token) = x.token_fallback else { s.outbox.push(Job.DropToken { session: x.clone(), tell }); continue }
+        if tell { s.outbox.push(Job.LogOut { account: jnet.Account { base: x.server_url.clone(), user: x.user_id.clone(), token: token.clone(), ..s.account.clone() } }) }
+    }
+    reload_sessions(mut s, mut store)
+}
+
+/// Queues what the state asked for.
+priv fn hand_out(mut s: App, asks: std.sync.Channel<Ask>) {
+    let jobs = std.mem.take(mut s.outbox)
+    for job in move jobs { let _ = asks.try_send(Ask { account: s.account.clone(), generation: s.generation, job: move job }) }
+}
+
+/// How long quitting waits for the server and the secret store to hear the last of it.
+const LAST_WORDS_NS: u64 = 3_000_000_000
+
+/// Closes what's playing as the app quits, saves where it got to, and sees that what mustn't be lost is
+/// done: the server told, a token kept or dropped, downloads moved.
+priv fn leave(mut s: App, mut store: jstore.Store, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, jplayer.Native } {
+    let queued: Vec<Ask> = []
+    let _ = asks.drain(mut queued)
+    s.stop()
+    keep(mut s, mut store)
+    let jobs = std.mem.take(mut s.outbox)
+    for job in move jobs { queued.push(Ask { account: s.account.clone(), generation: s.generation, job: move job }) }
+    let left: u64 = 0
+    for ask in move queued {
+        // `moving` says when a move is over.
+        let counted = !(ask.job is .MoveDownloads { .. })
+        if ask.job.must_be_done() && asks.try_send(move ask).is_ok() && counted { left += 1 }
+    }
+    let until = std.sys.Clock.now() + LAST_WORDS_NS
+    while left > 0 || (s.moving is .Some(_)) {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let answer = answers.recv_timeout(until - now) catch { _ => return }
+        if answer.done is .Stopped | .Synced(_) | .TokenKept { .. } | .TokenDropped(_) { left = if left > 0 { left - 1 } else { 0 } }
+        s.land(move answer)
+        keep(mut s, mut store)
+    }
+}
+
+/// Queues downloads, and tells their workers which to stop.
+priv fn hand_out_downloads(mut s: App, to: std.sync.Channel<Fetch>, cancelled: std.sync.Mutex<Vec<str>>) {
+    let stop = std.mem.take(mut s.cancels)
+    for id in stop { cancelled.with { mut list => list.push(id.clone()) } }
+    if s.formats_due { return }
+    let start = std.mem.take(mut s.fetches)
+    for request in move start {
+        request.formats = s.formats.clone()
+        let _ = to.try_send(Fetch { account: s.account.clone(), request: move request })
+    }
+}
+
+pub fn installed_formats() -> jf.Formats needs { jplayer.Native } {
+    let f = jplayer.installed()
+    jf.Formats { containers: f.containers.clone(), video: f.video.clone(), audio: f.audio.clone(), eight_bit_only: f.eight_bit_only.clone(), hls: f.hls }
+}
+
+/// What this build's GStreamer plays, for `--formats`, as the Rust app prints it.
+priv fn print_formats() -> u8 needs { jplayer.Native, std.sys.Stdio } {
+    let f = installed_formats()
+    let out = "containers: ${std.text.join(f.containers, " ")}\nvideo: ${std.text.join(f.video, " ")}\naudio: ${std.text.join(f.audio, " ")}\nstreaming: ${if f.hls { "hls" } else { "" }}\n"
+    if (try { std.sys.Stdio.write_out(std.bytes.of_str(out))? }).is_err() { return 1 }
+    0
+}
+
+/// Everything playback does after a message or a wake.
+fn App.turn_player(mut s: App) needs { std.sys.Fs, jplayer.Native } {
+    if std.mem.take(mut s.driving) is .Some(m) { s.drive(m) }
+    if (s.play is .Some(_)) && !s.formats_due { s.begin() }
+    if std.mem.take(mut s.stream) is .Some(r) { s.stream_ready(move r) }
+    if std.mem.take(mut s.reopened) is .Some(got) { s.seek_ready(move got) }
+    if std.mem.take(mut s.ass_ready) is .Some(a) {
+        if std.mem.take(mut s.playing) is .Some(p) { p.ass = jplayer.Ass.open(a.0, a.1); s.playing = .Some(move p) }
+    }
+    let _ = s.watch()
+    see_disk(mut s)
+}
+
+/// Has the window sample the decoder's own picture. False when it isn't one that can be.
+priv fn bind_in_place(mut w: ui.Window, slot: ui.ExternalSlot, player: jplayer.Player) -> bool needs { ui.WindowHost, ui.MacUnsafeHost, jplayer.Native } {
+    let .Some(held) = player.hold_frame() else { return false }
+    let bound = w.bind_external(slot, .PixelBuffer, held.object, false)
+    held.release()
+    bound
+}
+
+/// Shows the player's newest frame. HDR at full brightness goes in a view of the system's, under this
+/// window's drawing. Otherwise the Mac samples the decoder's picture where it is, and elsewhere its
+/// pixels are copied up.
+priv fn show_video(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, mut hdr: jplayer.HdrView) needs { WakeSys, ui.WindowHost, ui.MacUnsafeHost, jplayer.Native } {
+    let host = r.window_handle(ui.app.MAIN)
+    // Asked again now and then: the window can be taken to another display.
+    s.hdr = s.settings.hdr_video && jplayer.display_is_hdr(host)
+    let .Some(p) = s.playing else {
+        hdr.hide()
+        s.beneath = false
+        s.bound_frame = .None
+        for id in [s.video_image, s.subtitle_image] { if !id.is_none() && !id.is_external() { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(id) } } }
+        s.video_image = ui.ImageId.none()
+        s.subtitle_image = ui.ImageId.none()
+        return
+    }
+    let (x, y, w, h) = s.picture_area(p.aspect)
+    let beneath = hdr.show(host, p.player, jplayer.Area { x: x.to_f64(), y: y.to_f64(), width: w.to_f64(), height: h.to_f64() })
+    if beneath != s.beneath { s.beneath = beneath; r.invalidate(ui.app.MAIN) }
+    let fresh = p.frame != s.bound_frame
+    if !fresh && (p.ass is .None) { return }
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        if fresh && !beneath {
+            let slot = ui.ExternalSlot { raw: VIDEO_SLOT }
+            let bound = false
+            if std.os.target() is .MacOs { bound = bind_in_place(mut w, slot, p.player) }
+            if bound { s.video_image = ui.ImageId.external(slot) }
+            else if p.player.copy_frame(mut s.frame_bytes) is .Some(f) {
+                if HAS_SLOTS {
+                    if w.upload_external(slot, s.frame_bytes, f.width.to_u64(), f.height.to_u64(), .Bgra8) { s.video_image = ui.ImageId.external(slot) }
+                } else {
+                    // Linux has no such slots, and pictures are RGBA.
+                    WakeSys.swap_red_blue(mut s.frame_bytes)
+                    s.video_image = w.replace_image(s.video_image, s.frame_bytes, f.width.to_u64(), f.height.to_u64())
+                }
+            }
+        }
+        if fresh && p.ass is .Some(a) && a.width > 0 {
+            let slot = ui.ExternalSlot { raw: SUBTITLE_SLOT }
+            if !HAS_SLOTS { s.subtitle_image = w.replace_image(s.subtitle_image, a.pixels, a.width.to_u64(), a.height.to_u64()) }
+            else if w.upload_external(slot, a.pixels, a.width.to_u64(), a.height.to_u64(), .Rgba8) { s.subtitle_image = ui.ImageId.external(slot) }
+        }
+    }
+    s.bound_frame = p.frame
+}
+
+/// Moves decoded pictures to the GPU, and takes off those no page has shown for longest.
+priv fn show_pictures(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let gone = s.want_pictures()
+    let ready = std.mem.take(mut s.uploads)
+    if gone.is_empty() && ready.is_empty() { return }
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        for id in gone { w.release_image(id) }
+        for u in ready {
+            let image = w.upload_image(u.pixels.rgba, u.pixels.w.to_u64(), u.pixels.h.to_u64())
+            let bytes = u.pixels.rgba.len()
+            s.pictures.insert(u.key.clone(), Picture { image, state: PictureState.Shown, bytes, used: s.turn })
+            s.picture_bytes += bytes
+        }
+    }
+    r.invalidate(ui.app.MAIN)
+}

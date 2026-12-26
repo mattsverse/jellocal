@@ -12,6 +12,8 @@ categories = ["multimedia::video", "gui"]
 [features]
 # Rune's headless CLI (--snap, --script, --tree) in release builds; debug builds always have it.
 tooling = ["rune/tooling"]
+# Drives the app through the scenes bench/run.py measures (src/bench.rs). Never in a release.
+bench = []
 
 [dependencies]
 # `native-file-dialog`: the folder picker for where downloads go.

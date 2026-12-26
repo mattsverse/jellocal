@@ -1,0 +1,36 @@
+namespace jf
+
+priv fn folder_page(id: str) -> Page { .Folder(Item { id: id.clone() }) }
+
+test "the stack goes back and home" {
+    let nav = Nav.new(.Home)
+    // Nothing before the first page.
+    assert !nav.back()
+    nav.push(folder_page("a"))
+    nav.push(.Downloads)
+    assert nav.len() == 3 && nav.back()
+    assert nav.page() == folder_page("a")
+    nav.push(.Settings)
+    nav.home()
+    assert nav.len() == 1 && nav.page() == Page.Home
+}
+
+test "each page keeps its own focus and scroll" {
+    let nav = Nav.new(.Home)
+    let window = WindowSize { width: 800.0, height: 600.0 }
+    nav.note_focus("card/a", true)
+    nav.note_scroll(300.0, window)
+    nav.push(folder_page("a"))
+    // A new page starts at the top.
+    assert nav.place() == PagePlace {}
+    nav.note_focus("card/b", true)
+    // An unkeyed control isn't noted.
+    nav.note_focus("#3", true)
+    assert nav.place().focus == Option<str>.Some("card/b")
+    assert nav.back()
+    assert nav.place() == PagePlace { focus: .Some("card/a"), focus_in_page: true, scroll: 300.0, window }
+}
+
+test "page keys name the page" {
+    assert Page.Home.key() == "page/home" && folder_page("x").key() == "page/folder/x"
+}

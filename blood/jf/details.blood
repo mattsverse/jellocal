@@ -1,0 +1,218 @@
+/// What an item's page says about it, worked out from the item (and its download): the line of
+/// facts under the title, the credits, its file, and where the user is in it. The view only lays
+/// these out. Where a function takes a `record`, it's the download the item plays from, if any.
+namespace jf
+
+/// "1h 52m", "45m": how long it runs, as a page heading says it. A track keeps its clock time
+/// ("3:41").
+pub fn Item.runtime_label(i: Item) -> Option<str> {
+    let .Some(secs) = i.runtime_seconds() else { return .None }
+    .Some(if i.is_audio() { format_time(secs) } else { format_duration(secs) })
+}
+
+/// "1h 52m", "45m", "1m": a stretch of time to the minute (at least one).
+pub fn format_duration(secs: f64) -> str {
+    let minutes = (secs / 60.0).round().max(1.0).to_u64()
+    let (h, m) = (minutes / 60, minutes % 60)
+    if h == 0 { "${m}m" } else if m == 0 { "${h}h" } else { "${h}h ${m}m" }
+}
+
+/// Where the user is in an item, on its page.
+@derive(Eq)
+pub struct Progress {
+    /// "Watched", "1h 7m left", "3 unwatched".
+    pub label: str = ""
+    /// How far in, from 0 to 1, for a bar, when it's partly watched.
+    pub fraction: Option<f64> = .None
+}
+
+/// The position to resume `item` from, as playing it starts: its download's (kept up to date
+/// offline) when it has one, else the server's. A download watched to the end here starts over,
+/// unless the server has heard of it being played since (on another device): as when syncing,
+/// whichever changed last wins.
+pub fn resume_position(item: Item, record: Option<view DownloadRecord>) -> Option<f64> {
+    if record is .Some(r) {
+        if r.position > 0.0 { return .Some(r.position) }
+        if r.played && last_played(item) <= r.position_at { return .None }
+    }
+    item.resume_seconds()
+}
+
+/// When the server says it was last played, in Unix seconds; 0 when it doesn't.
+priv fn last_played(item: Item) -> u64 {
+    if item.user_data is .Some(u) && u.last_played_date is .Some(date) { return parse_rfc3339(date) ?? 0 }
+    0
+}
+
+/// The downloads left partway (those playing would resume, see `resume_position`), the most
+/// recently watched first, as many as `limit`: "Continue watching" while offline.
+pub fn in_progress(records: [DownloadRecord], limit: u64) -> Vec<view DownloadRecord> {
+    let started: Vec<view DownloadRecord> = []
+    for i in 0..records.len() {
+        let r: view DownloadRecord = records[i]
+        if !r.item.is_audio() && resume_position(r.item, .Some(r)) is .Some(_) { started.push(r) }
+    }
+    started.sort_by { a, b => b.position_at.cmp(a.position_at) }
+    started.truncate(limit)
+    started
+}
+
+/// What the page says of where the user is: what's left, or that it's done. `.None` when it hasn't
+/// been started.
+pub fn progress(item: Item, record: Option<view DownloadRecord>) -> Option<Progress> {
+    if !item.is_playable() {
+        // A series or season counts what's left; a fully watched one says so.
+        let .Some(user) = item.user_data else { return .None }
+        if user.played { return .Some(Progress { label: "Watched" }) }
+        let left = user.unplayed_item_count ?? 0
+        if left > 0 && item.kind is "Series" | "Season" { return .Some(Progress { label: "$left unwatched" }) }
+        return .None
+    }
+    if resume_position(item, record) is .Some(at) {
+        if item.runtime_seconds() is .Some(total) {
+            return .Some(Progress {
+                label: "${format_duration((total - at).max(0.0))} left"
+                fraction: .Some((at / total).clamp(0.0, 1.0))
+            })
+        }
+        return .Some(Progress { label: "Stopped at ${format_time(at)}" })
+    }
+    let done = item.played() || (record is .Some(r) && r.played)
+    if !done { return .None }
+    .Some(Progress { label: if item.is_audio() { "Played" } else { "Watched" } })
+}
+
+/// When it would finish if played now (from where it was left), in milliseconds since the Unix
+/// epoch, for a film or an episode. `now` is the wall clock, in the same.
+pub fn end_time(item: Item, record: Option<view DownloadRecord>, now: i64) -> Option<i64> {
+    if !item.is_playable() || item.is_audio() { return .None }
+    let .Some(total) = item.runtime_seconds() else { return .None }
+    let left = (total - (resume_position(item, record) ?? 0.0)).max(0.0)
+    .Some(now + (left * 1000.0).to_i64())
+}
+
+/// "Ends at 21:47": `end_time` on the clock of a place `utc_offset` seconds ahead of UTC.
+pub fn ends_at(item: Item, record: Option<view DownloadRecord>, now: i64, utc_offset: i64) -> Option<str> {
+    let .Some(end) = end_time(item, record, now) else { return .None }
+    .Some("Ends at ${format_clock(end, utc_offset)}")
+}
+
+/// "21:47", on a 24-hour clock: the time at `ms` since the Unix epoch, `utc_offset` seconds ahead
+/// of UTC.
+pub fn format_clock(ms: i64, utc_offset: i64) -> str {
+    let day = SECS_PER_DAY.to_i64() * 1000
+    let of_day = ((ms + utc_offset * 1000) % day + day) % day
+    let minutes = of_day.to_u64() / 60_000
+    "${two_digits(minutes / 60)}:${two_digits(minutes % 60)}"
+}
+
+/// The line under the title: the years, how long it runs, when it would end, and its ratings from
+/// the community and critics. (The age rating is drawn apart, as a badge.)
+pub fn facts_line(item: Item, record: Option<view DownloadRecord>, now: i64, utc_offset: i64) -> Vec<str> {
+    let facts: Vec<str> = []
+    if item.years() is .Some(years) { facts.push(years) }
+    if item.runtime_label() is .Some(runtime) { facts.push(runtime) }
+    if ends_at(item, record, now, utc_offset) is .Some(end) { facts.push(end) }
+    // Rounded as the 32-bit number the Rust app keeps, so both show the same digit.
+    if item.community_rating is .Some(r) && r > 0.0 { facts.push("★ ${std.text.fmt_f32_fixed_ties_even(r.to_f32(), 1)}") }
+    // A critics' score of 0% is a score; only a missing one is left out.
+    if item.critic_rating is .Some(r) { facts.push("${std.text.fmt_f32_fixed_ties_even(r.to_f32(), 0)}% critics") }
+    facts
+}
+
+/// A row on an item's page: "Director", "Michael Mann". An empty heading goes on with the one
+/// above.
+@derive(Eq, Show)
+pub struct Fact { pub heading: str = "", pub value: str = "" }
+
+priv fn push_names(mut rows: Vec<Fact>, one: str, many: str, names: Vec<str>) {
+    if names.is_empty() { return }
+    rows.push(Fact { heading: if names.len() == 1 { one.clone() } else { many.clone() }, value: std.text.join(names, ", ") })
+}
+
+/// The credits beside the overview: genres, directors, writers, studios.
+pub fn credits(item: Item) -> Vec<Fact> {
+    let rows: Vec<Fact> = []
+    push_names(mut rows, "Genre", "Genres", item.genres)
+    push_names(mut rows, "Director", "Directors", item.credited("Director"))
+    push_names(mut rows, "Writer", "Writers", item.credited("Writer"))
+    let studios: Vec<str> = [s.name.clone() for s in item.studios]
+    push_names(mut rows, "Studio", "Studios", studios)
+    rows
+}
+
+/// What its file holds: the file, the video, each audio track. For a download, the downloaded file,
+/// which may be a conversion; otherwise the server's first source (the one that plays).
+pub fn file_info(item: Item, record: Option<view DownloadRecord>) -> Vec<Fact> {
+    let rows: Vec<Fact> = []
+    let file: Vec<str> = []
+    if record is .Some(r) {
+        if std.path.extension_view(r.file) is .Some(ext) { file.push(ext.upper()) }
+        file.push(format_bytes(r.size))
+        rows.push(Fact { heading: "File", value: std.text.join(file, " · ") })
+        // Music keeps its own file whatever the quality (a cap is for video).
+        if r.quality != Quality.Original && !item.is_audio() { rows.push(Fact { heading: "Quality", value: "Converted to ${r.quality.label()}" }) }
+        if r.item.media_sources.get_view(0) is .Some(source) { push_streams(mut rows, source) }
+        return rows
+    }
+    let .Some(source) = item.media_sources.get_view(0) else { return rows }
+    if container_name(source) is .Some(name) { file.push(name) }
+    if source.size is .Some(size) { file.push(format_bytes(size)) }
+    if !file.is_empty() { rows.push(Fact { heading: "File", value: std.text.join(file, " · ") }) }
+    push_streams(mut rows, source)
+    rows
+}
+
+/// "MKV": the first container a source names (it may list several).
+priv fn container_name(source: Source) -> Option<str> {
+    let first = (source.container ?? "").split(",")[0].clone()
+    if first.is_empty() { .None } else { .Some(first.upper()) }
+}
+
+/// A source's video, then its audio tracks under one heading.
+priv fn push_streams(mut rows: Vec<Fact>, source: Source) {
+    if source.video_stream() is .Some(video) { rows.push(Fact { heading: "Video", value: video_label(video) }) }
+    let tracks = source.audio_tracks()
+    for i in 0..tracks.len() {
+        let heading = if tracks.len() == 1 { "Audio" } else if i == 0 { "Audio tracks" } else { "" }
+        rows.push(Fact { heading, value: tracks[i].label.clone() })
+    }
+}
+
+/// "1080p · HEVC · HDR10 · 1920×1080".
+priv fn video_label(v: Stream) -> str {
+    let parts: Vec<str> = []
+    if v.width is .Some(w) && v.height is .Some(h) { parts.push(resolution_name(w, h)) }
+    if v.codec is .Some(codec) && !codec.is_empty() { parts.push(video_codec_name(codec)) }
+    if v.video_range_type is .Some(r) && !r.is_empty() && !r.eq_ignore_ascii_case("SDR") && r != "Unknown" { parts.push(range_name(r)) }
+    if v.width is .Some(w) && v.height is .Some(h) { parts.push("$w×$h") }
+    std.text.join(parts, " · ")
+}
+
+/// The usual name for a picture size. Widescreen films are short for their width (1920×800 is
+/// still 1080p), so either side can decide.
+priv fn resolution_name(width: u32, height: u32) -> str {
+    if width >= 3200 || height >= 2000 { return "4K" }
+    if width >= 2400 || height >= 1400 { return "1440p" }
+    if width >= 1800 || height >= 1000 { return "1080p" }
+    if width >= 1200 || height >= 700 { return "720p" }
+    "SD"
+}
+
+priv fn video_codec_name(codec: str) -> str {
+    match codec.ascii_lower_str() {
+        "h264" | "avc" => "H.264"
+        "hevc" | "h265" => "HEVC"
+        "mpeg2video" => "MPEG-2"
+        "mpeg4" => "MPEG-4"
+        _ => codec.upper()
+    }
+}
+
+priv fn range_name(range: str) -> str {
+    match range {
+        "DOVI" | "DOVIWithHDR10" | "DOVIWithHLG" | "DOVIWithSDR" => "Dolby Vision"
+        "HDR10Plus" => "HDR10+"
+        _ => range.clone()
+    }
+}

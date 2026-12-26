@@ -1,0 +1,156 @@
+/// Chapters and skippable segments: which chapter a time falls in, where the previous and next
+/// chapter keys go, which intro, recap or credits the player is inside, and what to do there.
+namespace jf
+
+/// Further into a chapter than this, "previous chapter" goes back to its start; closer, to the
+/// chapter before (as a CD player's back button does).
+const RESTART_AFTER: f64 = 3.0
+/// A segment with less than this left isn't worth offering to skip (and an auto-skip that lands
+/// just short of its end mustn't fire again).
+const SEGMENT_TAIL: f64 = 1.0
+
+/// An item's chapters and media segments, as the server has them; `.None` where asking failed.
+@derive(Eq)
+pub struct Markers {
+    pub chapters: Option<Vec<ChapterInfo>> = .None
+    pub segments: Option<Vec<Segment>> = .None
+}
+
+/// A chapter as the player shows it.
+@derive(Eq)
+pub struct Chapter { pub start: f64 = 0.0, pub title: str = "" }
+
+/// `info` in time order, named ("Chapter 3" when the server gives no name), leaving out any that
+/// start past `duration`.
+pub fn chapters(info: [ChapterInfo], duration: Option<f64>) -> Vec<Chapter> {
+    let list: Vec<Chapter> = []
+    for i in 0..info.len() {
+        let start = info[i].start_seconds()
+        if duration is .Some(d) && !(start < d) { continue }
+        let title = "Chapter ${i + 1}"
+        if info[i].name is .Some(name) && !is_blank(name) { title = name.clone() }
+        list.push(Chapter { start, title })
+    }
+    list.sort_by { a, b => number_order(a.start, b.start) }
+    list
+}
+
+/// The chapter `time` is in: the last one starting at or before it.
+pub fn current_chapter(chapters: [Chapter], time: f64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..chapters.len() {
+        if chapters[i].start <= time { found = .Some(i) }
+    }
+    found
+}
+
+/// Where "previous chapter" goes from `time`: this chapter's start, or the one before's when `time`
+/// is close to it. `.None` when there are no chapters.
+pub fn previous_chapter_start(chapters: [Chapter], time: f64) -> Option<f64> {
+    if chapters.is_empty() { return .None }
+    let to = 0.0f64
+    for c in chapters {
+        if c.start + RESTART_AFTER <= time { to = c.start }
+    }
+    .Some(to)
+}
+
+/// Where "next chapter" goes from `time`, if there's a chapter after it.
+pub fn next_chapter_start(chapters: [Chapter], time: f64) -> Option<f64> {
+    for c in chapters {
+        // A little slack: after a seek to a chapter's start, the player may report a hair before it.
+        if c.start > time + 0.5 { return .Some(c.start) }
+    }
+    .None
+}
+
+/// Every action, in the order Settings lists them.
+pub const SEGMENT_ACTIONS: [SegmentAction; 3] = [SegmentAction.ShowButton, SegmentAction.Skip, SegmentAction.Nothing]
+
+pub fn SegmentAction.label(a: SegmentAction) -> str {
+    match a {
+        .ShowButton => "Offer to skip"
+        .Skip => "Auto-skip"
+        .Nothing => "Play through"
+    }
+}
+
+/// The segment kinds the player acts on, in the order Settings lists them.
+pub const SKIPPABLE: [SegmentKind; 5] = [
+    SegmentKind.Intro, SegmentKind.Recap, SegmentKind.Outro, SegmentKind.Preview, SegmentKind.Commercial,
+]
+
+/// What to do at `kind`, as chosen in Settings. A kind this client doesn't know is played.
+pub fn SkipSettings.action(s: SkipSettings, kind: SegmentKind) -> SegmentAction {
+    match kind {
+        .Intro => s.intro
+        .Recap => s.recap
+        .Outro => s.outro
+        .Preview => s.preview
+        .Commercial => s.commercial
+        .Unknown => .Nothing
+    }
+}
+
+pub fn SkipSettings.choose(mut s: SkipSettings, kind: SegmentKind, action: SegmentAction) {
+    match kind {
+        .Intro => { s.intro = action }
+        .Recap => { s.recap = action }
+        .Outro => { s.outro = action }
+        .Preview => { s.preview = action }
+        .Commercial => { s.commercial = action }
+        .Unknown => {}
+    }
+}
+
+/// What the skip button says for a kind of segment.
+pub fn SegmentKind.skip_label(k: SegmentKind) -> str {
+    match k {
+        .Intro => "Skip intro"
+        .Recap => "Skip recap"
+        .Outro => "Skip credits"
+        .Preview => "Skip preview"
+        .Commercial => "Skip commercial"
+        .Unknown => "Skip"
+    }
+}
+
+/// A kind of segment as Settings names it.
+pub fn SegmentKind.label(k: SegmentKind) -> str {
+    match k {
+        .Intro => "Intros"
+        .Recap => "Recaps"
+        .Outro => "Credits"
+        .Preview => "Previews"
+        .Commercial => "Commercials"
+        .Unknown => "Other"
+    }
+}
+
+/// The first segment (by index) `time` is inside whose kind is set to `action`, with more than a
+/// moment left, leaving out those in `done`. Segments may overlap, so each kind's setting is looked
+/// at on its own: a recap that's played doesn't hide the intro inside it.
+priv fn segment_inside(segments: [Segment], settings: SkipSettings, action: SegmentAction, time: f64, done: [u64]) -> Option<u64> {
+    for i in 0..segments.len() {
+        let s: view Segment = segments[i]
+        let within = s.start_seconds() <= time && time < s.end_seconds() - SEGMENT_TAIL
+        if within && settings.action(s.segment_kind()) == action && !done.any({ d => d == i }) { return .Some(i) }
+    }
+    .None
+}
+
+/// The segment (by index) to offer a skip button for at `time`.
+pub fn skip_button(segments: [Segment], settings: SkipSettings, time: f64) -> Option<u64> {
+    segment_inside(segments, settings, .ShowButton, time, [])
+}
+
+/// A segment to skip by itself: its index, and where to jump to.
+@derive(Copy, Eq, Show)
+pub struct AutoSkip { pub index: u64, pub to: f64 }
+
+/// The segment to skip by itself at `time`. Each is skipped once (`done` holds the indices of those
+/// already skipped), so going back into one plays it.
+pub fn auto_skip(segments: [Segment], settings: SkipSettings, time: f64, done: [u64]) -> Option<AutoSkip> {
+    let .Some(index) = segment_inside(segments, settings, .Skip, time, done) else { return .None }
+    .Some(AutoSkip { index, to: segments[index].end_seconds() })
+}

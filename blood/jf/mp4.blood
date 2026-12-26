@@ -1,0 +1,85 @@
+/// A fix-up for HEVC in MP4: Apple's players only decode HEVC whose sample entry is `hvc1`
+/// (parameter sets in the `hvcC` box). A stream Jellyfin copies out of a Matroska file lands as
+/// `hev1`, which `AVFoundation` opens but shows no picture for. Renaming the entry is what
+/// `ffmpeg -tag:v hvc1` does; the parameter sets are in the `hvcC` box either way.
+namespace jf
+
+/// The biggest `moov` read into memory (a long film's sample tables run to a few MB).
+const MAX_MOOV: u64 = 64 * 1024 * 1024
+/// What to write over each place `hev1_tags` finds.
+pub const HVC1: [u8; 4] = b"hvc1"
+
+/// Where in a file of `len` bytes the type of each `hev1` sample entry is: writing `HVC1` at each
+/// fixes it. Empty for anything that isn't an MP4 with `hev1` HEVC. `read` gives `count` bytes of
+/// the file from `at`, always within `len`; if it gives fewer, the file is left alone.
+pub fn hev1_tags(len: u64, read: (u64, u64) -> Vec<u8> fails E) -> Vec<u64> fails E {
+    let at: u64 = 0
+    while len - at >= 8 {
+        let header = read(at, std.num.min(16, len - at))?
+        let .Some(size) = box_size(header, 0, len - at) else { return [] }
+        if is_box(header, 0, b"moov") {
+            let moov_len = std.num.min(size, len - at)
+            if moov_len > MAX_MOOV { return [] }
+            let moov = read(at, moov_len)?
+            if moov.len() < moov_len { return [] }
+            return [at + offset for offset in hev1_entries(moov)]
+        }
+        // A box said to run past the end is the last.
+        if size > len - at { return [] }
+        at += size
+    }
+    []
+}
+
+/// The size of the box whose header is at `at` in `data`, header and all, when `rest` bytes are left
+/// from there; `.None` when it can't be read.
+priv fn box_size(data: [u8], at: u64, rest: u64) -> Option<u64> {
+    if data.len() - at < 8 { return .None }
+    let size = std.bytes.load_u32_be(data, at).to_u64()
+    // 1: the size is in the 8 bytes after the type. 0: the box runs to the end.
+    if size == 1 {
+        if data.len() - at < 16 { return .None }
+        size = std.bytes.load_u64_be(data, at + 8)
+    } else if size == 0 {
+        size = rest
+    }
+    if size < 8 { .None } else { .Some(size) }
+}
+
+/// Whether the box at `at` is a `kind`.
+priv fn is_box(data: [u8], at: u64, kind: [u8]) -> bool { data[at + 4..at + 8].eq(kind) }
+
+/// Whether the box at `at` holds boxes: those on the path down to the sample descriptions.
+priv fn is_container(data: [u8], at: u64) -> bool {
+    is_box(data, at, b"moov") || is_box(data, at, b"trak") || is_box(data, at, b"mdia") || is_box(data, at, b"minf") || is_box(data, at, b"stbl")
+}
+
+/// A run of boxes still to look through.
+@derive(Copy)
+priv struct BoxRun { pub at: u64, pub end: u64, pub entries: bool }
+
+/// The offsets within `data`, a whole `moov` box, of the type of each `hev1` sample entry, walking
+/// `moov/trak/mdia/minf/stbl/stsd`. A run of boxes is left at the first that can't be read. The runs
+/// wait in a list rather than on the call stack, so a file nested absurdly deep can't exhaust it.
+priv fn hev1_entries(data: [u8]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let runs: Vec<BoxRun> = [BoxRun { at: 0, end: 1, entries: false }]
+    while runs.try_pop() is .Some(run) {
+        if run.at >= run.end || run.at >= data.len() { continue }
+        let left = data.len() - run.at
+        let .Some(size) = box_size(data, run.at, left) else { continue }
+        if size > left { continue }
+        let end = run.at + size
+        runs.push(BoxRun { at: end, end: run.end, entries: run.entries })
+        let body = run.at + (if std.bytes.load_u32_be(data, run.at) == 1 { 16u64 } else { 8u64 })
+        if run.entries {
+            if is_box(data, run.at, b"hev1") { found.push(run.at + 4) }
+        } else if is_container(data, run.at) {
+            runs.push(BoxRun { at: body, end, entries: false })
+        } else if is_box(data, run.at, b"stsd") {
+            // A full box: version and flags, then the entry count, then the entries.
+            runs.push(BoxRun { at: body + 8, end, entries: true })
+        }
+    }
+    found
+}

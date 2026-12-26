@@ -1,0 +1,71 @@
+/// Release versions, as Jellocal tags them: `v` and a stable `major.minor.patch`, or a nightly build
+/// of the next one, `major.minor.patch-nightly.N`.
+namespace jupdate
+
+/// What a nightly build's version adds to the release it leads up to.
+priv const NIGHTLY: str = "-nightly."
+
+/// A `major.minor.patch` version, or a nightly build leading up to it, ordered as semver orders them:
+/// nightlies by their number, and all of them before the release itself.
+@derive(Copy, Eq)
+pub struct Version {
+    pub major: u64 = 0
+    pub minor: u64 = 0
+    pub patch: u64 = 0
+    /// The nightly build's number, its build time as `YYYYMMDDHHMM`. `None` for a release.
+    pub nightly: Option<u64> = .None
+}
+
+/// The version `s` spells out; `None` when it isn't a `major.minor.patch`, or a nightly build of one.
+pub fn Version.parse(s: str) -> Option<Version> {
+    let end = s.len()
+    let nightly: Option<u64> = .None
+    if (try s.find(NIGHTLY)) is .Ok(at) {
+        end = at
+        let .Some(n) = number(s[at + NIGHTLY.len()..]) else { return .None }
+        nightly = .Some(n)
+    }
+    let release = s[..end].clone()
+    let parts = release.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = number(parts[0]) else { return .None }
+    let .Some(minor) = number(parts[1]) else { return .None }
+    let .Some(patch) = number(parts[2]) else { return .None }
+    .Some(Version { major, minor, patch, nightly })
+}
+
+/// No sign, no leading zeros, as scripts/release.py also insists.
+priv fn number(part: str) -> Option<u64> {
+    if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return .None }
+    for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return .None } }
+    (try std.num.parse_u64(part)).ok()
+}
+
+/// The version of a release tag such as `v0.2.0` or `v0.2.1-nightly.202611180300`. `None` for anything
+/// else, such as another pre-release (`v0.2.0-rc.1`).
+pub fn Version.from_tag(tag: str) -> Option<Version> {
+    if tag.starts_with("v") { Version.parse(tag[1..]) } else { .None }
+}
+
+/// Whether this is a nightly build rather than a release.
+pub fn Version.is_nightly(v: Version) -> bool { v.nightly is .Some(_) }
+
+impl std.Ord for Version {
+    fn unordered(_v: Self) -> bool { false }
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.major != b.major { return a.major.cmp(b.major) }
+        if a.minor != b.minor { return a.minor.cmp(b.minor) }
+        if a.patch != b.patch { return a.patch.cmp(b.patch) }
+        // A release counts as the last of its nightlies.
+        if a.nightly is .Some(x) {
+            if b.nightly is .Some(y) { x.cmp(y) } else { Ordering.Less }
+        } else if b.nightly is .Some(_) { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+impl std.Show for Version {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.major}.${x.minor}.${x.patch}")
+        if x.nightly is .Some(n) { s.push("$NIGHTLY$n") }
+    }
+}

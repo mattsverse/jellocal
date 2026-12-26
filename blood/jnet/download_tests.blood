@@ -1,0 +1,262 @@
+namespace jnet
+
+test "the total is read from Content-Range" {
+    assert content_range_total("bytes 0-99/1000") == Option<u64>.Some(1000)
+    assert content_range_total("bytes */1881119857") == Option<u64>.Some(1_881_119_857)
+    assert content_range_total("bytes 0-99/*") is .None && content_range_total("garbage") is .None
+}
+
+test "a job's share needs a total" {
+    let job = DownloadJob {}
+    assert job.fraction() is .None && job.is_running()
+    job.total = .Some(200)
+    job.done = 50
+    assert job.fraction() == Option<f32>.Some(0.25)
+}
+
+test "a download records the streams it holds" {
+    let source = jf.Source {
+        transcoding_url: .Some("/v?ApiKey=secret")
+        media_streams: [
+            jf.Stream { index: 0, kind: "Video", codec: .Some("hevc") }
+            jf.Stream { index: 1, kind: "Audio", codec: .Some("eac3"), channels: .Some(6), is_default: true }
+            jf.Stream { index: 2, kind: "Audio", codec: .Some("eac3"), channels: .Some(6) }
+        ]
+    }
+    // The original file keeps every track.
+    let original = kept_streams(source, false, .Original, .None)
+    assert [s.index for s in original.media_streams] == [0, 1, 2] && original.transcoding_url is .None
+    // A conversion keeps the chosen audio, and the video at its size.
+    let converted = kept_streams(source, true, .Original, .Some(2))
+    assert [s.index for s in converted.media_streams] == [0, 2] && converted.file_default_audio() == Option<i32>.Some(2)
+    // What a conversion encoded isn't known.
+    for s in converted.media_streams { assert s.codec is .None && s.channels is .None }
+    assert [s.index for s in kept_streams(source, true, .Original, .None).media_streams] == [0, 1]
+    // A capped download's video was re-encoded, so the source's says nothing of it.
+    assert [s.index for s in kept_streams(source, true, .Hd720, .None).media_streams] == [1]
+}
+
+/// What the server says of a 10-byte MP4 (its `Size` a little off, as a library's record can be).
+const ORIGINAL: str = "{\"MediaSources\":[{\"Id\":\"ms\",\"Container\":\"mp4\",\"Size\":12,\"SupportsDirectPlay\":true}]}"
+const DETAILS: str = "{\"Id\":\"i1\",\"Name\":\"Film, in full\",\"Type\":\"Movie\"}"
+const NO_SEGMENTS: str = "{\"Items\":[]}"
+
+/// How a download went: its end, what the server heard, and the reports of progress.
+priv struct Ran { end: Downloaded, heard: Vec<str>, told: Vec<(u64, Option<u64>)> }
+
+/// Downloads from a server giving `answers`, into `root`/media, cancelled after it has asked `cancel_at`
+/// times whether it is.
+priv fn run_against(root: str, answers: [str], quality: jf.Quality = jf.Quality.Original, cancel_at: Option<u64> = Option<u64>.None) -> Ran
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let at = listener()?
+    defer std.sys.Net.close_quiet(move at)
+    let a = account("http://127.0.0.1:${std.sys.Net.local_port(at)?}")
+    let req = DownloadRequest { paths: jstore.Paths { root: root.clone() }, dir: "$root/media", server_id: "srv", item: movie(), quality, formats: usual_formats() }
+    let told: Vec<(u64, Option<u64>)> = []
+    scope {
+        let server = fork { serve(at, answers) }
+        let end = provide { std.sys.Stdio.Null, http.Client.Reactor(local()) } {
+            let polls: u64 = 0
+            download(a, req, { => polls += 1; cancel_at is .Some(n) && polls > n }, { done, total => told.push((done, total)) })
+        }
+        Ran { end, heard: std.tasks.Task.join_ok(move server), told }
+    }
+}
+
+priv fn seed_part(root: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/media")?
+    std.sys.Fs.write("$root/media/$name", std.bytes.of_str(text))?
+}
+
+priv fn read_media(root: str, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$root/media/$name") ?? "(none)" }
+
+test "a download keeps everything that goes with it" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let info = "{\"MediaSources\":[{\"Id\":\"ms\",\"Container\":\"mp4\",\"Size\":10,\"SupportsDirectPlay\":true,\"TranscodingUrl\":\"/v?ApiKey=tok\",\"MediaStreams\":[{\"Index\":0,\"Type\":\"Video\"},{\"Index\":1,\"Type\":\"Audio\",\"Language\":\"eng\",\"IsDefault\":true},{\"Index\":2,\"Type\":\"Subtitle\",\"Codec\":\"ass\",\"IsTextSubtitleStream\":true},{\"Index\":3,\"Type\":\"Subtitle\",\"Codec\":\"pgs\"},{\"Index\":4,\"Type\":\"Subtitle\",\"Codec\":\"srt\",\"IsTextSubtitleStream\":true}],\"MediaAttachments\":[{\"Index\":7,\"Codec\":\"ttf\"},{\"Index\":8,\"Codec\":\"otf\"},{\"Index\":9,\"Codec\":\"png\"}]}]}"
+        let details = "{\"Id\":\"i1\",\"Name\":\"Film\",\"Type\":\"Movie\",\"ImageTags\":{\"Primary\":\"p\"},\"BackdropImageTags\":[\"b\"],\"Chapters\":[{\"Name\":\"One\"}],\"UserData\":{\"PlaybackPositionTicks\":50000000,\"Played\":true,\"LastPlayedDate\":\"1970-01-01T00:01:00.0000000Z\"}}"
+        let ran = run_against(root, [
+            reply("200 OK", info), reply("200 OK", "0123456789"), reply("200 OK", details), reply("200 OK", "backdrop"), reply("200 OK", "poster")
+            reply("200 OK", "[Events]"), reply("500 Oh", ""), reply("200 OK", "font"), reply("404 Not Found", "")
+            reply("200 OK", "{\"Items\":[{\"Type\":\"Intro\",\"EndTicks\":5}]}")
+        ])?
+        assert ran.end is .Finished(rec) && rec.file == "srv_i1.mp4" && rec.size == 10 && rec.server_id == "srv" && rec.item.server_id == "srv"
+        if ran.end is .Finished(rec) {
+            assert rec.image == Option<str>.Some("i1-p.img") && rec.position == 5.0 && rec.position_at == 60 && rec.played && rec.completed_at > 0
+            assert rec.audio == Option<i32>.Some(1) && rec.dir == Option<str>.Some("$root/media") && rec.segments.len() == 1 && rec.item.chapters.len() == 1
+            // The bitmap track isn't kept, nor the one that couldn't be fetched.
+            assert rec.subtitles.len() == 1 && rec.subtitles[0].file == Option<str>.Some("srv_i1.sub2.ass")
+            let source = rec.item.media_sources[0].clone()
+            assert source.transcoding_url is .None && source.media_streams.len() == 2
+            assert source.media_attachments.len() == 1 && source.media_attachments[0].index == 7
+        }
+        assert read_media(root, "srv_i1.mp4") == "0123456789" && read_media(root, "srv_i1.sub2.ass") == "[Events]" && read_media(root, "srv_i1.font7") == "font"
+        assert std.sys.Fs.read_text("$root/images/i1-p.img")? == "poster" && std.sys.Fs.read_text("$root/images/i1-backdrop-b.img")? == "backdrop"
+        assert std.sys.Fs.list("$root/media")?.len() == 3
+        assert ran.told[0] == (0, Option<u64>.Some(10))
+        assert ran.heard[1].starts_with("GET /Items/i1/Download?api_key=tok") && !ran.heard[1].contains("Range:") && ran.heard[1].contains("MediaBrowser Client=")
+        assert ran.heard.len() == 10
+    }
+}
+
+test "a download resumes from what's there" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        seed_part(root, "srv_i1.mp4.part", "0123")?
+        // The details and segments fail too, which costs the download nothing but them.
+        let ran = run_against(root, [
+            reply("200 OK", ORIGINAL), reply("206 Partial Content", "456789", "Content-Range: bytes 4-9/10\r\n"), reply("500 Oh", ""), reply("500 Oh", "")
+        ])?
+        assert ran.heard[1].contains("Range: bytes=4-\r\n") && ran.told[0] == (4, Option<u64>.Some(10))
+        assert ran.end is .Finished(rec) && rec.size == 10 && rec.item.name == "Film"
+        assert read_media(root, "srv_i1.mp4") == "0123456789" && read_media(root, "srv_i1.mp4.part") == "(none)"
+    }
+}
+
+test "a server that ignores ranges starts the file over" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        seed_part(root, "srv_i1.mp4.part", "stale and longer than it")?
+        let ran = run_against(root, [reply("200 OK", ORIGINAL), reply("200 OK", "0123456789"), reply("200 OK", DETAILS), reply("200 OK", NO_SEGMENTS)])?
+        assert ran.told[0] == (0, Option<u64>.Some(10)) && ran.end is .Finished(rec) && rec.size == 10 && rec.item.name == "Film, in full"
+        assert read_media(root, "srv_i1.mp4") == "0123456789"
+    }
+}
+
+test "a range past the end is the whole file, or a stale one" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let past = reply("416 Range Not Satisfiable", "", "Content-Range: bytes */10\r\n")
+        seed_part(root, "srv_i1.mp4.part", "0123456789")?
+        let whole = run_against(root, [reply("200 OK", ORIGINAL), past.clone(), reply("200 OK", DETAILS), reply("200 OK", NO_SEGMENTS)])?
+        assert whole.end is .Finished(rec) && rec.size == 10 && read_media(root, "srv_i1.mp4") == "0123456789"
+        seed_part(root, "srv_i1.mp4.part", "the file this was is gone")?
+        let stale = run_against(root, [reply("200 OK", ORIGINAL), past, reply("200 OK", "abcdefghij"), reply("200 OK", DETAILS), reply("200 OK", NO_SEGMENTS)])?
+        assert !stale.heard[2].contains("Range:") && stale.end is .Finished(_) && read_media(root, "srv_i1.mp4") == "abcdefghij"
+    }
+}
+
+test "a whole file whose record was never saved isn't downloaded again" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        seed_part(root, "srv_i1.mp4", "0123456789ab")?
+        let ran = run_against(root, [reply("200 OK", ORIGINAL), "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", reply("200 OK", DETAILS), reply("200 OK", NO_SEGMENTS)])?
+        assert ran.end is .Finished(rec) && rec.size == 12
+        assert ran.heard[1].contains("Range: bytes=12-") && read_media(root, "srv_i1.mp4") == "0123456789ab"
+        assert std.sys.Fs.list("$root/media")?.len() == 1
+    }
+}
+
+test "a dropped connection keeps what arrived" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let dropped = run_against(root, [reply("200 OK", ORIGINAL), cut_short("0123", 10)])?
+        assert dropped.end == Downloaded.Failed("Download interrupted: Server unreachable: the connection was lost")
+        assert read_media(root, "srv_i1.mp4.part") == "0123" && read_media(root, "srv_i1.mp4") == "(none)"
+        // A response that ends cleanly but short of the file.
+        let short = run_against(root, [reply("200 OK", ORIGINAL), reply("206 Partial Content", "45", "Content-Range: bytes 4-5/10\r\n")])?
+        assert short.end == Downloaded.Failed("Download ended early (6 of 10 bytes). Try again to resume.") && read_media(root, "srv_i1.mp4.part") == "012345"
+    }
+}
+
+test "a refused download says why" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert run_against(root, [reply("401 No", "")])?.end == Downloaded.Failed(ApiError.Unauthorized.message())
+        seed_part(root, "srv_i1.mp4.part", "0123")?
+        assert run_against(root, [reply("200 OK", ORIGINAL), reply("500 Oh", "sorry")])?.end == Downloaded.Failed("The server answered HTTP 500")
+        assert read_media(root, "srv_i1.mp4.part") == "0123"
+        assert run_against(root, [reply("200 OK", "{}")])?.end == Downloaded.Failed("The server offered no source to download")
+    }
+}
+
+test "a cancelled download leaves nothing" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for polls in [0u64, 1] {
+            seed_part(root, "srv_i1.mp4.part", "0123")?
+            let ran = run_against(root, [reply("200 OK", ORIGINAL), reply("206 Partial Content", "456789", "Content-Range: bytes 4-9/10\r\n")], jf.Quality.Original, .Some(polls))?
+            assert ran.end is .Cancelled && std.sys.Fs.list("$root/media")?.is_empty()
+        }
+    }
+}
+
+test "a conversion starts over and takes the size it comes in" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        seed_part(root, "srv_i1.mkv.part", "half of another conversion")?
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n01234\r\n3\r\n567\r\n0\r\n\r\n"
+        let ran = run_against(root, [reply("200 OK", ORIGINAL), chunked, reply("200 OK", DETAILS), reply("200 OK", NO_SEGMENTS)], jf.Quality.Hd720)?
+        assert ran.heard[1].starts_with("GET /Videos/i1/stream.mkv?static=false") && !ran.heard[1].contains("Range:")
+        assert ran.told[0] == (0, Option<u64>.None)
+        assert ran.end is .Finished(rec) && rec.size == 8 && rec.quality == jf.Quality.Hd720 && read_media(root, "srv_i1.mkv") == "01234567"
+    }
+}
+
+/// A box: its size, its type, its body.
+priv fn mp4_box(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((body.len() + 8).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "HEVC is tagged the way Apple's players want, in place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jnet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let stsd: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 1]
+        stsd.push_bytes(mp4_box("hev1", b"entry"))
+        let inner = mp4_box("stsd", stsd)
+        for kind in ["stbl", "minf", "mdia", "trak", "moov"] { inner = mp4_box(kind, inner) }
+        let media = mp4_box("ftyp", b"isom")
+        media.push_bytes(inner)
+        media.push_bytes(mp4_box("mdat", b"hev1 in the picture"))
+        let path = dir.join("a.mp4")?
+        std.sys.Fs.write(path, media)?
+        tag_hevc_for_apple(path)?
+        let after = std.sys.Fs.read_text(path)?
+        assert after.len() == media.len() && after.contains("hvc1") && after.contains("hev1 in the picture")
+        assert after.replace("hvc1", "hev1") == std.text.from_utf8_lossy(media)
+    }
+}
+
+test "releases and their files are fetched without the account" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let at = listener()?
+        defer std.sys.Net.close_quiet(move at)
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(at)?}"
+        let told: Vec<u8> = []
+        let heard = scope {
+            // A release's files are on another host, which GitHub redirects to.
+            let server = fork { serve(at, [reply("302 Found", "", "Location: /moved\r\n"), reply("200 OK", "archive"), reply("404 Not Found", ""), reply("200 OK", "sum  name")]) }
+            provide { http.Client.Reactor(local()) } {
+                assert (try fetch_file("$base/a.zip", { p => told.push(p) })) == Result<Vec<u8>, ApiError>.Ok(b"archive")
+                assert (try fetch_file("$base/gone", { _ => () })) == Result<Vec<u8>, ApiError>.Err(.Status(404))
+                assert (fetch_text("$base/SHA256SUMS") ?? "") == "sum  name"
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+        assert told[told.len() - 1] == 100 && heard[1].starts_with("GET /moved ")
+        assert heard[1].contains("User-Agent: Jellocal/") && !heard[1].contains("Authorization")
+    }
+}

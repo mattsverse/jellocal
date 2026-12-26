@@ -1,0 +1,136 @@
+/// Where everything on disk is, and moving files into place.
+namespace jstore
+
+/// The data folder: the database, and the default folders for media and artwork.
+@derive(Eq)
+pub struct Paths { pub root: str = "" }
+
+/// `$JELLOCAL_DATA_DIR`, or the platform data folder (`~/Library/Application Support`, `%APPDATA%`,
+/// `$XDG_DATA_HOME`) joined with `jellocal`. `lookup` reads an environment variable
+/// (`{ name => std.sys.Env.var(name) }`), so only the app itself needs access to them.
+pub fn Paths.from_env(lookup: str -> Option<str>) -> Paths {
+    if set(lookup("JELLOCAL_DATA_DIR")) is .Some(root) { return Paths { root } }
+    let base: Option<str> = match std.os.target() {
+        .Windows => set(lookup("APPDATA"))
+        .MacOs => under_home(set(lookup("HOME")), "Library/Application Support")
+        _ => match set(lookup("XDG_DATA_HOME")) {
+            // The XDG specification has relative paths ignored.
+            .Some(dir) if dir.starts_with("/") => .Some(dir)
+            _ => under_home(set(lookup("HOME")), ".local/share")
+        }
+    }
+    match base {
+        .Some(dir) => Paths { root: std.path.join(dir, "jellocal") }
+        .None => Paths { root: ".jellocal" }
+    }
+}
+
+priv fn set(value: Option<str>) -> Option<str> {
+    if value is .Some(v) && !v.is_empty() { .Some(v.clone()) } else { .None }
+}
+
+priv fn under_home(home: Option<str>, sub: str) -> Option<str> {
+    if home is .Some(h) { .Some(std.path.join(h, sub)) } else { .None }
+}
+
+pub fn Paths.database(p: Paths) -> str { std.path.join(p.root, "jellocal.db") }
+pub fn Paths.media_dir(p: Paths) -> str { std.path.join(p.root, "media") }
+pub fn Paths.images_dir(p: Paths) -> str { std.path.join(p.root, "images") }
+
+/// Where a cached picture is saved.
+pub fn Paths.image_file(p: Paths, item_id: str, tag: str) -> str {
+    std.path.join(p.images_dir(), "${sanitize(item_id)}-${sanitize(tag)}.img")
+}
+
+/// The folder new downloads go to.
+pub fn Paths.downloads_dir(p: Paths, settings: jf.Settings) -> str {
+    if settings.download_dir is .Some(dir) { dir.clone() } else { p.media_dir() }
+}
+
+/// Keeps ids and extensions from the server safe to use as file names.
+pub fn sanitize(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        if out.len() == 64 { break }
+        let b = s.byte(i)
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '-' || b == '_') { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+/// The start of a download's files' names: `<server>_<item>`, so two servers' items never share a
+/// file.
+pub fn file_stem(key: jf.DownloadKey) -> str { "${sanitize(key.server_id)}_${sanitize(key.item_id)}" }
+
+/// Where a download's media is saved in `dir`, named after its server and item.
+pub fn media_file_in(dir: str, key: jf.DownloadKey, ext: str) -> str {
+    std.path.join(dir, "${file_stem(key)}.${sanitize(ext)}")
+}
+
+/// Where a download's copy of its subtitle track `index` is saved in `dir`, beside the media.
+pub fn subtitle_file_in(dir: str, key: jf.DownloadKey, index: i32, format: jf.SubFormat) -> str {
+    std.path.join(dir, "${file_stem(key)}.sub$index.${format.extension()}")
+}
+
+/// The name of a font kept for a download's styled subtitles.
+pub fn font_file(key: jf.DownloadKey, index: i32) -> str { "${file_stem(key)}.font$index" }
+
+/// Whether `path` is a file, or a link to one. An answer the system won't give counts as no.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(std.sys.FileKind.File) }
+
+/// Whether `path` is a folder, or a link to one.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(std.sys.FileKind.Dir) }
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => .Some(st.kind)
+        .Err(_) => .None
+    }
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(dir) = std.path.parent_view_in(std.path.host_flavor(), path) else { return }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir.to_owned())? }
+}
+
+/// Writes through a temporary file and a rename, so a crash never leaves half a file.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        make_parent(path)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch { e => fail Error.File(e) }
+}
+
+/// Moves `from` to `to`: a rename on one volume, else a copy then delete of the original.
+pub fn move_file(from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        make_parent(to)?
+        if (try std.sys.Fs.rename(from, to)) is .Ok { return }
+        copy_then_remove(from, to)?
+    } catch { e => fail Error.File(e) }
+}
+
+/// The copy is made as `.moving`, the name `remove_stray_partials` clears up after a crash: std's
+/// own `copy_file` picks a hidden name, and would leave a film's worth of lost space.
+priv fn copy_then_remove(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = std.path.with_extension_in(std.path.host_flavor(), to, "moving") ?? "$to.moving"
+    copy_contents(from, part)?
+    std.sys.Fs.rename(part, to)?
+    std.sys.Fs.remove(from)?
+}
+
+priv fn copy_contents(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.close_quiet(move source)
+    let target = std.sys.Fs.open(to, .Truncate)?
+    defer std.sys.close_quiet(move target)
+    let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    loop {
+        chunk.clear()
+        if std.sys.Fs.read_some_max(source, mut chunk, COPY_CHUNK)? == 0 { break }
+        std.sys.Fs.write_all(target, chunk)?
+    }
+    std.sys.set_file_mode(target, (std.sys.Fs.stat_fd(source)?.mode & 511).to_u32())?
+}
+
+priv const COPY_CHUNK: u64 = 262_144

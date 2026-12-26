@@ -1,0 +1,204 @@
+/// Downloaded media: its records in the database, its files, and both together.
+namespace jstore
+
+pub fn record_key(rec: jf.DownloadRecord) -> jf.DownloadKey {
+    jf.DownloadKey { server_id: rec.server_id.clone(), item_id: rec.item.id.clone() }
+}
+
+pub fn pending_key(p: jf.PendingDownload) -> jf.DownloadKey {
+    jf.DownloadKey { server_id: p.server_id.clone(), item_id: p.item.id.clone() }
+}
+
+/// The folder a download is in.
+pub fn record_dir(rec: jf.DownloadRecord, paths: Paths) -> str {
+    if rec.dir is .Some(dir) { dir.clone() } else { paths.media_dir() }
+}
+
+/// Where a download's media is.
+pub fn record_path(rec: jf.DownloadRecord, paths: Paths) -> str { std.path.join(record_dir(rec, paths), rec.file) }
+
+/// The names of a download's files in its folder: the media, then its subtitles and fonts.
+pub fn record_files(rec: jf.DownloadRecord) -> Vec<str> {
+    let out: Vec<str> = [rec.file.clone()]
+    for t in rec.subtitles { if t.file is .Some(name) { out.push(name.clone()) } }
+    let key = record_key(rec)
+    for source in rec.item.media_sources { for index in source.font_indices() { out.push(font_file(key, index)) } }
+    out
+}
+
+/// Whether `rec`, missing from its folder, is in `target`, where downloads are kept now: the app quit
+/// while moving it, before that was written down. Then `rec` says where it is, and its other files
+/// follow. True once they all have, to be written down: with its old folder's drive away, or a file
+/// that wouldn't move, the next start tries again.
+pub fn find_moved(mut rec: jf.DownloadRecord, paths: Paths, target: str) -> bool needs { std.sys.Fs } {
+    let from = record_dir(rec, paths)
+    if from == target || is_file(record_path(rec, paths)) || !is_file(std.path.join(target, rec.file)) { return false }
+    let all = is_dir(from)
+    for f in record_files(rec) {
+        let left = std.path.join(from, f)
+        if is_file(left) && (try { move_file(left, std.path.join(target, f))? }).is_err() { all = false }
+    }
+    rec.dir = .Some(target.clone())
+    all
+}
+
+/// Whether a download's folder isn't there, as an external drive's isn't once unplugged: the
+/// download is kept, and plays again once the folder is back.
+pub fn unavailable(rec: jf.DownloadRecord, paths: Paths) -> bool needs { std.sys.Fs } { !is_dir(record_dir(rec, paths)) }
+
+/// The downloads in memory, as the views read them: a copy of what the `Store` holds, which every
+/// change is written through to. Both lists are in order of server, then item, with no repeats.
+@derive(Eq)
+pub struct DownloadIndex {
+    pub items: Vec<jf.DownloadRecord> = []
+    /// Downloads started but not finished: picked up again when their server is next in use.
+    pub pending: Vec<jf.PendingDownload> = []
+}
+
+/// Downloads that go together on the offline shelf. `items` are positions in the index's `items`.
+@derive(Eq, Show)
+pub struct Group { pub name: str, pub items: Vec<u64> }
+
+priv fn compare_ids(a_server: str, a_item: str, b_server: str, b_item: str) -> Ordering {
+    let by_server = std.text.cmp(a_server, b_server)
+    if by_server is .Equal { std.text.cmp(a_item, b_item) } else { by_server }
+}
+
+/// Where `key` is among `n` sorted entries, or would go. `at` compares entry `i` with it.
+priv fn search(n: u64, at: u64 -> Ordering) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match at(mid) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return (mid, true)
+        }
+    }
+    (lo, false)
+}
+
+priv fn DownloadIndex.find_item(x: DownloadIndex, key: jf.DownloadKey) -> (u64, bool) {
+    search(x.items.len(), { i => compare_ids(x.items[i].server_id, x.items[i].item.id, key.server_id, key.item_id) })
+}
+
+priv fn DownloadIndex.find_pending(x: DownloadIndex, key: jf.DownloadKey) -> (u64, bool) {
+    search(x.pending.len(), { i => compare_ids(x.pending[i].server_id, x.pending[i].item.id, key.server_id, key.item_id) })
+}
+
+/// Where `key`'s download is in `items`.
+pub fn DownloadIndex.position(x: DownloadIndex, key: jf.DownloadKey) -> Option<u64> {
+    let (i, found) = x.find_item(key)
+    if found { .Some(i) } else { .None }
+}
+
+pub fn DownloadIndex.get(x: DownloadIndex, key: jf.DownloadKey) -> Option<view jf.DownloadRecord> {
+    let (i, found) = x.find_item(key)
+    if !found { return .None }
+    x.items.get_view(i)
+}
+
+pub fn DownloadIndex.get_pending(x: DownloadIndex, key: jf.DownloadKey) -> Option<view jf.PendingDownload> {
+    let (i, found) = x.find_pending(key)
+    if !found { return .None }
+    x.pending.get_view(i)
+}
+
+/// Adds `rec`, in place of the one with its key.
+pub fn DownloadIndex.put(mut x: DownloadIndex, move rec: jf.DownloadRecord) {
+    let (i, found) = x.find_item(record_key(rec))
+    if found { x.items[i] = move rec } else { let _ = try x.items.insert(i, move rec) }
+}
+
+/// Adds `p`, in place of the one with its key.
+pub fn DownloadIndex.put_pending(mut x: DownloadIndex, move p: jf.PendingDownload) {
+    let (i, found) = x.find_pending(pending_key(p))
+    if found { x.pending[i] = move p } else { let _ = try x.pending.insert(i, move p) }
+}
+
+/// Takes `key` out of the unfinished downloads: it finished, or was cancelled.
+pub fn DownloadIndex.drop_pending(mut x: DownloadIndex, key: jf.DownloadKey) {
+    let (i, found) = x.find_pending(key)
+    if found { let _ = try x.pending.remove(i) }
+}
+
+/// The file to play for `key`, when it's there.
+pub fn DownloadIndex.local_path(x: DownloadIndex, paths: Paths, key: jf.DownloadKey) -> Option<str> needs { std.sys.Fs } {
+    let .Some(rec) = x.get(key) else { return .None }
+    let path = record_path(rec, paths)
+    if is_file(path) { .Some(path) } else { .None }
+}
+
+/// Deletes a download: its files and its record.
+pub fn DownloadIndex.remove(mut x: DownloadIndex, paths: Paths, mut store: Store, key: jf.DownloadKey) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let (i, found) = x.find_item(key)
+    if found {
+        let removed = (try x.items.remove(i)).ok()
+        if removed is .Some(rec) { remove_files(rec, paths)? }
+    }
+    store.delete_download(key)?
+}
+
+/// The media has to go, or the download stays; a subtitle or font left behind only takes space.
+priv fn remove_files(rec: jf.DownloadRecord, paths: Paths) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let dir = record_dir(rec, paths)
+    let files = record_files(rec)
+    for i in 0..files.len() {
+        let path = std.path.join(dir, files[i])
+        if i == 0 && kind_of(path) is .None { continue }
+        if (try std.sys.Fs.remove(path)) is .Err(e) {
+            if i == 0 { fail Error.File(e.clone()) }
+            note_failure("removing a subtitle file", Error.File(e.clone()))
+        }
+    }
+}
+
+/// Downloads grouped for the offline shelf: episodes under their series, tracks under their album,
+/// everything else on its own, each group sorted the way the server sorts it.
+pub fn DownloadIndex.grouped(x: DownloadIndex) -> Vec<Group> {
+    let groups: Vec<Group> = []
+    for i in 0..x.items.len() {
+        let name = group_name(x.items[i].item)
+        let (at, found) = search(groups.len(), { g => std.text.cmp(groups[g].name, name) })
+        if found { groups[at].items.push(i) } else { let _ = try groups.insert(at, Group { name, items: [i] }) }
+    }
+    // Made once each: lowercasing in the comparison would do it over and over.
+    let titles = x.items.map { rec => std.text.lower(rec.item.name) }
+    for g in mut groups {
+        g.items.sort_by { a, b =>
+            let p = x.items[a].item
+            let q = x.items[b].item
+            let by_parent = (p.parent_index_number ?? 0).cmp(q.parent_index_number ?? 0)
+            if !(by_parent is .Equal) { return by_parent }
+            let by_index = (p.index_number ?? 0).cmp(q.index_number ?? 0)
+            if !(by_index is .Equal) { return by_index }
+            std.text.cmp(titles[a], titles[b])
+        }
+    }
+    groups
+}
+
+priv fn group_name(item: jf.Item) -> str {
+    if item.kind == "Episode" { return item.series_name.clone() ?? "Episodes" }
+    if item.kind == "Audio" { return item.album.clone() ?? "Music" }
+    if item.kind == "Movie" { "Movies" } else { "Other" }
+}
+
+/// Deletes the half-written files (`<stem>.<ext>.part`, and `.moving` copies from an interrupted
+/// move) in `dirs` that no unfinished download in `pending` will pick up again. Returns how many.
+pub fn remove_stray_partials(dirs: Vec<str>, pending: Vec<jf.PendingDownload>) -> u64 needs { std.sys.Fs } {
+    let stems = pending.map { p => file_stem(pending_key(p)) }
+    let removed: u64 = 0
+    for dir in dirs {
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { continue }
+        for entry in entries {
+            if !(entry.name.ends_with(".part") || entry.name.ends_with(".moving")) { continue }
+            let stem = if (try entry.name.find(".")) is .Ok(at) { entry.name[0..at] } else { "" }
+            let kept = false
+            for i in 0..stems.len() { if stems[i] == stem && pending[i].dir == dir { kept = true } }
+            if !kept && (try std.sys.Fs.remove(std.path.join(dir, entry.name))) is .Ok { removed += 1 }
+        }
+    }
+    removed
+}

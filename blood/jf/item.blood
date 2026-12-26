@@ -1,0 +1,173 @@
+/// What the server's items, streams and segments say about themselves: what plays, how long it
+/// runs, what to call it.
+namespace jf
+
+/// What they did: the part an actor plays, else the job ("Director").
+pub fn Person.credit(p: Person) -> Option<str> {
+    if p.role is .Some(role) && !is_blank(role) { return .Some(trimmed(role).to_owned()) }
+    match p.kind {
+        "" | "Actor" => .None
+        "GuestStar" => .Some("Guest star")
+        kind => .Some(kind.clone())
+    }
+}
+
+/// Seconds from the start; the server's odd negative time counts as the start.
+priv fn ticks_to_seconds(ticks: i64) -> f64 { (if ticks < 0 { 0i64 } else { ticks }).to_f64() / TICKS_PER_SECOND }
+
+pub fn ChapterInfo.start_seconds(c: ChapterInfo) -> f64 { ticks_to_seconds(c.start_position_ticks) }
+
+/// What the segment covers. Types this client doesn't know are `Unknown`, so a newer server's
+/// aren't an error.
+pub fn Segment.segment_kind(s: Segment) -> SegmentKind {
+    match s.kind {
+        "Commercial" => .Commercial
+        "Preview" => .Preview
+        "Recap" => .Recap
+        "Outro" => .Outro
+        "Intro" => .Intro
+        _ => .Unknown
+    }
+}
+
+pub fn Segment.start_seconds(s: Segment) -> f64 { ticks_to_seconds(s.start_ticks) }
+
+pub fn Segment.end_seconds(s: Segment) -> f64 { ticks_to_seconds(s.end_ticks) }
+
+/// Films, episodes, music videos, plain videos and audio tracks play; everything else browses.
+pub fn Item.is_playable(i: Item) -> bool {
+    i.kind is "Movie" | "Episode" | "Video" | "MusicVideo" | "Audio" | "AudioBook"
+}
+
+pub fn Item.is_audio(i: Item) -> bool {
+    i.media_type is .Some("Audio") || i.kind is "Audio" | "AudioBook"
+}
+
+pub fn Item.runtime_seconds(i: Item) -> Option<f64> {
+    if i.run_time_ticks is .Some(t) && t > 0 { .Some(ticks_to_seconds(t)) } else { .None }
+}
+
+/// Where the server says it was left, if partway.
+pub fn Item.resume_seconds(i: Item) -> Option<f64> {
+    if i.user_data is .Some(u) && u.playback_position_ticks > 0 { return .Some(ticks_to_seconds(u.playback_position_ticks)) }
+    .None
+}
+
+pub fn Item.primary_image_tag(i: Item) -> Option<view str> {
+    if i.image_tags.primary is .Some(tag) { .Some(tag) } else { .None }
+}
+
+/// The backdrop to show behind its page, as (the item it belongs to, its tag): its own, else its
+/// parent's (an episode's series').
+pub fn Item.backdrop(i: Item) -> Option<(view str, view str)> {
+    if i.backdrop_image_tags.get_view(0) is .Some(tag) { return .Some((i.id, tag)) }
+    if i.parent_backdrop_item_id is .Some(parent) && i.parent_backdrop_image_tags.get_view(0) is .Some(tag) { return .Some((parent, tag)) }
+    .None
+}
+
+pub fn Item.tagline(i: Item) -> Option<view str> {
+    for t in i.taglines {
+        if !is_blank(t) { return .Some(trimmed(t)) }
+    }
+    .None
+}
+
+/// When it came out: the year, or for a series the years it ran ("2008–2013", or "2019–present"
+/// while it continues).
+pub fn Item.years(i: Item) -> Option<str> {
+    let .Some(start) = i.production_year else { return .None }
+    if i.kind != "Series" { return .Some("$start") }
+    if i.status is .Some("Continuing") { return .Some("$start–present") }
+    if i.end_date is .Some(date) && date.get_view(0, 4) is .Some(year) {
+        let end = std.num.parse_i32(year) ?? start
+        if end > start { return .Some("$start–$end") }
+    }
+    .Some("$start")
+}
+
+/// The names of the people credited as `kind` ("Director", "Writer"), in order.
+pub fn Item.credited(i: Item, kind: str) -> Vec<str> { [p.name.clone() for p in i.people if p.kind == kind] }
+
+pub fn Item.played(i: Item) -> bool { i.user_data is .Some(u) && u.played }
+
+/// "S1E3 · Name" for episodes, "3. Name" for tracks, the name otherwise.
+pub fn Item.display_title(i: Item) -> str {
+    let .Some(n) = i.index_number else { return i.name.clone() }
+    match i.kind {
+        "Episode" => if i.parent_index_number is .Some(s) { "S${s}E$n · ${i.name}" } else { "E$n · ${i.name}" }
+        "Audio" => "$n. ${i.name}"
+        _ => i.name.clone()
+    }
+}
+
+/// A short secondary line: the series for an episode, the artist for a track, the year.
+pub fn Item.subtitle(i: Item) -> Option<str> {
+    match i.kind {
+        "Episode" => i.series_name.clone()
+        "Audio" | "MusicAlbum" => i.album_artist.clone()
+        _ => if i.production_year is .Some(y) { .Some("$y") } else { .None }
+    }
+}
+
+pub fn Stream.is_subtitle(s: Stream) -> bool { s.kind == "Subtitle" }
+
+/// The fonts attached to the file, by index: at most 64, so a file stuffed with them can't hold
+/// up playback.
+pub fn Source.font_indices(s: Source) -> Vec<i32> {
+    let fonts: Vec<i32> = []
+    for a in s.media_attachments {
+        if fonts.len() == 64 { break }
+        if a.codec is .Some("ttf") || a.codec is .Some("otf") || a.codec is .Some("ttc") { fonts.push(a.index) }
+    }
+    fonts
+}
+
+/// This source's audio tracks in the file's order (external audio files left out).
+pub fn Source.audio_streams(s: Source) -> Vec<view Stream> {
+    let audio: Vec<view Stream> = []
+    for i in 0..s.media_streams.len() {
+        let stream: view Stream = s.media_streams[i]
+        if stream.kind == "Audio" && !stream.is_external { audio.push(stream) }
+    }
+    audio.sort_by { a, b => a.index.cmp(b.index) }
+    audio
+}
+
+/// The stream index of the audio the file plays when nothing is chosen: the one flagged default,
+/// else the first. (Jellyfin calls every other one "secondary".)
+pub fn Source.file_default_audio(s: Source) -> Option<i32> {
+    let audio = s.audio_streams()
+    for a in audio {
+        if a.is_default { return .Some(a.index) }
+    }
+    if audio.is_empty() { .None } else { .Some(audio[0].index) }
+}
+
+/// The same source without its subtitle streams: a download keeps those as files of their own.
+pub fn Source.without_subtitles(s: Source) -> Source {
+    let out = s.clone()
+    out.media_streams.retain { m => m.kind is "Audio" | "Video" }
+    out
+}
+
+/// This source as a download keeps it on record: without its subtitle streams, and without the
+/// transcoding URL (it carries the access token) or any server path, none of which may be written
+/// to disk.
+pub fn Source.for_record(s: Source) -> Source {
+    let out = s.without_subtitles()
+    out.transcoding_url = .None
+    for m in mut out.media_streams { m.path = .None }
+    out
+}
+
+/// Its main video stream, if it has one: the first in the file.
+pub fn Source.video_stream(s: Source) -> Option<view Stream> {
+    let best: Option<u64> = .None
+    for i in 0..s.media_streams.len() {
+        let m: view Stream = s.media_streams[i]
+        if m.kind != "Video" || m.is_external { continue }
+        if best is .Some(b) && s.media_streams[b].index <= m.index { continue }
+        best = .Some(i)
+    }
+    if best is .Some(b) { s.media_streams.get_view(b) } else { .None }
+}

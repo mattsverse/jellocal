@@ -1,0 +1,57 @@
+namespace jsystem
+
+test "only web links are opened, with what a URL can't hold escaped" {
+    assert web_link("https://jellyfin.org/a?b=c&d=%20#e") == .Some("https://jellyfin.org/a?b=c&d=%20#e")
+    assert web_link("HTTP://192.168.1.2:8096") == .Some("HTTP://192.168.1.2:8096")
+    assert web_link("https://u:p@host/") == .Some("https://u:p@host/")
+    assert web_link("https://example.org/é\"`") == .Some("https://example.org/%C3%A9%22%60")
+    assert web_link("http://é") == .Some("http://%C3%A9")
+    for bad in ["", "http", "http:/x", "https://", "https:///path", "https://?q", "https://:80/", "https://u@/", "file:///etc", "javascript:alert(1)", "--help", " https://a", "https://a b", "https://a\n", "https://a\0b", "httpsé://a"] {
+        assert web_link(bad) is .None
+    }
+}
+
+test "a picked folder's path comes out of its URI" {
+    assert path_of("file:///home/me/My%20Films%20%C3%A9+1") == .Some("/home/me/My Films é+1")
+    assert path_of("file://localhost/srv") == .Some("/srv")
+    assert path_of("file:///") == .Some("/")
+    // Another machine's, other schemes, bad escapes, not UTF-8, a NUL.
+    for bad in ["file://nas/films", "file://", "smb://nas/films", "/home", "", "file:///a%2", "file:///a%zz", "file:///%FF", "file:///a%00b"] {
+        assert path_of(bad) is .None
+    }
+}
+
+test "a Windows path starts from a drive or another machine" {
+    for good in ["C:\\", "d:/films", "C:\\Users\\é", "\\\\nas\\films"] { assert is_windows_path(good) }
+    for bad in ["", "C:", "C:films", "\\films", "/films", "\\\\", "1:\\", "films", "https://a"] { assert !is_windows_path(bad) }
+}
+
+test "the picker starts in the nearest folder that's there" {
+    provide { Native } {
+        if std.os.target() is .Windows {
+            assert nearest_folder("C:\\Windows\\no é\\such") == "C:\\Windows"
+            assert nearest_folder("C:\\no\\such") == "C:\\"
+        } else {
+            assert nearest_folder("/usr/no é/such") == "/usr"
+            assert nearest_folder("/no/such") == "/"
+        }
+        assert nearest_folder("usr") == "" && nearest_folder("") == ""
+    }
+}
+
+test "only web links and folders that are there are opened" {
+    provide { Native } {
+        assert (try open_link("file:///etc/passwd")).err() == .Some(.Invalid)
+        let s = System {}
+        assert (try s.pick_folder("a\0b", "/")).err() == .Some(.Invalid) && !s.picking
+        assert (try open_folder("usr")).err() == .Some(.Invalid)
+        assert (try open_folder("/no/such/folder")).err() == .Some(.Invalid)
+        assert (try open_folder("/etc/passwd")).err() == .Some(.Invalid)
+        // A file, and a folder no one has, where paths start with a drive.
+        assert (try open_folder("C:\\Windows\\win.ini")).err() == .Some(.Invalid)
+        assert (try open_folder("C:\\no\\such\\folder")).err() == .Some(.Invalid)
+        if std.os.target() is .Windows {
+            assert Native.is_folder("C:\\Windows") == 1 && Native.is_folder("C:\\Windows\\win.ini") == 0
+        }
+    }
+}

@@ -1,0 +1,187 @@
+/// The rules of playback.blood on a pretend pipeline, and what's read from caps.
+namespace jplayer
+
+/// The seeks made of a pretend pipeline, as (seconds, rate); it can refuse them all, or only those at
+/// another rate than 1x, as a stream the server can't seek in does.
+priv struct Pretend { seeks: Vec<(f64, f64)> = [], refuses_rates: bool = false, refuses_all: bool = false }
+
+priv fn Pretend.seek(mut t: Pretend, at: f64, rate: f64) -> bool {
+    t.seeks.push((at, rate))
+    !t.refuses_all && !(t.refuses_rates && rate != 1.0)
+}
+priv fn Pretend.preroll(mut t: Pretend, mut p: Playback) -> bool { finish_preroll(mut p, { at, rate, _ => t.seek(at, rate) }) }
+priv fn Pretend.go(mut t: Pretend, mut p: Playback, to: f64, exact: bool) { seek_to(mut p, to, exact, { at, rate, _ => t.seek(at, rate) }) }
+/// `here` is where it says it is; `.None` while a seek lands.
+priv fn Pretend.rate(mut t: Pretend, mut p: Playback, rate: f64, here: Option<f64>) -> bool {
+    play_at(mut p, rate, { last => Option.Some(here ?? last) }, { at, r, _ => t.seek(at, r) })
+}
+
+test "a rate asked for while loading rides the preroll seek" {
+    let (t, p) = (Pretend {}, Playback {})
+    assert t.rate(mut p, 1.5, .None)
+    assert t.seeks.is_empty()
+    assert !t.preroll(mut p)
+    assert t.seeks == [(0.0, 1.5)]
+}
+
+test "a rate asked for after the preroll seeks at once, and later seeks keep it" {
+    let (t, p) = (Pretend {}, Playback { start: 30.0 })
+    assert !t.preroll(mut p)
+    assert t.rate(mut p, 2.0, .Some(31.0))
+    // The same rate again seeks nothing.
+    assert t.rate(mut p, 2.0, .Some(31.0))
+    t.go(mut p, 10.0, false)
+    assert t.seeks == [(30.0, 1.0), (31.0, 2.0), (10.0, 2.0)]
+}
+
+test "a refused rate keeps the old one" {
+    let (t, p) = (Pretend { refuses_rates: true }, Playback {})
+    assert !t.preroll(mut p)
+    assert !t.rate(mut p, 2.0, .Some(5.0))
+    assert t.seeks == [(5.0, 2.0)] && p.rate == 1.0
+}
+
+test "a rate refused at the preroll plays at 1x from the start" {
+    let (t, p) = (Pretend { refuses_rates: true }, Playback { start: 30.0 })
+    assert t.rate(mut p, 2.0, .None)
+    assert t.preroll(mut p)
+    assert t.seeks == [(30.0, 2.0), (30.0, 1.0)]
+    assert p.rate == 1.0 && p.last_seek == 30.0 && p.refused_seek < 0.0
+}
+
+test "a rate waits for a replay after the end" {
+    let (t, p) = (Pretend {}, Playback {})
+    assert !t.preroll(mut p)
+    assert play_at(mut p, 1.5, { _ => Option<f64>.None }, { at, rate, _ => t.seek(at, rate) })
+    assert t.seeks.is_empty()
+    t.go(mut p, 0.0, false)
+    assert t.seeks == [(0.0, 1.5)]
+}
+
+test "a rate right after a seek, or another rate, starts where that went" {
+    let (t, p) = (Pretend {}, Playback { start: 30.0 })
+    assert !t.preroll(mut p)
+    assert t.rate(mut p, 1.5, .None)
+    t.go(mut p, 12.0, false)
+    assert t.rate(mut p, 2.0, .None) && t.rate(mut p, 1.25, .Some(60.0)) && t.rate(mut p, 1.75, .None)
+    assert t.seeks == [(30.0, 1.0), (30.0, 1.5), (12.0, 1.5), (12.0, 2.0), (60.0, 1.25), (60.0, 1.75)]
+}
+
+test "refused seeks survive until the app can retry them" {
+    let (t, p) = (Pretend { refuses_all: true }, Playback {})
+    t.go(mut p, 12.0, true)
+    assert !t.preroll(mut p)
+    assert p.refused_seek == 12.0
+    p.refused_seek = -1.0
+    t.go(mut p, 25.0, true)
+    assert p.refused_seek == 25.0
+    // A later seek supersedes a refusal.
+    t.refuses_all = false
+    t.go(mut p, 30.0, true)
+    assert p.refused_seek < 0.0 && p.last_seek == 30.0
+}
+
+test "seeks while loading wait for the preroll, and nothing owed seeks nothing" {
+    let (t, p) = (Pretend {}, Playback {})
+    // A drag (keyframe seeks), then letting go, which lands exactly.
+    t.go(mut p, 3.0, false)
+    t.go(mut p, 5.0, true)
+    assert t.seeks.is_empty() && expected(p) == 5.0
+    let exact = false
+    assert !finish_preroll(mut p, { at, rate, exactly => { exact = exactly; t.seek(at, rate) } })
+    assert t.seeks == [(5.0, 1.0)] && exact && expected(p) == 5.0
+    let (none, plain) = (Pretend {}, Playback {})
+    assert !none.preroll(mut plain)
+    assert none.seeks.is_empty()
+}
+
+test "a refused scrub isn't kept, only the exact seek after it" {
+    let (t, p) = (Pretend {}, Playback {})
+    assert !t.preroll(mut p)
+    t.refuses_all = true
+    t.go(mut p, 8.0, false)
+    assert p.refused_seek < 0.0 && p.last_seek == 0.0
+}
+
+test "a start within a second of the beginning is the beginning" {
+    assert resume_from(0.0) < 0.0 && resume_from(1.0) < 0.0
+    assert resume_from(1.5) == 1.5
+}
+
+test "pausing on the way to playing, or after the end, isn't a pause" {
+    assert status_reaching(STATE_PLAYING, false, LOADING) == Option<u32>.Some(PLAYING)
+    assert status_reaching(STATE_PAUSED, true, PLAYING) == Option<u32>.Some(PAUSED)
+    assert status_reaching(STATE_PAUSED, false, LOADING) is .None
+    assert status_reaching(STATE_PAUSED, true, ENDED) is .None
+    assert status_reaching(STATE_NULL, true, PLAYING) is .None
+}
+
+test "a missing plugin gets a hint, other errors don't" {
+    assert hint_for("No decoder available for type 'video/x-h265'.").contains("gst-libav")
+    assert hint_for("Your GStreamer installation is missing a plug-in.") == ""
+    assert hint_for("missing codec") != "" && hint_for("a plugin") != ""
+    assert hint_for("Could not open resource for reading.") == ""
+}
+
+priv fn depth_of(caps: str) -> Option<bool> needs { Native } {
+    let made = caps_of(caps)
+    let deep = is_ten_bit(made)
+    if made != 0 { Native.unref_mini(made) }
+    deep
+}
+
+/// Whether the sink takes NV12, and P010, once the stream has that depth.
+priv fn sink_takes(ten_bit: Option<bool>) -> (bool, bool) needs { Native } {
+    let sink = Native.new_caps(sink_caps(ten_bit))
+    let (nv12, p010) = (caps_of("video/x-raw, format=(string)NV12"), caps_of("video/x-raw, format=(string)P010_10LE"))
+    let both = (Native.meets(sink, nv12) != 0, Native.meets(sink, p010) != 0)
+    for caps in [sink, nv12, p010] { Native.unref_mini(caps) }
+    both
+}
+
+test "the sink takes the stream's depth once known" {
+    provide { Native } {
+        assert start_gstreamer() is .None
+        assert depth_of("video/x-h265,bit-depth-luma=(uint)10") == Option<bool>.Some(true)
+        assert depth_of("video/x-h264,profile=high-10") == Option<bool>.Some(true)
+        assert depth_of("video/x-h264,bit-depth-luma=(uint)8,profile=high") == Option<bool>.Some(false)
+        assert depth_of("video/x-ffv") is .None
+        assert depth_of("ANY") is .None && depth_of("EMPTY") is .None
+        assert sink_takes(.None) == (true, true)
+        assert sink_takes(.Some(true)) == (false, true)
+        assert sink_takes(.Some(false)) == (true, false)
+    }
+}
+
+priv fn peak_of(caps: str) -> f64 needs { Native } {
+    let made = caps_of(caps)
+    let light = Light {}
+    Native.caps_light(made, mut light)
+    Native.unref_mini(made)
+    peak_nits(light)
+}
+
+test "the peak is the content light level, else the mastering display's" {
+    provide { Native } {
+        assert start_gstreamer() is .None
+        // Primaries and white point, then the peak and floor in 0.0001 cd/m².
+        let mastering = ",mastering-display-info=(string)35400:14600:8500:39850:6550:2300:15635:16450:40000000:50"
+        assert peak_of("video/x-raw,content-light-level=(string)1000:400$mastering") == 1000.0
+        assert peak_of("video/x-raw$mastering") == 4000.0
+        assert peak_of("video/x-raw") == 0.0
+    }
+}
+
+test "HLS is told by the path, not the query" {
+    assert is_hls("http://h/videos/1/master.m3u8?api_key=x&SubtitleStreamIndex=2")
+    assert is_hls("http://h/MAIN.M3U8")
+    assert !is_hls("http://h/stream.mkv?next=a.m3u8")
+    assert !is_hls("")
+}
+
+test "formats times" {
+    assert format_time(0.0) == "0:00"
+    assert format_time(75.4) == "1:15"
+    assert format_time(3725.0) == "1:02:05"
+    assert format_time(-3.0) == "0:00"
+}

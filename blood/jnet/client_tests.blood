@@ -1,0 +1,198 @@
+namespace jnet
+
+test "server addresses are normalized" {
+    assert normalize_server_url("jelly.local:8096") == Option<str>.Some("http://jelly.local:8096")
+    assert normalize_server_url(" https://media.example.com/ ") == Option<str>.Some("https://media.example.com")
+    assert normalize_server_url("https://media.example.com/web/#/home.html") == Option<str>.Some("https://media.example.com")
+    assert normalize_server_url("https://example.com/jellyfin/web/") == Option<str>.Some("https://example.com/jellyfin")
+    assert normalize_server_url("https://example.com/webby") == Option<str>.Some("https://example.com/webby")
+    assert normalize_server_url("   ") is .None
+}
+
+test "the header names the device and token" {
+    let h = account("http://x").header()
+    assert h.starts_with("MediaBrowser Client=\"Jellocal\"")
+    assert h.contains("Device=\"Mac 'mini'\", DeviceId=\"dev\"")
+    assert h.ends_with("Token=\"tok\"")
+    assert !Account {}.header().contains("Token")
+}
+
+priv fn pascal(json: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    pascalize(mut bytes)
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "only keys are made PascalCase" {
+    assert pascal("{\"serverName\" : \"home\", \"list\":[\"a\",{\"b\":\"c: d\"}],\"Id\":1,\"éa\":2}") == "{\"ServerName\" : \"home\", \"List\":[\"a\",{\"B\":\"c: d\"}],\"Id\":1,\"éa\":2}"
+    // An escaped quote doesn't end a string, and an escaped backslash doesn't hide the end of one.
+    assert pascal("{\"a\":\"say \\\"b\\\": c\",\"d\\\\\":\"e\\\\\",\"f\":0}") == "{\"A\":\"say \\\"b\\\": c\",\"D\\\\\":\"e\\\\\",\"F\":0}"
+    // Cut short, as a broken answer is.
+    assert pascal("{\"a") == "{\"a" && pascal("\"\\") == "\"\\" && pascal("\"") == "\"" && pascal("") == ""
+}
+
+test "camelCase answers are read" {
+    provide { http.Client.Stub(stubbed([
+        ("/System/Info/Public", 200, "{\"serverName\":\"Home\",\"version\":\"12.4.0\",\"id\":\"abc\"}")
+        ("/UserViews", 200, "{\"items\":[{\"id\":\"1\",\"name\":\"A\",\"type\":\"Movie\",\"imageTags\":{\"primary\":\"t\"}}],\"totalRecordCount\":1}")
+        ("/QuickConnect/Enabled", 200, "true")
+    ])) } {
+        let a = account("http://srv")
+        assert public_info(a)? == jf.SystemInfo { server_name: "Home", version: "12.4.0", id: "abc" }
+        let items = views(a)?
+        assert items[0].kind == "Movie" && items[0].image_tags.primary == Option<str>.Some("t")
+        assert quick_connect_enabled(a)?
+    }
+}
+
+test "signing in with quick connect" {
+    provide { http.Client.Stub(stubbed([
+        ("/QuickConnect/Initiate", 200, "{\"Secret\":\"s\",\"Code\":\"123\",\"Authenticated\":false}")
+        ("/QuickConnect/Connect", 200, "{\"Secret\":\"s\",\"Authenticated\":true}")
+        ("/Users/AuthenticateWithQuickConnect", 200, "{\"User\":{\"Id\":\"u\",\"Name\":\"Ann\"},\"AccessToken\":\"t\",\"ServerId\":\"srv\"}")
+        ("/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\",\"Policy\":{\"EnableContentDownloading\":true}}")
+        ("/Sessions/Logout", 204, "")
+    ])) } {
+        let a = account("http://srv")
+        assert quick_connect_initiate(a)?.code == "123"
+        assert quick_connect_state(a, "a&b")?.authenticated
+        assert asked(1) == "/QuickConnect/Connect?secret=a%26b"
+        assert authenticate_with_quick_connect(a, "a\"b")?.access_token == "t"
+        assert sent(2) == "{\"Secret\":\"a\\\"b\"}"
+        assert (current_user(a)?.policy ?? jf.Policy {}).enable_content_downloading
+        logout(a)?
+        assert http.ClientStubCtrl.requests()[4].method == http.Method.Post
+    }
+}
+
+test "statuses say what's wrong" {
+    provide { http.Client.Stub(stubbed([("/a", 401, ""), ("/b", 403, ""), ("/c", 500, "{}"), ("/d", 200, "<html>")])) } {
+        let a = account("http://srv")
+        assert (try get_json<jf.User>(a, "/a")) == Result<jf.User, ApiError>.Err(.Unauthorized)
+        assert (try get_json<jf.User>(a, "/b")) == Result<jf.User, ApiError>.Err(.Forbidden)
+        assert (try get_json<jf.User>(a, "/c")) == Result<jf.User, ApiError>.Err(.Status(500))
+        assert (try get_json<jf.User>(a, "/d")) is .Err(.Other(_))
+        // The stub has no route: the connection fails.
+        assert (try get_json<jf.User>(a, "/e")) is .Err(.Unreachable(_))
+        assert (try views(Account { base: "http://srv" })) is .Err(.Unauthorized)
+    }
+}
+
+test "what an item's page shows, and what's like it" {
+    provide { http.Client.Stub(stubbed([
+        ("/Items/e1", 200, "{\"id\":\"e1\",\"name\":\"Pilot\",\"type\":\"Episode\",\"taglines\":[\"It begins.\"],\"genres\":[\"Drama\"],\"studios\":[{\"name\":\"HBO\",\"id\":\"st\"}],\"officialRating\":\"TV-MA\",\"communityRating\":8.6,\"backdropImageTags\":[],\"parentBackdropItemId\":\"show\",\"parentBackdropImageTags\":[\"bd\"],\"people\":[{\"id\":\"p\",\"name\":\"Ann\",\"role\":\"Kim\",\"type\":\"Actor\",\"primaryImageTag\":\"pt\"}],\"userData\":{\"playbackPositionTicks\":0,\"played\":false,\"unplayedItemCount\":2}}")
+        ("/Items/e1/Similar", 200, "{\"items\":[{\"id\":\"m2\",\"name\":\"Other\",\"type\":\"Movie\"}],\"totalRecordCount\":1}")
+    ])) } {
+        let a = account("http://srv")
+        let item = details(a, "e1")?
+        assert item.genres == ["Drama"] && item.studios[0].name == "HBO"
+        assert item.official_rating == Option<str>.Some("TV-MA") && item.community_rating == Option<f64>.Some(8.6)
+        // An episode shows its series' backdrop.
+        assert item.backdrop() is .Some(found) && found.0 == "show" && found.1 == "bd"
+        assert item.people[0].primary_image_tag == Option<str>.Some("pt")
+        assert (item.user_data ?? jf.UserData {}).unplayed_item_count == Option<u32>.Some(2)
+        assert similar(a, "e1", 12)?[0].id == "m2"
+        assert Art.backdrop("show", "bd").path() == "/Items/show/Images/Backdrop/0?tag=bd&maxWidth=1920&quality=85"
+    }
+}
+
+test "a server without media segments has none" {
+    provide { http.Client.Stub(stubbed([("/MediaSegments/i1", 404, ""), ("/MediaSegments/i2", 500, "")])) } {
+        assert media_segments(account("http://srv"), "i1")?.is_empty()
+        assert (try media_segments(account("http://srv"), "i2")) is .Err(.Status(500))
+    }
+}
+
+test "chapters and segments, each on its own" {
+    provide { std.sys.Stdio.Null, http.Client.Stub(stubbed([
+        ("/Items/i1", 200, "{\"id\":\"i1\",\"chapters\":[{\"startPositionTicks\":0,\"name\":\"Start\"},{\"startPositionTicks\":600000000,\"name\":\"Main\"}]}")
+        ("/MediaSegments/i1", 200, "{\"items\":[{\"id\":\"s\",\"itemId\":\"i1\",\"type\":\"Intro\",\"startTicks\":0,\"endTicks\":450000000}]}")
+        ("/Items/i2", 200, "{\"Id\":\"i2\",\"Chapters\":[{\"StartPositionTicks\":0,\"Name\":\"Start\"}]}")
+        ("/MediaSegments/i2", 500, "")
+    ])) } {
+        let a = account("http://srv")
+        let both = markers(a, "i1")
+        assert both.chapters is .Some(c) && c.len() == 2 && c[1].name == Option<str>.Some("Main")
+        assert both.segments is .Some(s) && s.len() == 1 && s[0].segment_kind() == jf.SegmentKind.Intro
+        let one = markers(a, "i2")
+        assert one.chapters is .Some(c) && c.len() == 1
+        assert one.segments is .None // unknown, not none
+    }
+}
+
+test "listings by id keep the order asked for" {
+    provide { http.Client.Stub(stubbed([("/Items", 200, "{\"Items\":[{\"Id\":\"a\"},{\"Id\":\"c\"},{\"Id\":\"b\"}],\"TotalRecordCount\":3}")])) } {
+        let a = account("http://srv")
+        assert [i.id.clone() for i in items_in_order(a, ["c", "gone", "b", "a"])?] == ["c", "b", "a"]
+        assert asked(0).starts_with("/Items?userId=u&ids=c%2Cgone%2Cb%2Ca&fields=")
+        assert shuffled_ids(a, "&sortBy=Random")? == ["a", "c", "b"]
+        assert asked(1) == "/Items?userId=u&sortBy=Random&enableImages=false&enableUserData=false"
+        assert user_data(a, ["a"])?.len() == 3 && asked(2) == "/Items?userId=u&ids=a&fields=UserData"
+        assert items_in_order(a, [])?.is_empty() && user_data(a, [])?.is_empty()
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "searching, filters and what plays next" {
+    provide { http.Client.Stub(stubbed([
+        ("/Items", 200, "{\"Items\":[{\"Id\":\"x\"}]}"), ("/Shows/s/Episodes", 200, "{\"Items\":[{\"Id\":\"e\"}]}")
+        ("/Items/Filters", 200, "{\"genres\":[\"Drama\"],\"years\":[1999],\"officialRatings\":[\"PG\"]}")
+    ])) } {
+        let a = account("http://srv")
+        assert search(a, "a & b", 5)?[0].id == "x" && asked(0).contains("&searchTerm=a%20%26%20b&recursive=true") && asked(0).contains("&limit=5&")
+        assert sequence(a, jf.Item { kind: "Episode", series_id: .Some("s") })?[0].id == "e" && asked(1).ends_with("&isMissing=false")
+        assert sequence(a, jf.Item { kind: "Audio", album_id: .Some("al") })?[0].id == "x" && asked(2).contains("&parentId=al&includeItemTypes=Audio")
+        assert sequence(a, movie())?.is_empty() && http.ClientStubCtrl.request_count() == 3
+        let library = jf.Item { id: "lib", kind: "CollectionFolder", collection_type: .Some("movies") }
+        assert filter_options(a, library)? == jf.FilterOptions { genres: ["Drama"], years: [1999], official_ratings: ["PG"] }
+        assert asked(3) == "/Items/Filters?userId=u&parentId=lib&includeItemTypes=Movie"
+    }
+}
+
+test "a position is set with the time it was watched" {
+    provide { http.Client.Stub(stubbed([("/UserItems/i1/UserData", 200, "{}")])) } {
+        let a = account("http://srv")
+        set_user_data(a, "i1", 1.5, true, .Some(0))?
+        assert asked(0) == "/UserItems/i1/UserData?userId=u"
+        assert sent(0) == "{\"PlaybackPositionTicks\":15000000,\"Played\":true,\"LastPlayedDate\":\"1970-01-01T00:00:00Z\"}"
+        set_user_data(a, "i1", -3.0, false, .None)?
+        assert sent(1) == "{\"PlaybackPositionTicks\":0,\"Played\":false,\"LastPlayedDate\":null}"
+    }
+}
+
+test "a backdrop is cached apart from a poster with the same tag" {
+    let paths = jstore.Paths { root: "/r" }
+    let poster = Art.primary("item", "tag")
+    assert poster.file(paths) != Art.backdrop("item", "tag").file(paths)
+    // Posters keep the names downloads already point to.
+    assert poster.file(paths) == paths.image_file("item", "tag") && poster.file_name() == "item-tag.img"
+}
+
+test "a lost connection is a server that can't be reached" {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks } {
+        let at = listener()?
+        defer std.sys.Net.close_quiet(move at)
+        let a = account("http://127.0.0.1:${std.sys.Net.local_port(at)?}")
+        scope {
+            let server = fork { serve(at, [cut_short("{\"Items\":", 100), "", reply("200 OK", "{\"Items\":[]}")]) }
+            provide { http.Client.Reactor(local()) } {
+                // Cut partway, closed without a word, then back.
+                assert (try views(a)) is .Err(.Unreachable(_))
+                assert (try views(a)) is .Err(.Unreachable(_))
+                assert (try views(a)) is .Ok(_)
+            }
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.err(.Get, .Any, .Timeout { phase: .Total }))) } {
+        assert (try views(account("http://srv"))) == Result<Vec<jf.Item>, ApiError>.Err(.Unreachable("it took too long to answer"))
+    }
+}
+
+test "this computer has a name" {
+    provide { std.sys.Host } {
+        assert device_name({ n => if n == "COMPUTERNAME" { .Some("PC") } else { .Some("") } }) == "PC"
+        let own = device_name({ _ => .None })
+        assert !own.is_empty() && !own.contains("\n")
+    }
+}

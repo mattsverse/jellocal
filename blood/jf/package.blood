@@ -1,0 +1,2 @@
+/// Jellyfin types and the rules over them. No I/O.
+Package { name: "jf" }

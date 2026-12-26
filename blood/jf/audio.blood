@@ -1,0 +1,152 @@
+/// Audio tracks: naming them for the menus, and choosing one by the user's preferred language.
+///
+/// A track is known by its Jellyfin stream index (what `AudioStreamIndex` takes). Languages are
+/// compared by name, so the two ISO 639-2 codes some languages have (`fre`/`fra`) and the
+/// two-letter ones (`fr`) count as the same.
+namespace jf
+
+/// One audio track as the menus show it.
+@derive(Eq)
+pub struct AudioTrack {
+    /// The stream's index in the file, as Jellyfin numbers streams.
+    pub index: i32 = 0
+    /// "English · AC3 5.1 · Commentary". Unique within a source's tracks.
+    pub label: str = ""
+    pub language: Option<str> = .None
+}
+
+/// Its audio tracks in the file's order, each with a label no other track has.
+pub fn Source.audio_tracks(s: Source) -> Vec<AudioTrack> {
+    let streams = s.audio_streams()
+    let labels: Vec<str> = [audio_label(a) for a in streams]
+    let tracks: Vec<AudioTrack> = []
+    for i in 0..streams.len() {
+        let label = labels[i].clone()
+        let repeated = labels.count({ other => other == labels[i] }) > 1
+        tracks.push(AudioTrack {
+            index: streams[i].index
+            label: if repeated { "$label · Track ${i + 1}" } else { label }
+            language: known_language(streams[i])
+        })
+    }
+    tracks
+}
+
+/// The track to play or keep: the first in the `preferred` language (the one flagged default when
+/// several are), else the one the server would play.
+pub fn Source.pick_audio(s: Source, preferred: Option<str>) -> Option<i32> {
+    let audio = s.audio_streams()
+    let server_default = s.file_default_audio()
+    if s.default_audio_stream_index is .Some(i) && s.audio_ordinal(i) is .Some(_) { server_default = .Some(i) }
+    let .Some(want) = preferred else { return server_default }
+    let first: Option<i32> = .None
+    let flagged: Option<i32> = .None
+    for a in audio {
+        let .Some(language) = known_language(a) else { continue }
+        if !same_language(language, want) { continue }
+        if server_default == Option<i32>.Some(a.index) { return server_default }
+        if flagged is .None && a.is_default { flagged = .Some(a.index) }
+        if first is .None { first = .Some(a.index) }
+    }
+    if flagged is .Some(_) { flagged } else if first is .Some(_) { first } else { server_default }
+}
+
+/// Where the track with stream `index` comes among the file's audio tracks (0 for the first),
+/// which is how players that switch within the file number them.
+pub fn Source.audio_ordinal(s: Source, index: i32) -> Option<u64> {
+    s.audio_streams().find_index({ a => a.index == index })
+}
+
+/// The language a stream is tagged with, unless it's missing or "undetermined".
+priv fn known_language(s: Stream) -> Option<str> {
+    if s.language is .Some(l) && !is_blank(l) && !trimmed(l).eq_ignore_ascii_case("und") { return .Some(trimmed(l).to_owned()) }
+    .None
+}
+
+pub fn same_language(a: str, b: str) -> bool {
+    if language_name(a) is .Some(x) && language_name(b) is .Some(y) { return x == y }
+    a.eq_ignore_ascii_case(b)
+}
+
+/// "English · AC3 5.1 · Commentary": language, codec and channels, and the track's own title when
+/// it says something more.
+priv fn audio_label(s: Stream) -> str {
+    let language = "Unknown language"
+    if known_language(s) is .Some(code) { language = language_name(code) ?? code.ascii_upper_str() }
+    let parts: Vec<str> = [language.clone()]
+    let tech: Vec<str> = []
+    if s.codec is .Some(codec) { tech.push(audio_codec_name(codec)) }
+    if channel_name(s) is .Some(channels) { tech.push(channels) }
+    if !tech.is_empty() { parts.push(std.text.join(tech, " ")) }
+    if s.title is .Some(title) && !is_blank(title) && !trimmed(title).eq_ignore_ascii_case(language) { parts.push(trimmed(title).to_owned()) }
+    std.text.join(parts, " · ")
+}
+
+priv fn audio_codec_name(codec: str) -> str {
+    match codec.ascii_lower_str() {
+        "eac3" => "E-AC3"
+        "truehd" => "TrueHD"
+        "opus" => "Opus"
+        "vorbis" => "Vorbis"
+        c if c.starts_with("pcm") => "PCM"
+        _ => codec.ascii_upper_str()
+    }
+}
+
+/// "Stereo", "5.1": the layout when the server names one, else what the channel count implies.
+priv fn channel_name(s: Stream) -> Option<str> {
+    let count = s.channels ?? 0
+    if s.channel_layout is .Some(named) {
+        // "5.1(side)" is 5.1 to a listener.
+        let layout = folded(named.split("(")[0])
+        if layout == "mono" { return .Some("Mono") }
+        if layout == "stereo" { return .Some("Stereo") }
+        if layout.contains(".") { return .Some(layout) }
+    } else {
+        if count == 1 { return .Some("Mono") }
+        if count == 2 { return .Some("Stereo") }
+    }
+    match count {
+        0 => .None
+        6 => .Some("5.1")
+        8 => .Some("7.1")
+        n => .Some("$n ch")
+    }
+}
+
+/// The English name of a language from its ISO 639-1 or 639-2 code, for the common ones.
+pub fn language_name(code: str) -> Option<str> {
+    match folded(code) {
+        "eng" | "en" => .Some("English")
+        "fre" | "fra" | "fr" => .Some("French")
+        "ger" | "deu" | "de" => .Some("German")
+        "spa" | "es" => .Some("Spanish")
+        "ita" | "it" => .Some("Italian")
+        "por" | "pt" => .Some("Portuguese")
+        "dut" | "nld" | "nl" => .Some("Dutch")
+        "jpn" | "ja" => .Some("Japanese")
+        "kor" | "ko" => .Some("Korean")
+        "chi" | "zho" | "zh" => .Some("Chinese")
+        "rus" | "ru" => .Some("Russian")
+        "ukr" | "uk" => .Some("Ukrainian")
+        "pol" | "pl" => .Some("Polish")
+        "cze" | "ces" | "cs" => .Some("Czech")
+        "hun" | "hu" => .Some("Hungarian")
+        "gre" | "ell" | "el" => .Some("Greek")
+        "tur" | "tr" => .Some("Turkish")
+        "ara" | "ar" => .Some("Arabic")
+        "heb" | "he" => .Some("Hebrew")
+        "hin" | "hi" => .Some("Hindi")
+        "tha" | "th" => .Some("Thai")
+        "swe" | "sv" => .Some("Swedish")
+        "nor" | "nob" | "nno" | "no" | "nb" | "nn" => .Some("Norwegian")
+        "dan" | "da" => .Some("Danish")
+        "fin" | "fi" => .Some("Finnish")
+        "ice" | "isl" | "is" => .Some("Icelandic")
+        "rum" | "ron" | "ro" => .Some("Romanian")
+        "cat" | "ca" => .Some("Catalan")
+        "vie" | "vi" => .Some("Vietnamese")
+        "ind" | "id" => .Some("Indonesian")
+        _ => .None
+    }
+}

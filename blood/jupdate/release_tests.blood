@@ -1,0 +1,140 @@
+namespace jupdate
+
+priv fn listed(tag: str, body: str) -> Listed {
+    Listed { tag_name: tag.clone(), body: .Some(body.clone()), html_url: "https://github.com/owner/jellocal/releases/tag/$tag" }
+}
+
+priv fn nightly(tag: str, body: str) -> Listed { Listed { prerelease: true, ..listed(tag, body) } }
+
+/// The versions whose changes are shown, spaced; "none" with no update.
+priv fn shown(listing: Vec<Listed>, current: str, track: jf.Channel) -> str {
+    let .Some(a) = newer(listing, v(current), track) else { return "none" }
+    std.text.join(a.changes.map { c => "${c.version}" }, " ")
+}
+
+priv fn latest(listing: Vec<Listed>, current: str, track: jf.Channel) -> str {
+    let .Some(a) = newer(listing, v(current), track) else { return "none" }
+    "${a.latest.version}"
+}
+
+priv fn changelog(listing: Vec<Listed>, current: str, track: jf.Channel) -> str {
+    let .Some(a) = newer(listing, v(current), track) else { return "none" }
+    a.changelog()
+}
+
+test "nothing newer is no update" {
+    assert newer([listed("v0.1.0", ""), listed("v0.0.9", "")], v("0.1.0"), .Stable) is .None
+}
+
+test "the newest release wins and every skipped changelog is kept" {
+    let releases: Vec<Listed> = [
+        listed("v0.2.0", "## [0.2.0](link) (2026-11-20)\n\n### Features\n\n* a"),
+        listed("v0.3.0", "## [0.3.0](link) (2026-11-27)\n\n### Bug Fixes\n\n* b"),
+        listed("v0.1.0", "## 0.1.0\n\n* old"),
+        nightly("v0.4.0", "pre"),
+        Listed { draft: true, ..listed("v0.5.0", "draft") },
+        listed("nightly", "not a version"),
+    ]
+    assert latest(releases, "0.1.0", .Stable) == "0.3.0"
+    // Newest first, without the running version, drafts or pre-releases.
+    assert shown(releases, "0.1.0", .Stable) == "0.3.0 0.2.0"
+    assert changelog(releases, "0.1.0", .Stable) ==
+        "## [0.3.0](link) (2026-11-27)\n\n### Bug Fixes\n\n* b\n\n## [0.2.0](link) (2026-11-20)\n\n### Features\n\n* a"
+}
+
+test "nightlies are offered only on the nightly track" {
+    let releases: Vec<Listed> = [
+        listed("v0.2.0", ""),
+        nightly("v0.2.1-nightly.202611180300", ""),
+        nightly("v0.3.0-rc.1", ""),
+        // Published as a release by mistake: not one.
+        listed("v0.2.1-nightly.202611190300", ""),
+    ]
+    assert latest(releases, "0.1.0", .Stable) == "0.2.0"
+    assert latest(releases, "0.2.0", .Stable) == "none"
+    assert latest(releases, "0.2.0", .Nightly) == "0.2.1-nightly.202611180300"
+    assert latest(releases, "0.2.1-nightly.202611170300", .Nightly) == "0.2.1-nightly.202611180300"
+    // The newest nightly is running.
+    assert latest(releases, "0.2.1-nightly.202611180300", .Nightly) == "none"
+    // Back on stable, a nightly waits for the next release rather than going back.
+    assert latest(releases, "0.2.1-nightly.202611180300", .Stable) == "none"
+}
+
+test "highlights link to each full changelog and keep skipped nightlies" {
+    let releases: Vec<Listed> = []
+    for version in ["0.6.1-nightly.2", "0.6.1-nightly.1", "0.6.0"] {
+        let body = "## $version\r\n\r\n- Highlight\r\n\r\n<details>\r\n<summary>Full changelog</summary>\r\n\r\n* original\r\n\r\n</details>\r\n"
+        releases.push(if version.contains("nightly") { nightly("v$version", body) } else { listed("v$version", body) })
+    }
+    let .Some(available) = newer(releases, v("0.5.0"), .Nightly) else { assert false; return }
+    assert available.changes.len() == 3
+    for c in available.changes {
+        assert c.notes == "## ${c.version}\r\n\r\n- Highlight\n\n[Full changelog](https://github.com/owner/jellocal/releases/tag/v${c.version})"
+    }
+}
+
+test "unrelated details are left alone" {
+    let body = "## 0.6.0\n\n<details>\n<summary>Installation</summary>\n\nHelp\n</details>"
+    assert changelog([listed("v0.6.0", body)], "0.5.0", .Stable) == body
+}
+
+test "incremental nightlies keep skipped changes until the first cumulative entry" {
+    let releases: Vec<Listed> = [
+        nightly("v0.6.1-nightly.2", "## What's Changed\n* a\n* b"),
+        nightly("v0.6.1-nightly.4", "## 0.6.1-nightly.4\n\n* d"),
+        nightly("v0.6.1-nightly.1", "## What's Changed\n* a"),
+        nightly("v0.6.1-nightly.3", "## 0.6.1-nightly.3\r\n\r\n* c"),
+        listed("v0.6.0", "## 0.6.0\n\n* stable"),
+        nightly("v0.5.1-nightly.1", "## 0.5.1-nightly.1\n\n* stable"),
+    ]
+    let recent = "## 0.6.1-nightly.4\n\n* d\n\n## 0.6.1-nightly.3\r\n\r\n* c"
+    assert changelog(releases, "0.6.1-nightly.2", .Nightly) == recent
+    assert changelog(releases, "0.5.0", .Nightly) == "$recent\n\n## What's Changed\n* a\n* b\n\n## 0.6.0\n\n* stable"
+}
+
+test "older nightlies' notes are not repeated" {
+    // Legacy nightlies run from the last release, so the newer one lists both changes.
+    let two: Vec<Listed> = [nightly("v0.6.1-nightly.202612131617", "* a\n* b"), nightly("v0.6.1-nightly.202612131527", "* a")]
+    assert shown(two, "0.6.1-nightly.202612121544", .Nightly) == "0.6.1-nightly.202612131617"
+    // Releases keep their notes; a release covers the nightlies before it.
+    let mixed: Vec<Listed> = [
+        nightly("v0.6.1-nightly.202612131617", "* c"),
+        listed("v0.6.0", "## 0.6.0\n\n* a\n* b"),
+        nightly("v0.6.0-nightly.202612101200", "* a"),
+        listed("v0.5.1", "## 0.5.1\n\n* z"),
+    ]
+    assert shown(mixed, "0.5.0", .Nightly) == "0.6.1-nightly.202612131617 0.6.0 0.5.1"
+}
+
+test "tracks are saved by name" {
+    assert std.json.encode(jf.Channel.Nightly) == "\"nightly\"" && track_label(.Nightly) == "Nightly"
+    assert std.json.decode<jf.Channel>("\"stable\"")? == jf.Channel.Stable
+    assert (try std.json.decode<jf.Channel>("\"beta\"")) is .Err(_)
+}
+
+test "changelogs without a heading get one" {
+    assert changelog([listed("v0.3.0", "  \n"), listed("v0.2.0", "* a fix")], "0.1.0", .Stable) ==
+        "## 0.3.0\n\nNo changes were noted.\n\n## 0.2.0\n\n* a fix"
+}
+
+test "GitHub listings parse" {
+    let json = """
+        [{
+            "tag_name": "v0.2.0", "name": "Postden 0.2.0", "body": null,
+            "html_url": "https://github.com/owner/jellocal/releases/tag/v0.2.0",
+            "draft": false, "prerelease": false,
+            "assets": [{"name": "SHA256SUMS", "browser_download_url": "https://example.com/SHA256SUMS", "size": 1}]
+        }]
+        """
+    let .Some(available) = newer(parse_releases(json)?, v("0.1.0"), .Stable) else { assert false; return }
+    assert available.latest.asset("SHA256SUMS") is .Some(sums) && sums.url == "https://example.com/SHA256SUMS"
+    assert available.latest.asset("other") is .None
+    assert (try parse_releases("{\"message\":\"rate limited\"}")) is .Err(_)
+    assert (try parse_releases("[{\"tag_name\":\"v1.0.0\"}]")) is .Err(_)
+}
+
+test "errors say what to do" {
+    assert Error.of_status(200) is .None
+    assert Error.of_status(404) is .Some(e) && e.message() == "this update is no longer available; check for updates again"
+    assert Error.of_status(503) is .Some(e) && e.message() == "couldn't reach GitHub: http status: 503"
+}

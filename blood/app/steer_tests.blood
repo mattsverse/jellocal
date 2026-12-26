@@ -1,0 +1,47 @@
+namespace jellocal
+
+priv fn spot(n: u64, x: f32, y: f32) -> Spot { Spot { id: ui.key("k").index(n), at: ui.Rect { x, y, w: 160.0, h: 240.0 } } }
+
+/// Three columns, two rows and one card in a third.
+priv fn cards() -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for i in 0..7u64 { out.push(spot(i, 28.0 + (i % 3).to_f32() * 182.0, 100.0 + (i / 3).to_f32() * 310.0)) }
+    out
+}
+
+priv fn goes(from: u64, way: Way) -> Option<u64> {
+    let all = cards()
+    let .Some(to) = nearest(all, all[from], way) else { return .None }
+    for i in 0..all.len() { if all[i].id == to.id { return .Some(i) } }
+    .None
+}
+
+test "the arrows follow rows and columns" {
+    assert goes(0, .Right) == Option<u64>.Some(1)
+    assert goes(1, .Down) == Option<u64>.Some(4)
+    assert goes(4, .Up) == Option<u64>.Some(1)
+    assert goes(5, .Left) == Option<u64>.Some(4)
+}
+
+test "a row's end is an end, and a short last row is still reached" {
+    assert goes(2, .Right) is .None
+    assert goes(0, .Left) is .None
+    assert goes(5, .Down) == Option<u64>.Some(6)
+}
+
+test "with nothing focused the page's first control takes it, or the header's going up" {
+    let all = cards()
+    let head = Spot { id: ui.key("head"), at: ui.Rect { x: 900.0, y: 12.0, w: 60.0, h: 32.0 } }
+    all.push(head)
+    let .Some(page) = first(all, .Down) else { assert false; return }
+    assert page.id == all[0].id
+    let .Some(top) = first(all, .Up) else { assert false; return }
+    assert top.id == head.id
+}
+
+test "revealing scrolls only as far as it has to" {
+    let seen = ui.Rect { x: 0.0, y: 56.0, w: 1100.0, h: 664.0 }
+    assert reveal(ui.Rect { x: 0.0, y: 200.0, w: 10.0, h: 100.0 }, seen, 300.0) == 300.0
+    assert reveal(ui.Rect { x: 0.0, y: 700.0, w: 10.0, h: 100.0 }, seen, 300.0) == 404.0
+    assert reveal(ui.Rect { x: 0.0, y: 20.0, w: 10.0, h: 100.0 }, seen, 10.0) == 0.0
+}

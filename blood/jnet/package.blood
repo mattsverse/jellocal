@@ -1,0 +1,11 @@
+/// Jellyfin's API over HTTP, and downloads.
+Package {
+    name: "jnet"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env, .Net]
+    deps: [
+        Dep { name: "jf", source: .Path { path: "../jf" } },
+        Dep { name: "jstore", source: .Path { path: "../jstore" }, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}
