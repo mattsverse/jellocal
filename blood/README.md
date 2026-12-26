@@ -1,6 +1,6 @@
 # Jellocal in Blood
 
-The app in `../src`, rebuilt in [Blood](https://github.com/anomalyco/blood) 0.0.19 on its own UI library, to compare the two
+The app in `../src`, rebuilt in [Blood](https://github.com/anomalyco/blood) 0.0.23 on its own UI library, to compare the two
 (`../bench`). It opens the same `jellocal.db` and keeps tokens in the same Keychain entries. An experiment, not a release: Blood is
 pre-alpha and its TLS is unaudited.
 
@@ -24,7 +24,7 @@ Tests: `blood test jf`, and so on per package. `app`'s drive its pages without a
 ## Different from the Rust app
 
 - An update is announced and its page opened, never installed: there are no Blood releases to install.
-- Rows wider than the window move along by whole cards, with buttons at their end, since Blood UI doesn't scroll sideways.
+- Rows wider than the window move along by whole cards, by swiping, the arrows or buttons at their end, since Blood UI doesn't scroll sideways.
 - HDR goes to a video layer of the system's under the window, on an HDR display only, and needs no restart. On Windows its white is as
   bright as the desktop's; on Linux it's brought down to SDR. Checked with HDR files, but not yet seen on a display offering more than
   SDR white.
@@ -34,22 +34,20 @@ Tests: `blood test jf`, and so on per package. `app`'s drive its pages without a
 On Windows a second copy opened by mistake can't use the database, which its SQLite library lets one program open at a time there: it says
 so, and keeps nothing.
 
-What Blood UI 0.0.19 lacks on Linux, and what the app does about it: it can't watch a descriptor, so the main loop looks at the wake
-pipe every 16 ms (4 while playing), as it does on Windows; it has no textures to bind, so each video frame replaces a picture; it draws no symbols, so
-`app/icons.blood` does; and it holds 256 pictures, so the cache stops at 220.
+What Blood UI 0.0.23 lacks on Linux, and what the app does about it: it has no textures to bind, so each video frame replaces a
+picture; it draws no symbols, so `app/icons.blood` does; and it holds 256 pictures, so the cache stops at 220. On Windows it can't watch
+a descriptor, so a wake from another thread ends the window's wait itself (`app/native/wake.c`).
 
-On Linux, `blood build` needs Clang 19 or later, wgpu-native v29 in `/usr/local`, and a way round a bug in Blood 0.0.19: it compiles
-its own `ui` package's C with inline assembly turned off, which that package's Linux code needs.
+On Linux, `blood build` needs Clang 19 or later, wgpu-native v29 in `/usr/local`, and a way round
+[a bug in Blood](https://github.com/anomalyco/blood/issues/229): it compiles its own `ui` package's C with inline assembly turned off, which
+that package's Linux code needs. `../.github/workflows/blood.yml` sets all of it up, on Windows too, and runs the tests and the app.
 
 On Windows it needs Visual Studio's build tools, LLVM's Clang and GStreamer's MSVC build, whose folders `INCLUDE`, `LIB` and `PATH` have
-to name (`jplayer/package.blood` says which), Git with `core.autocrlf` off, and a `package.lock` made there with `blood pkg lock`:
-Blood's hashes of some packages differ from the ones made on macOS and Linux. To ship it, from a prompt with those tools:
+to name (`jplayer/package.blood` says which) and Git with `core.autocrlf` off. To ship it, from a prompt with those tools:
 
 ```bat
 blood build jellocal.main -o dist\jellocal.exe
-editbin /subsystem:windows dist\jellocal.exe
 python ..\scripts\gstreamer.py bundle --root C:\gstreamer --dest dist --binary dist\jellocal.exe
 ```
 
-`editbin` is for the console window Blood 0.0.19 would open beside the app, having no option against it. Nor can its `ui.desktop` be
-linked there (it refuses LLVM's own `intrin.h`, which that package includes), so `jsystem` does that package's part everywhere.
+Blood's `ui.desktop` can't be built there with a recent Clang ([a bug](https://github.com/anomalyco/blood/issues/214)), so `jsystem` does that package's part everywhere.

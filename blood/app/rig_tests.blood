@@ -106,7 +106,7 @@ test "a row wider than the window goes along as focus passes its end" {
     }
 }
 
-fn swipe(mut s: App, row: str, dx: f32) needs { std.sys.Fs, jplayer.Native } { s.on(Msg.Swipe { row: row.clone(), dx, card: 100.0 }) }
+fn swipe(mut s: App, row: str, dx: f32) needs { std.sys.Fs, jplayer.Native } { s.on(Msg.Swipe { row: row.clone(), dx, card: 100.0, last: 5 }) }
 
 test "a trackpad takes a row along by as many cards as it moves over" {
     provide { std.sys.Host, jplayer.Native } {
@@ -126,6 +126,11 @@ test "a trackpad takes a row along by as many cards as it moves over" {
         assert g.s.slid.get_cloned(row) == .Some(4)
         swipe(mut g.s, row, -10.0)
         assert g.s.slid.get_cloned(row) == .Some(3)
+        // Past its end is its end, so going back shows at once.
+        swipe(mut g.s, row, 900.0)
+        assert g.s.slid.get_cloned(row) == .Some(5)
+        swipe(mut g.s, row, -100.0)
+        assert g.s.slid.get_cloned(row) == .Some(4)
     }
 }
 

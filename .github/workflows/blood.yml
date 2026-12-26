@@ -120,7 +120,7 @@ jobs:
         env:
           CACHED: ${{ steps.gstreamer.outputs.cache-hit }}
         run: |
-          choco install -y --no-progress ffmpeg >/dev/null &
+          choco install -y --no-progress ffmpeg sqlite >/dev/null &
           [[ "$CACHED" == true ]] || python scripts/gstreamer.py fetch --dest C:/gstreamer
           wait
       # Visual Studio's folders, and GStreamer's, as blood/jplayer/package.blood says.
@@ -140,13 +140,27 @@ jobs:
 
       - name: Fetch packages
         working-directory: blood
-        run: blood --version && { blood pkg fetch || { blood pkg lock && git diff package.lock && blood pkg fetch; }; }
+        run: blood --version && blood pkg fetch
 
+      # Blood runs a test that asks for nothing of the system without PATH, so Windows can't find
+      # GStreamer's DLLs for it. They go where it always looks while the tests run, and are told where
+      # their plugins are, which they'd look for beside themselves.
+      - name: Let every test find GStreamer (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          for f in /c/gstreamer/bin/*.dll; do
+            to="/c/Windows/System32/${f##*/}"
+            [[ -e "$to" ]] || { cp "$f" "$to"; echo "$to" >> "$RUNNER_TEMP/copied"; }
+          done
       # Each with a store of its own, as they can't share one at the same time.
       - name: Test
         working-directory: blood
         run: |
           status=0
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            gst=C:/gstreamer
+            export GST_PLUGIN_SYSTEM_PATH_1_0="$gst/lib/gstreamer-1.0" GST_PLUGIN_SCANNER_1_0="$gst/libexec/gstreamer-1.0/gst-plugin-scanner.exe"
+          fi
           suites() {
             for p in "$@"; do blood --db "$RUNNER_TEMP/db-$p" test "$p" > "$RUNNER_TEMP/$p.log" 2>&1 && echo ok > "$RUNNER_TEMP/$p.ok" & done
             wait
@@ -158,6 +172,7 @@ jobs:
           suites jf jupdate jsystem
           suites jstore jnet
           suites jplayer jellocal
+          if [[ -e "$RUNNER_TEMP/copied" ]]; then xargs -d '\n' rm -f < "$RUNNER_TEMP/copied"; fi
           exit $status
 
       - name: Build

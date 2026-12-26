@@ -1,6 +1,6 @@
 /// What the system offers besides a window: light or dark, keeping the display on, media keys and
 /// "now playing", game controllers, the folder picker, opening links and folders, and the secret store, over the C
-/// shim in native/. Not `ui.desktop`: it does nothing on Linux yet, and Blood 0.0.19 won't link it on
+/// shim in native/. Not `ui.desktop`: it does nothing on Linux yet, and Blood 0.0.23 won't build it on
 /// Windows.
 /// The app adds `Dep { name: "jsystem", allow_ffi: true }` and wires `provide { jsystem.Native }`,
 /// and `jsystem.SecretNative` for secrets.

@@ -82,12 +82,12 @@ pub enum Msg {
     /// The pointer moved over the player.
     Stir
     Steer(Way)
-    /// Moves a row that's wider than the window along by so many cards; `SlideOn` from the arrows,
-    /// which go on to the card that comes in.
-    Slide { row: str, by: i32 }
-    SlideOn { row: str, by: i32 }
-    /// A trackpad moved over a row by so many points: a card's width of them moves it by one.
-    Swipe { row: str, dx: f32, card: f32 }
+    /// Moves a row that's wider than the window along by so many cards, as far as `last` is its first;
+    /// `SlideOn` from the arrows, which go on to the card that comes in.
+    Slide { row: str, by: i32, last: u64 }
+    SlideOn { row: str, by: i32, last: u64 }
+    /// A trackpad or a wheel moved over a row by so many points: `card` of them move it by one.
+    Swipe { row: str, dx: f32, card: f32, last: u64 }
     BrowseOffline
     ToSignIn
     RetryFolder(Ref)
@@ -422,7 +422,10 @@ priv fn cards_row(s: App, key: str, title: str, items: Vec<Ref>, shelf: Shelf, s
 }
 
 /// What the first and last cards showing of a sideways row need, for the arrows to go on past them.
-pub struct Ends { pub row: str = "", pub before: bool = false, pub after: bool = false }
+pub struct Ends { pub row: str = "", pub last: u64 = 0, pub before: bool = false, pub after: bool = false }
+
+/// How many points a notch of a wheel is, which arrives in parts from some.
+const NOTCH: f32 = if std.os.target_os() == 2 { 24.0 } else { 40.0 }
 
 @inline
 priv fn sideways(s: App, key: str, title: str, n: u64, w: f32, st: Styles, mut v: ui.View<Msg>, body: |u64, Ends, mut ui.View<Msg>| -> ()) {
@@ -434,20 +437,19 @@ priv fn sideways(s: App, key: str, title: str, n: u64, w: f32, st: Styles, mut v
         v.row("head", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
             v.text("title", title, st.heading)
             v.space()
-            if from > 0 { icon_button(s, mut v, "less", "Scroll $title back", Icon.Back, st.dark, Msg.Slide { row: name.clone(), by: 0 - fit.to_i32() }) }
-            if from < last { icon_button(s, mut v, "more", "Scroll $title on", Icon.On, st.dark, Msg.Slide { row: name.clone(), by: std.num.min(fit, last - from).to_i32() }) }
+            if from > 0 { icon_button(s, mut v, "less", "Scroll $title back", Icon.Back, st.dark, Msg.Slide { row: name.clone(), by: 0 - fit.to_i32(), last }) }
+            if from < last { icon_button(s, mut v, "more", "Scroll $title on", Icon.On, st.dark, Msg.Slide { row: name.clone(), by: fit.to_i32(), last }) }
         }
         v.row("row", ui.Box { gap: GAP }) { mut v =>
             let to = std.num.min(from + fit, n)
-            for i in from..to { body(i, Ends { row: name.clone(), before: i == from && from > 0, after: i + 1 == to && to < n }, mut v) }
+            for i in from..to { body(i, Ends { row: name.clone(), last, before: i == from && from > 0, after: i + 1 == to && to < n }, mut v) }
         }
         v.on_input { move e => match e.kind {
             .Wheel { dx, dy, precise } =>
                 if dx.abs() <= dy.abs() || last == 0 { ui.Reply<Msg>.Pass }
                 // Nothing adds up past the end it's going towards.
                 else if (dx > 0.0 && from == last) || (dx < 0.0 && from == 0) { ui.Reply<Msg>.Take }
-                else if precise { ui.Reply<Msg>.Send(Msg.Swipe { row: name.clone(), dx, card: w + GAP }) }
-                else { ui.Reply<Msg>.Send(Msg.Slide { row: name.clone(), by: if dx > 0.0 { 1 } else { -1 } }) }
+                else { ui.Reply<Msg>.Send(Msg.Swipe { row: name.clone(), dx, card: if precise { w + GAP } else { NOTCH }, last }) }
             _ => ui.Reply<Msg>.Pass
         } }
     }
@@ -549,8 +551,8 @@ priv fn card_key(key: ui.KeyIn, repeat: bool, mods: ui.Mods, at: Ref, shelf: She
     match key {
         .Enter | .Space => if repeat { ui.Reply<Msg>.Take } else { ui.Reply<Msg>.Send(pressed(at, shelf)) }
         .F { n: 10 } => if mods.shift && shelf != Shelf.Plain { ui.Reply<Msg>.Send(Msg.Open_(card_menu(at, shelf))) } else { ui.Reply<Msg>.Pass }
-        .Right => if ends.after { ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: 1 }) } else { ui.Reply<Msg>.Pass }
-        .Left => if ends.before { ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: -1 }) } else { ui.Reply<Msg>.Pass }
+        .Right => if ends.after { ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: 1, last: ends.last }) } else { ui.Reply<Msg>.Pass }
+        .Left => if ends.before { ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: -1, last: ends.last }) } else { ui.Reply<Msg>.Pass }
         _ => ui.Reply<Msg>.Pass
     }
 }
@@ -827,8 +829,8 @@ priv fn person(s: App, p: jf.Person, i: u64, ends: Ends, st: Styles, mut v: ui.V
 
 priv fn person_input(ends: Ends, mut v: ui.View<Msg>) {
     v.on_input { move e => match e.kind {
-        .Key { key: .Right, .. } if ends.after => ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: 1 })
-        .Key { key: .Left, .. } if ends.before => ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: -1 })
+        .Key { key: .Right, .. } if ends.after => ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: 1, last: ends.last })
+        .Key { key: .Left, .. } if ends.before => ui.Reply<Msg>.Send(Msg.SlideOn { row: ends.row.clone(), by: -1, last: ends.last })
         _ => ui.Reply<Msg>.Pass
     } }
 }
