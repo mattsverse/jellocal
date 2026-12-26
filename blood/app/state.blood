@@ -122,8 +122,9 @@ pub struct App {
     pub mark_next: Map<str, Job> = Map.new()
     /// How far along each row of cards that's wider than the window is, by its key.
     pub slid: Map<str, u64> = Map.new()
-    /// The row a trackpad last moved, and how much of a card it's still short of.
+    /// The row a trackpad or a wheel last moved, how many points of it a card takes, and those left over.
     pub swiped: str = ""
+    pub swiped_card: f32 = 0.0
     pub swiped_by: f32 = 0.0
     pub loads: u64 = 0
 

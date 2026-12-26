@@ -109,8 +109,8 @@ pub fn App.on(mut s: App, move m: Msg) {
         }
         .Stir => if std.mem.take(mut s.playing) is .Some(p) { p.active_ns = s.now_ns; p.controls = true; s.playing = .Some(move p) }
         .Swipe { row, dx, card, last } => {
-            // Another row, or the other way, starts over.
-            if s.swiped != row || s.swiped_by * dx < 0.0 { s.swiped = row.clone(); s.swiped_by = 0.0 }
+            // Another row, a wheel after a trackpad, or the other way starts over.
+            if s.swiped != row || s.swiped_card != card || s.swiped_by * dx < 0.0 { s.swiped = row.clone(); s.swiped_card = card; s.swiped_by = 0.0 }
             s.swiped_by += dx
             let by = (s.swiped_by / card).to_i32()
             s.swiped_by -= by.to_f32() * card

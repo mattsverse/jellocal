@@ -131,6 +131,10 @@ test "a trackpad takes a row along by as many cards as it moves over" {
         assert g.s.slid.get_cloned(row) == .Some(5)
         swipe(mut g.s, row, -100.0)
         assert g.s.slid.get_cloned(row) == .Some(4)
+        // What a trackpad left over isn't a wheel's.
+        swipe(mut g.s, row, -90.0)
+        g.s.on(Msg.Swipe { row: row.clone(), dx: -20.0, card: 20.0, last: 5 })
+        assert g.s.slid.get_cloned(row) == .Some(3)
     }
 }
 
