@@ -46,11 +46,14 @@ priv fn put(mut store: Store, paths: Paths, rec: jf.DownloadRecord) needs { std.
 }
 
 /// What the `sqlite3` command answers, trimmed.
+///
+/// Android's `sqlite3`, the first on GitHub's Macs, makes databases that vacuum themselves unless told
+/// not to. bsqlite can't write to those, and neither app makes them.
 priv fn sqlite3(path: str, sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let cmd = std.sys.command("sqlite3")
     std.sys.arg(mut cmd, "-batch")
     std.sys.arg(mut cmd, path)
-    std.sys.arg(mut cmd, "PRAGMA foreign_keys=ON; $sql")
+    std.sys.arg(mut cmd, "PRAGMA auto_vacuum=NONE; PRAGMA foreign_keys=ON; $sql")
     let out = std.sys.Process.run(cmd)?
     "${out.stdout.trim()}${out.stderr.trim()}"
 }
