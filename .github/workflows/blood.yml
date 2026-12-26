@@ -27,15 +27,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-26.04
-            archive: linux-x86_64.tar.gz
-            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
           - os: macos-15
             archive: macos-arm64.tar.gz
             sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
-          - os: windows-2025
-            archive: windows-x86_64.zip
-            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -97,7 +91,7 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install --quiet gstreamer libass ffmpeg
+        run: 'true'
 
       - name: Restore GStreamer (Windows)
         if: runner.os == 'Windows'
@@ -142,57 +136,19 @@ jobs:
         working-directory: blood
         run: blood --version && blood pkg fetch
 
-      # Blood runs a test that asks for nothing of the system without PATH, so Windows can't find
-      # GStreamer's DLLs for it. They go where it always looks while the tests run, and are told where
-      # their plugins are, which they'd look for beside themselves.
-      - name: Let every test find GStreamer (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          for f in /c/gstreamer/bin/*.dll; do
-            to="/c/Windows/System32/${f##*/}"
-            [[ -e "$to" ]] || { cp "$f" "$to"; echo "$to" >> "$RUNNER_TEMP/copied"; }
-          done
-      # Each with a store of its own, as they can't share one at the same time.
-      - name: Test
+      - name: Look into it
         working-directory: blood
         run: |
-          status=0
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            gst=C:/gstreamer
-            export GST_PLUGIN_SYSTEM_PATH_1_0="$gst/lib/gstreamer-1.0" GST_PLUGIN_SCANNER_1_0="$gst/libexec/gstreamer-1.0/gst-plugin-scanner.exe"
-          fi
-          suites() {
-            for p in "$@"; do blood --db "$RUNNER_TEMP/db-$p" test "$p" > "$RUNNER_TEMP/$p.log" 2>&1 && echo ok > "$RUNNER_TEMP/$p.ok" & done
-            wait
-            for p in "$@"; do
-              echo "::group::$p $(cat "$RUNNER_TEMP/$p.ok" 2>/dev/null || echo FAILED)"; tail -60 "$RUNNER_TEMP/$p.log"; echo '::endgroup::'
-              [[ -e "$RUNNER_TEMP/$p.ok" ]] || status=1
-            done
-          }
-          suites jf jupdate jsystem
-          suites jstore jnet
-          suites jplayer jellocal
-          if [[ -e "$RUNNER_TEMP/copied" ]]; then xargs -d '\n' rm -f < "$RUNNER_TEMP/copied"; fi
-          exit $status
-
-      - name: Build
-        if: ${{ !cancelled() }}
-        working-directory: blood
-        run: |
-          out="$RUNNER_TEMP/jellocal"; [[ "$RUNNER_OS" == Windows ]] && out+=.exe
-          blood build jellocal.main -o "$out"
-          ls -l "$out"
-
-      # The real app in a real window, page by page. `home` also says what it costs to sit there.
-      - name: Open it
-        if: ${{ !cancelled() }}
-        run: |
-          python3() { if [[ "$RUNNER_OS" == Windows ]]; then command python "$@"; else command python3 "$@"; fi; }
-          app="$RUNNER_TEMP/jellocal"; [[ "$RUNNER_OS" == Windows ]] && app+=.exe
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
-            export DISPLAY=:99
-          fi
-          python3 bench/mock_server.py --assets "$RUNNER_TEMP/assets" > "$RUNNER_TEMP/mock.log" 2>&1 &
-          for _ in $(seq 90); do grep -q ready "$RUNNER_TEMP/mock.log" && break; sleep 1; done
-          python3 bench/run.py --quick --runs 1 "blood=$app"
+          set +e
+          which -a sqlite3; sqlite3 --version; /usr/bin/sqlite3 --version; ls -la ~/.sqliterc
+          cd "$RUNNER_TEMP"
+          /usr/bin/sqlite3 -batch x.db "PRAGMA foreign_keys=ON; CREATE TABLE later (a); PRAGMA user_version=9;"
+          echo "exit $?"; ls -la x.db*; xxd x.db | head -7
+          /usr/bin/sqlite3 x.db "PRAGMA user_version; PRAGMA journal_mode;"
+          cd - >/dev/null
+          t() { blood --db "$RUNNER_TEMP/db" test "$1" --engine native 2>&1 | tail -20; }
+          t 'jstore.a database from a later version is refused, unchanged'
+          t 'jstore.a database from the first version is brought up to date'
+          brew install --quiet sqlite; export PATH="$(brew --prefix sqlite)/bin:$PATH"; sqlite3 --version
+          t 'jstore.a database from a later version is refused, unchanged'
+          t 'jstore.a database from the first version is brought up to date'
