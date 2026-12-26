@@ -5,9 +5,9 @@
 use crate::jellyfin::Client;
 use crate::store::{Paths, write_atomic};
 use crate::util::lock;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const POSTER_HEIGHT: u32 = 480;
@@ -66,6 +66,10 @@ impl<'a> Art<'a> {
 
 #[derive(Clone, Default)]
 pub struct Artwork {
+    /// Files seen on disk, each with its picture's width over its height if that could be read.
+    /// Views ask for every picture they draw each time they run, and looking on the disk again
+    /// for each was most of what drawing a library cost.
+    here: Arc<Mutex<HashMap<PathBuf, Option<f32>>>>,
     in_flight: Arc<Mutex<HashSet<PathBuf>>>,
     failed: Arc<Mutex<HashSet<PathBuf>>>,
 }
@@ -81,7 +85,7 @@ impl Artwork {
         done: impl FnOnce() + Send + 'static,
     ) -> Option<PathBuf> {
         let path = art.file(paths);
-        if path.is_file() {
+        if self.is_here(&path) {
             return Some(path);
         }
         let client = client?.clone();
@@ -93,6 +97,9 @@ impl Artwork {
         let target = path.clone();
         let spawned = rune::task::spawn("poster", move || {
             let ok = fetch(&client, &url, &target).is_ok();
+            if ok {
+                this.is_here(&target);
+            }
             lock(&this.in_flight).remove(&target);
             if ok {
                 done();
@@ -104,6 +111,25 @@ impl Artwork {
             lock(&self.in_flight).remove(&path);
         }
         None
+    }
+
+    /// Whether `path` is on disk: looked for until it's found, and remembered from then on. The app
+    /// never deletes artwork while it runs.
+    pub fn is_here(&self, path: &Path) -> bool {
+        if lock(&self.here).contains_key(path) {
+            return true;
+        }
+        let found = path.is_file();
+        if found {
+            let shape = shape(path);
+            lock(&self.here).insert(path.to_path_buf(), shape);
+        }
+        found
+    }
+
+    /// The width over the height of the picture at `path`, once [`Self::is_here`] has found it.
+    pub fn shape(&self, path: &Path) -> Option<f32> {
+        lock(&self.here).get(path).copied().flatten()
     }
 
     /// Whether fetching `art` failed (a poster shows the item's initial instead).
@@ -123,6 +149,19 @@ impl Artwork {
     }
 }
 
+/// A picture's width over its height, from the start of its file.
+fn shape(path: &Path) -> Option<f32> {
+    let size = imagesize::size(path).ok()?;
+    (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
+}
+
+/// How long the longest side of a picture `shape` times as wide as it's tall is when it's just big
+/// enough to fill a `w` by `h` frame.
+pub fn longest_side(shape: f32, (w, h): (f32, f32)) -> f32 {
+    let width = w.max(h * shape);
+    width.max(width / shape)
+}
+
 /// Fetches `art` into the cache synchronously, unless it's there already (to keep a download's
 /// artwork). Returns the cached file.
 pub fn keep(client: &Client, paths: &Paths, art: Art<'_>) -> Result<PathBuf, String> {
@@ -134,7 +173,7 @@ pub fn keep(client: &Client, paths: &Paths, art: Art<'_>) -> Result<PathBuf, Str
 }
 
 /// Fetches `url` into `target` synchronously.
-pub fn fetch(client: &Client, url: &str, target: &std::path::Path) -> Result<(), String> {
+pub fn fetch(client: &Client, url: &str, target: &Path) -> Result<(), String> {
     let stream = client.open_body(url).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     stream
@@ -151,6 +190,16 @@ pub fn fetch(client: &Client, url: &str, target: &std::path::Path) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_loaded_big_enough_to_fill_its_frame() {
+        // A poster in a poster's frame, then cropped to a video's and to a square.
+        assert_eq!(longest_side(2.0 / 3.0, (160.0, 240.0)), 240.0);
+        assert_eq!(longest_side(2.0 / 3.0, (240.0, 135.0)), 360.0);
+        assert_eq!(longest_side(2.0 / 3.0, (170.0, 170.0)), 255.0);
+        // A wide picture cropped to a poster's frame.
+        assert_eq!(longest_side(1.5, (160.0, 240.0)), 360.0);
+    }
 
     #[test]
     fn a_backdrop_is_cached_apart_from_a_poster_with_the_same_tag() {

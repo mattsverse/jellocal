@@ -1,10 +1,13 @@
 //! Views. Plain Rune elements over `tok` theme colours, light or dark with the system.
 
-use crate::app::{App, Connection, FilterSection, Loadable, Menu, Page, PlayerSection, SignIn};
-use crate::artwork::Art;
+use crate::app::{
+    App, Connection, FilterSection, Loadable, Menu, Page, PlayerSection, Quitting, SignIn,
+};
+use crate::artwork::{Art, longest_side};
 use crate::chapters::{self, SKIPPABLE, SegmentAction};
 use crate::details;
 use crate::downloads::format_bytes;
+use crate::folders::Folder;
 use crate::icons;
 use crate::jellyfin::BaseItem;
 use crate::jellyfin::Quality;
@@ -17,8 +20,8 @@ use crate::updates::{self, Track};
 use crate::util::best_effort;
 use rune::tok::{self, TextStyle, Theme, type_};
 use rune::{
-    Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, Key, KeyEvent, MediaKey, ScrollSpec,
-    Sequence, SurfaceFit, Transition, Tx, col, el, row, text,
+    Align, Beat, ChromeInsets, Color, Cursor, Cx, Easing, El, ImageLimits, Key, KeyEvent, MediaKey,
+    ScrollSpec, Sequence, SurfaceFit, Transition, Tx, col, el, row, text,
 };
 use rune_kit::shell::WindowTitlebar;
 use rune_kit::{
@@ -28,6 +31,7 @@ use rune_kit::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 const QC_HOW_TO: &str =
     "On a device that's already signed in, open your profile → Quick Connect and enter this code:";
@@ -84,6 +88,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Return presses the focused control, as Space does (AppKit leaves it to a default button):
     // a controller's A is Return.
     cx.press_on_return();
+    if s.quitting != Quitting::No {
+        return quitting_view(s.quitting == Quitting::Slow);
+    }
     let body = match &s.playing {
         Some(np) => player_view(s, np, &t, dark, scale, insets, cx),
         None if s.adding_server || (s.session.is_none() && !s.browse_offline) => {
@@ -124,6 +131,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     let overlays = with_layer(std::mem::take);
     rune_kit::root(base, overlays)
+}
+
+/// What shows while the app quits: the player's black, and, once it's `slow`, what it waits for.
+fn quitting_view(slow: bool) -> El {
+    let mut screen = col().w_full().h_full().center().fill(Color::BLACK);
+    if slow {
+        screen = screen
+            .child(waiting("Saving where you stopped…", &tok::theme(true), true).key("quitting"));
+    }
+    rune_kit::root(screen, Vec::new())
 }
 
 /// Asks before signing out of the account on `server_id`, over the page.
@@ -459,10 +476,23 @@ fn poster_size(item: &BaseItem) -> (f32, f32) {
     }
 }
 
+/// An animated cover whose frames take more than this is decoded as it plays, not kept whole.
+const ANIMATION_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The picture at `path`, decoded just big enough to fill `frame`: what's cropped is why its
+/// own shape matters.
+fn load(s: &App, path: &Path, frame: (f32, f32), scale: f32) -> Option<rune::Image> {
+    let images = s.images.as_ref()?;
+    let Some(shape) = s.artwork.shape(path) else {
+        return Some(images.file(path, frame.0, scale));
+    };
+    let limits = ImageLimits::new().with_stream_animations_over(ANIMATION_BYTES);
+    let side = longest_side(shape, frame);
+    Some(images.file_scaled_with_limits(path, side, scale, limits))
+}
+
 fn poster(s: &App, item: &BaseItem, w: f32, h: f32, scale: f32, t: &Theme) -> El {
-    let image = s
-        .poster_path(item)
-        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
+    let image = s.poster_path(item).and_then(|p| load(s, &p, (w, h), scale));
     // Keyed per item and size, as the same poster shows at several sizes.
     let key = format!("art/{}/{}x{}", item.id, w.round(), h.round());
     picture(image, s.poster_pending(item), &key, (w, h), &item.name, t)
@@ -636,6 +666,52 @@ fn card_keyed(
 
 fn grid(children: impl IntoIterator<Item = El>) -> El {
     row().w_full().flex_wrap().gap(22.0).children(children)
+}
+
+/// A folder's cards. Only the rows in view (and a few either side) are built, so a library of
+/// thousands costs what a screenful does. Their pictures go when they scroll away.
+fn folder_grid(
+    s: &App,
+    parent: &BaseItem,
+    folder: &Folder,
+    scale: f32,
+    t: &Theme,
+    dark: bool,
+) -> El {
+    let Some(first) = folder.items.first() else {
+        return el();
+    };
+    // Every row is as tall as its tallest card could be: a folder's items are of a kind, but some
+    // may lack the line under the title.
+    let size = poster_size(first);
+    let mixed = folder.items.iter().any(|i| poster_size(i) != size);
+    if mixed {
+        return grid(folder.items.iter().map(|i| card(s, i, scale, t, dark)));
+    }
+    let (id, keys_id, theme) = (parent.id.clone(), parent.id.clone(), *t);
+    row().key("folder/grid").w_full().gap(22.0).virtual_grid(
+        folder.items.len(),
+        (size.0, size.1 + CARD_TEXT_HEIGHT),
+        move |s: &App, i| {
+            listed(s, &keys_id, i)
+                .map_or_else(|| format!("gone/{i}"), |item| card_key(s, item))
+                .into()
+        },
+        move |s: &App, i| {
+            listed(s, &id, i).map_or_else(el, |item| card(s, item, scale, &theme, dark))
+        },
+    )
+}
+
+/// A card's title and the line under it, with their gaps.
+const CARD_TEXT_HEIGHT: f32 = 43.0;
+
+/// The `i`th item listed in the folder `id`.
+fn listed<'a>(s: &'a App, id: &str, i: usize) -> Option<&'a BaseItem> {
+    match s.folders.get(id) {
+        Some(Loadable::Ready(f)) => f.items.get(i),
+        _ => None,
+    }
 }
 
 /// Cards in one row that scrolls sideways (cast, "More like this").
@@ -1654,7 +1730,7 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
                         .color(t.text_secondary),
                 );
             }
-            content = content.child(grid(f.items.iter().map(|i| card(s, i, scale, t, dark))));
+            content = content.child(folder_grid(s, parent, f, scale, t, dark));
             if f.has_more() {
                 let p = parent.clone();
                 let label = if f.loading_more {
@@ -2421,7 +2497,7 @@ fn person_card(
         .map(|tag| Art::primary(&person.id, tag));
     let image = art
         .and_then(|a| s.art_path(owner, a))
-        .and_then(|p| s.images.as_ref().map(|c| c.file(p, w, scale)));
+        .and_then(|p| load(s, &p, (w, h), scale));
     let pending = art.is_some_and(|a| s.art_pending(owner, a));
     let credit = person.credit();
     let label = credit
@@ -3931,6 +4007,9 @@ fn scrub_bar(time: f64, duration: f64, marks: &[f64], width: f32, k: &Kit) -> El
 // --- Keys ----------------------------------------------------------------------------------------
 
 pub fn on_key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.quitting != Quitting::No {
+        return true;
+    }
     // With nothing focused the shell's key preview doesn't run: note a key that moves or presses
     // here, so a page waiting for its list knows the user has started moving.
     if tx.focused().is_none() && nav::moves(event) {

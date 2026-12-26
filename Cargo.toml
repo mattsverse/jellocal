@@ -17,18 +17,26 @@ bench = []
 
 [dependencies]
 # `native-file-dialog`: the folder picker for where downloads go.
-rune = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5", features = ["native-file-dialog"] }
+# Its default features less what this app has no use for (PDF previews, the web build's parts, icon
+# and bitmap files), which take a good part of the build.
+rune = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5", default-features = false, features = [
+    "accessibility", "dbus", "embedded-fonts", "gif", "hunspell", "icc", "jpeg", "macos-media", "media", "metal-backend",
+    "native-file-dialog", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "webp", "x11",
+] }
 # The window titlebar band (`shell::WindowTitlebar`), clear of the window's own controls, and
-# `markdown` for release notes.
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5", default-features = false, features = ["markdown"] }
+# `markdown` for release notes. The core crate rather than `rune-kit`, which is the same with a code
+# editor, charts and a node graph always built in.
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5", default-features = false, features = ["markdown"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
-# SHA-256 of update downloads (already in the tree through rustls).
-ring = "0.17"
+# A picture's shape, from the start of its file (already in the tree through Rune).
+imagesize = "0.15"
+# SHA-256 of update downloads, with the library TLS uses (ureq's rustls) rather than a second one.
+aws-lc-rs = { version = "1", default-features = false }
 # The database (src/store.rs): SQLite compiled in, so there's no system library to need, and
 # u64 columns for sizes and timestamps.
 rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
