@@ -6,7 +6,7 @@ the downloaded packages. Without it, an earlier build is reused and one line of 
 each run, as in everyday work. Compiler caches (sccache, mbx, Blood's object cache) are off or start
 empty. Prints wall and CPU seconds, and the biggest process' memory.
 """
-import argparse, json, os, pathlib, platform, resource, shutil, statistics, subprocess, sys, time
+import argparse, json, os, pathlib, platform, shutil, statistics, subprocess, sys, time
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("kind", choices=["rust", "blood"])
@@ -19,7 +19,7 @@ a = ap.parse_args()
 # --clean empties it, and TARGET may have other things in it.
 a.target = a.target / f"jellocal-{a.kind}"
 env = {k: v for k, v in os.environ.items() if k == "CARGO_HOME" or not k.startswith(("RUSTC_W", "CARGO_"))}
-KB = 1 if platform.system() == "Linux" else 1024
+UNIT = 1024 if platform.system() == "Linux" else 1  # of ru_maxrss, in bytes
 if a.kind == "rust":
     view, line = a.source / "src/ui.rs", '"Your account has no libraries'
     cmd = ["cargo", "build", "--locked", "--offline"] + ([] if a.dev else ["--release"])
@@ -34,14 +34,15 @@ if line not in text:
 
 
 def build():
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
-    r = subprocess.run(cmd, cwd=a.source, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with subprocess.Popen(cmd, cwd=a.source, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as p:
+        said = p.stdout.read()
+        _, status, used = os.wait4(p.pid, 0)  # this build's own: RUSAGE_CHILDREN keeps the highest peak of all so far
+        p.returncode = os.waitstatus_to_exitcode(status)
     wall = time.perf_counter() - start
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    if r.returncode:
-        sys.exit(r.stdout[-3000:])
-    return {"wall_s": wall, "cpu_s": after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, "peak_mb": after.ru_maxrss * KB / 1024 / KB if KB == 1 else after.ru_maxrss / 2**20}
+    if p.returncode:
+        sys.exit(said[-3000:])
+    return {"wall_s": wall, "cpu_s": used.ru_utime + used.ru_stime, "peak_mb": used.ru_maxrss * UNIT / 2**20}
 
 
 runs = []
