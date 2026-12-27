@@ -1143,11 +1143,11 @@ fn season_and_series_downloads() {
     for episode in &episodes {
         rt.state.start_download(episode);
     }
-    assert_eq!(rt.state.collection_download_counts(&show), (0, 3));
+    assert_eq!(rt.state.collection_download_counts(&show), (0, 3, 0));
     assert_eq!(rt.state.jobs.values().filter(|j| j.queued).count(), 2);
     rt.state.cancel_collection_download(&show);
     wait(&mut rt, |s| s.stopping.is_empty());
-    assert_eq!(rt.state.collection_download_counts(&show), (0, 0));
+    assert_eq!(rt.state.collection_download_counts(&show), (0, 0, 0));
     assert!(rt.state.downloads.pending.is_empty(), "nothing to resume");
     eprintln!("Cancelled 1 active and 2 queued episodes");
     rt.state.set_download_limit(2);
@@ -1163,7 +1163,7 @@ fn season_and_series_downloads() {
             s.loading_episodes.is_empty() && !s.jobs.values().any(downloads::Job::is_running)
         });
         assert!(rt.state.jobs.is_empty(), "all downloads succeeded");
-        assert_eq!(rt.state.collection_download_counts(item), (count, 0));
+        assert_eq!(rt.state.collection_download_counts(item), (count, 0, 0));
         assert_eq!(rt.state.downloads.items.len(), count);
         eprintln!("{button}: {count} saved, none pending");
     }

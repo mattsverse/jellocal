@@ -8,6 +8,7 @@
 
 use crate::jellyfin::BaseItem;
 use crate::util::best_effort;
+use indexmap::IndexMap;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rusqlite_migration::{M, Migrations};
 use serde::de::DeserializeOwned;
@@ -24,6 +25,7 @@ const MIGRATION_LIST: &[M<'static>] = &[
     M::up(include_str!("../migrations/0001_init.sql")),
     M::up(include_str!("../migrations/0002_library_views.sql")),
     M::up(include_str!("../migrations/0003_home_libraries.sql")),
+    M::up(include_str!("../migrations/0004_download_collections.sql")),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATION_LIST);
 
@@ -480,7 +482,7 @@ impl Store {
         }
         let mut stmt = self.conn.prepare(
             "SELECT server_id, item, quality, dir, audio, language FROM pending_downloads
-             ORDER BY queued_at",
+             ORDER BY queued_at, rowid",
         )?;
         let pending = stmt.query_map([], |r| {
             Ok(PendingDownload {
@@ -496,7 +498,34 @@ impl Store {
             let p = p?;
             index.pending.insert(p.key(), p);
         }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT server_id, collection_id, episodes FROM download_collections")?;
+        for entry in stmt.query_map([], |r| {
+            Ok((
+                DownloadKey {
+                    server_id: r.get(0)?,
+                    item_id: r.get(1)?,
+                },
+                json_col(r, 2)?,
+            ))
+        })? {
+            let (key, ids) = entry?;
+            index.collection_members.insert(key, ids);
+        }
         Ok(index)
+    }
+
+    pub fn save_collection(
+        &self,
+        key: &DownloadKey,
+        ids: &BTreeSet<String>,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO download_collections VALUES (?1, ?2, ?3)",
+            params![key.server_id, key.item_id, to_json(ids)?],
+        )?;
+        Ok(())
     }
 
     /// Saves a finished download, or the changes to one (its position, its folder).
@@ -536,7 +565,22 @@ impl Store {
         Ok(())
     }
 
-    pub fn put_pending(&self, p: &PendingDownload) -> rusqlite::Result<()> {
+    pub fn update_pending<'a>(
+        &self,
+        added: impl Iterator<Item = &'a PendingDownload>,
+        removed: &[DownloadKey],
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for p in added {
+            self.put_pending(p)?;
+        }
+        for key in removed {
+            self.delete_pending(key)?;
+        }
+        tx.commit()
+    }
+
+    fn put_pending(&self, p: &PendingDownload) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO pending_downloads
                  (server_id, item_id, item, quality, dir, audio, language, queued_at)
@@ -888,8 +932,9 @@ pub fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DownloadIndex {
     pub items: BTreeMap<DownloadKey, DownloadRecord>,
-    /// Downloads started but not finished: picked up again when their server is next in use.
-    pub pending: BTreeMap<DownloadKey, PendingDownload>,
+    pub collection_members: BTreeMap<DownloadKey, BTreeSet<String>>,
+    /// Server queue order, restored by `queued_at` and `rowid` on startup.
+    pub pending: IndexMap<DownloadKey, PendingDownload>,
 }
 
 /// A download in progress, saved so it continues after the app quits.
@@ -920,7 +965,7 @@ impl PendingDownload {
 /// Returns how many.
 pub fn remove_stray_partials(
     dirs: &[PathBuf],
-    pending: &BTreeMap<DownloadKey, PendingDownload>,
+    pending: &IndexMap<DownloadKey, PendingDownload>,
 ) -> usize {
     let wanted: Vec<(String, &PathBuf)> = pending
         .iter()
@@ -1514,7 +1559,7 @@ mod tests {
             audio: None,
             language: None,
         };
-        let pending = BTreeMap::from([(keep.key(), keep)]);
+        let pending = IndexMap::from([(keep.key(), keep)]);
         assert_eq!(remove_stray_partials(std::slice::from_ref(&d), &pending), 3);
         assert!(
             d.join("s_keep.mp4.part").exists(),

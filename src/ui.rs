@@ -590,7 +590,10 @@ fn card_keyed(
                 .child(text("↓").font(type_::LABEL).color(Color::WHITE)),
         );
     }
-    let job = s.jobs.get(&s.key_of(item)).filter(|j| j.is_running());
+    let job = s
+        .jobs
+        .get(&s.key_of(item))
+        .filter(|j| j.is_running() && !j.queued);
     let bar = job.map(|j| j.fraction().unwrap_or(0.05)).or(watched);
     if let Some(fraction) = bar {
         art = art.child(
@@ -2712,7 +2715,7 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
 }
 
 fn collection_download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
-    let (downloaded, running) = s.collection_download_counts(item);
+    let (downloaded, running, failed) = s.collection_download_counts(item);
     let mut controls = row().gap(8.0).items_center().flex_wrap();
     let active_online = s.is_online() && s.is_active_server(item);
     if active_online && !s.can_download() {
@@ -2749,13 +2752,22 @@ fn collection_download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) 
         }
     }
     if running > 0 {
-        let it = item.clone();
         controls = controls.child(
             text(format!("{running} pending"))
                 .font(type_::LABEL)
                 .color(t.text_secondary),
         );
-        let cancel_label = if running == 1 {
+    }
+    if failed > 0 {
+        controls = controls.child(
+            text(format!("{failed} failed"))
+                .font(type_::LABEL)
+                .color(danger(dark)),
+        );
+    }
+    if running + failed > 0 || s.loading_episodes.contains_key(&s.key_of(item)) {
+        let it = item.clone();
+        let cancel_label = if running + failed <= 1 {
             "Cancel download"
         } else {
             "Cancel downloads"
@@ -4384,14 +4396,14 @@ mod tests {
         for (id, parent) in [("a", "first"), ("b", "first"), ("c", "second")] {
             rt.state.start_download(&episode(id, parent));
         }
-        assert_eq!(rt.state.collection_download_counts(&season), (1, 2));
-        assert_eq!(rt.state.collection_download_counts(&series), (1, 3));
+        assert_eq!(rt.state.collection_download_counts(&season), (1, 2, 0));
+        assert_eq!(rt.state.collection_download_counts(&series), (1, 3, 0));
         rt.state.cancel_collection_download(&season);
-        assert_eq!(rt.state.collection_download_counts(&season), (1, 0));
-        assert_eq!(rt.state.collection_download_counts(&series), (1, 1));
+        assert_eq!(rt.state.collection_download_counts(&season), (1, 0, 0));
+        assert_eq!(rt.state.collection_download_counts(&series), (1, 1, 0));
         assert_eq!(rt.state.downloads.pending.len(), 1);
         rt.state.cancel_collection_download(&series);
-        assert_eq!(rt.state.collection_download_counts(&series), (1, 0));
+        assert_eq!(rt.state.collection_download_counts(&series), (1, 0, 0));
         assert!(rt.state.downloads.pending.is_empty(), "nothing will resume");
     }
 
@@ -4406,25 +4418,13 @@ mod tests {
         );
         rt.state.session.as_mut().unwrap().can_download = true;
         download(&mut rt, "saved", 0.0);
-        for kind in ["Series", "Season"] {
-            rt.state.nav.push(Page::Folder(BaseItem {
-                kind: kind.into(),
-                id: kind.into(),
-                series_id: Some("show".into()),
-                name: kind.into(),
-                is_folder: true,
-                ..BaseItem::default()
-            }));
-            rt.frame(0.0);
-            rt.settle_all();
-            assert!(rt.find("dl-collection-start").is_some(), "{kind}");
-        }
         let episode = |id: &str| BaseItem {
             kind: "Episode".into(),
+            series_id: Some("show".into()),
             ..movie(id, 0)
         };
         // Worker replies only reach the app on the next frame.
-        for id in ["saved", "a", "b", "c", "c", "d"] {
+        for id in ["saved", "c", "b", "a", "c", "d"] {
             rt.state.start_download(&episode(id));
         }
         assert_eq!(rt.state.jobs.len(), 4);
@@ -4446,6 +4446,34 @@ mod tests {
             "cancelled episode forgotten"
         );
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.state.jobs.values().any(|j| !j.queued) {
+            assert!(
+                std::time::Instant::now() < end,
+                "unreachable server paused transfers"
+            );
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let restored = rt.state.store.downloads(&rt.state.paths).unwrap();
+        assert_eq!(
+            restored
+                .pending
+                .keys()
+                .map(|k| k.item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "b", "a"]
+        );
+        let base = crate::jellyfin::tests::serve(vec![("404 Not Found", ""); 3]);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.state.connection = Connection::Online;
+        rt.state.resume_pending_downloads();
+        assert!(
+            !rt.state.jobs[&rt.state.key_of(&episode("c"))].queued,
+            "first transfer resumed"
+        );
         while rt
             .state
             .jobs
@@ -4461,8 +4489,48 @@ mod tests {
             rt.state.jobs.values().all(|j| !j.queued),
             "the queue drained"
         );
+        let show = BaseItem {
+            kind: "Series".into(),
+            ..movie("show", 0)
+        };
+        assert_eq!(rt.state.collection_download_counts(&show), (0, 0, 3));
+        rt.state.cancel_collection_download(&show);
+        assert!(
+            rt.state
+                .store
+                .downloads(&rt.state.paths)
+                .unwrap()
+                .pending
+                .is_empty(),
+            "failed transfers do not restart"
+        );
+    }
 
-        // A season starts downloads for its episodes, never for the folder.
+    #[test]
+    fn season_membership_survives_reopening_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        let key = download(&mut rt, "saved", 0.0);
+        let rec = rt.state.downloads.items.get_mut(&key).unwrap();
+        rec.item.kind = "Episode".into();
+        rec.item.season_id = Some("specials".into());
+        rt.state.store.put_download(rec).unwrap();
+        let season = BaseItem {
+            kind: "Season".into(),
+            series_id: Some("show".into()),
+            is_folder: true,
+            ..movie("Season", 0)
+        };
+        rt.state.nav.push(Page::Folder(season.clone()));
+        rt.frame(0.0);
+        rt.settle_all();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let base = crate::jellyfin::tests::serve(vec![(
             "200 OK",
             r#"{"Items":[{"Id":"new","Type":"Episode"},{"Id":"saved","Type":"Episode"}],"TotalRecordCount":2}"#,
@@ -4477,17 +4545,9 @@ mod tests {
             rt.frame(0.0);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(rt.state.jobs.len(), 4);
-        assert!(
-            rt.state
-                .jobs
-                .contains_key(&rt.state.key_of(&episode("new"))),
-            "the new episode was added"
-        );
-        let season = BaseItem {
-            kind: "Season".into(),
-            ..movie("Season", 0)
-        };
+        let restored = rt.state.store.downloads(&rt.state.paths).unwrap();
+        assert_eq!(restored.pending.len(), 1);
+        rt.state.downloads = restored;
         assert_eq!(
             rt.state.collection_download_counts(&season).0,
             1,

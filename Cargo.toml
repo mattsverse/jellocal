@@ -14,6 +14,7 @@ categories = ["multimedia::video", "gui"]
 tooling = ["rune/tooling"]
 
 [dependencies]
+indexmap = "2"
 # Desktop runtime with the native folder picker, text input and debug CLI.
 # Skip PDF previews, browser support and unused image formats.
 rune = { git = "https://github.com/anomalyco/rune", rev = "7d9ebc83c13fffefcc1753789e87ac7355b175b4", default-features = false, features = [
