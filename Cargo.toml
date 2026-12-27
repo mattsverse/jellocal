@@ -14,24 +14,26 @@ categories = ["multimedia::video", "gui"]
 tooling = ["rune/tooling"]
 
 [dependencies]
-# `native-file-dialog`: the folder picker for where downloads go.
-# Its default features less what this app has no use for (PDF previews, the web build's parts, icon
-# and bitmap files), which take a good part of the build.
-rune = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5", default-features = false, features = [
-    "accessibility", "dbus", "embedded-fonts", "gif", "hunspell", "icc", "jpeg", "macos-media", "media", "metal-backend",
-    "native-file-dialog", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "webp", "x11",
+# Desktop runtime with the native folder picker, text input and debug CLI.
+# Skip PDF previews, browser support and unused image formats.
+rune = { git = "https://github.com/anomalyco/rune", rev = "7d9ebc83c13fffefcc1753789e87ac7355b175b4", default-features = false, features = [
+    "aat", "accessibility", "animated", "autohint", "cpu-boot", "dbus", "devtools",
+    "embedded-fonts", "gif", "hunspell", "icc", "jpeg", "kde-blur", "layer-effects",
+    "macos-media", "macos-standard-menus", "metal-backend", "metal-wgsl-compiler",
+    "native-file-dialog", "partial-damage", "png", "retained-paint", "svg", "svg-raster",
+    "text-edit", "tt-hinting", "wayland-csd-frame", "wayland-csd-title", "webp", "x11",
 ] }
 # The window titlebar band (`shell::WindowTitlebar`), clear of the window's own controls, and
 # `markdown` for release notes. The core crate rather than `rune-kit`, which is the same with a code
 # editor, charts and a node graph always built in.
-rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5", default-features = false, features = ["markdown"] }
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "7d9ebc83c13fffefcc1753789e87ac7355b175b4", default-features = false, features = ["markdown", "menu"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
 dirs = "7"
-# A picture's shape, from the start of its file (already in the tree through Rune).
+# A picture's shape, from the start of its file.
 imagesize = "0.15"
 # SHA-256 of update downloads, with the library TLS uses (ureq's rustls) rather than a second one.
 aws-lc-rs = { version = "1", default-features = false }
@@ -60,28 +62,18 @@ tar = { version = "0.4", default-features = false }
 flate2 = "1"
 
 # The CoreVideo pixel buffers VideoToolbox decodes into, handed to Rune without a copy
-# (src/player/gpu_frame.rs); the versions Rune uses.
+# (src/player/gpu_frame.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
-objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
+rune-objc = { git = "https://github.com/anomalyco/rune", rev = "7d9ebc83c13fffefcc1753789e87ac7355b175b4", features = ["core-video"] }
 
 [target.'cfg(windows)'.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # The installer's entry in the installed apps list, whose version the app keeps current after it
-# updates itself (src/updates/install/registration.rs). Already in the tree through Rune.
+# updates itself (src/updates/install/registration.rs).
 windows-registry = "0.6"
 
 [dev-dependencies]
 tempfile = "3"
-
-# Cargo does not inherit Rune's patches, so they are repeated here at the same rev.
-# When bumping the rev, re-read Rune's root Cargo.toml for the current list.
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "43cf61152dfef33c074ebe063853400f2c7001a5" }
 
 # Lints are strict: every Clippy group meant for general use is an error, plus the `restriction`
 # lints that fit this app. (Clippy advises against enabling `restriction` wholesale; several of its
