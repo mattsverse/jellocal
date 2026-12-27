@@ -1077,3 +1077,121 @@ fn sorts_and_filters_a_library() {
 
     client.logout().unwrap();
 }
+
+/// Exercise the download buttons and the persistent offline index with the two-season fixture.
+#[test]
+fn season_and_series_downloads() {
+    use crate::app::{App, Connection};
+    use std::time::{Duration, Instant};
+
+    let Some((server, admin)) = env() else { return };
+    let client = quick_connect(&server, &admin);
+    let show = library(&client, "tvshows")
+        .into_iter()
+        .find(|s| s.kind == "Series")
+        .expect("test show");
+    let season = client
+        .children(&show, &View::default(), 0, 10)
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.index_number == Some(1))
+        .expect("first season");
+    let episodes = client.episodes_of(&show).unwrap();
+    assert_eq!(episodes.len(), 3);
+    assert_eq!(client.episodes_of(&season).unwrap().len(), 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        root: dir.path().to_owned(),
+    };
+    Store::open(&paths)
+        .unwrap()
+        .save_session(&Session {
+            server_id: show.server_id.clone(),
+            can_download: true,
+            ..Session::default()
+        })
+        .unwrap();
+    let size = (1100.0, 720.0);
+    let app = rune::App::new(rune::AppSpec::new(
+        "Downloads",
+        size,
+        crate::replaced_by_init,
+        crate::ui::view,
+    ));
+    let handle = app.handle();
+    let mut rt = app
+        .init(move || App::new(paths, handle))
+        .headless_runtime(size, rune::Env::default());
+    rt.state.client = Some(client.clone());
+    rt.state.connection = Connection::Online;
+    rt.state.set_download_quality(Quality::Original);
+    let wait = |rt: &mut rune::Runtime<App>, ready: fn(&App) -> bool| {
+        let start = Instant::now();
+        while !ready(&rt.state) {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "download timed out"
+            );
+            rt.frame(0.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Cancel a running transfer and the waiting episodes before processing worker replies.
+    rt.state.set_download_limit(1);
+    for episode in &episodes {
+        rt.state.start_download(episode);
+    }
+    assert_eq!(rt.state.collection_download_counts(&show), (0, 3));
+    assert_eq!(rt.state.jobs.values().filter(|j| j.queued).count(), 2);
+    rt.state.cancel_collection_download(&show);
+    wait(&mut rt, |s| s.stopping.is_empty());
+    assert_eq!(rt.state.collection_download_counts(&show), (0, 0));
+    assert!(rt.state.downloads.pending.is_empty(), "nothing to resume");
+    eprintln!("Cancelled 1 active and 2 queued episodes");
+    rt.state.set_download_limit(2);
+    for (item, button, count) in [
+        (&season, "Download season", 2),
+        (&show, "Download series", 3),
+    ] {
+        rt.state.open(item);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.click_by_role("button", button);
+        wait(&mut rt, |s| {
+            s.loading_episodes.is_empty() && !s.jobs.values().any(downloads::Job::is_running)
+        });
+        assert!(rt.state.jobs.is_empty(), "all downloads succeeded");
+        assert_eq!(rt.state.collection_download_counts(item), (count, 0));
+        assert_eq!(rt.state.downloads.items.len(), count);
+        eprintln!("{button}: {count} saved, none pending");
+    }
+    rt.state.connection = Connection::Offline("Disconnected".into());
+    rt.state.client = None;
+    client.logout().unwrap();
+    let saved = rt.state.store.downloads(&rt.state.paths).unwrap();
+    assert_eq!(saved.items.len(), 3);
+    assert!(saved.pending.is_empty(), "no transfers left on restart");
+    for episode in &episodes {
+        let record = rt
+            .state
+            .playable_download(episode)
+            .expect("available offline");
+        let bytes = std::fs::metadata(record.path(&rt.state.paths))
+            .unwrap()
+            .len();
+        assert_eq!(bytes, record.size);
+        assert!(bytes > 1000, "episode has media");
+        eprintln!("{}: {bytes} bytes offline", episode.display_title());
+    }
+    rt.state.volume = 0.0;
+    rt.state.play_at(&episodes[0], Some(0.0));
+    wait(&mut rt, |s| {
+        s.playing
+            .as_ref()
+            .is_some_and(|np| np.player.is_playing() && np.player.frame_id().is_some())
+    });
+    eprintln!("Decoded the first episode offline");
+    rt.state.stop_playback();
+}
