@@ -1242,19 +1242,38 @@ pub mod tests {
 
     /// Answers each of `answers` (status line and body) to one request in turn, on a local port.
     pub fn serve(answers: Vec<(&'static str, &'static str)>) -> String {
-        use std::io::Write;
+        serve_with_lengths(
+            answers
+                .into_iter()
+                .map(|(status, body)| (status, body, body.len()))
+                .collect(),
+        )
+    }
+
+    pub fn serve_with_lengths(answers: Vec<(&'static str, &'static str, usize)>) -> String {
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            for (status, body) in answers {
+            for (status, body, length) in answers {
                 let (mut conn, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = conn.read(&mut buf).unwrap();
+                // Drain the playback-info POST before closing, or TCP can reset the response.
+                let mut reader = BufReader::new(&conn);
+                let mut size = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                std::io::copy(&mut reader.take(size), &mut std::io::sink()).unwrap();
                 write!(
                     conn,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                     Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                 )
                 .unwrap();
             }

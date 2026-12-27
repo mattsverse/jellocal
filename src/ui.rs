@@ -2765,7 +2765,7 @@ fn collection_download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) 
                 .color(danger(dark)),
         );
     }
-    if running + failed > 0 || s.loading_episodes.contains_key(&s.key_of(item)) {
+    if running + failed > 0 || s.listing_includes(item) {
         let it = item.clone();
         let cancel_label = if running + failed <= 1 {
             "Cancel download"
@@ -4398,17 +4398,85 @@ mod tests {
         }
         assert_eq!(rt.state.collection_download_counts(&season), (1, 2, 0));
         assert_eq!(rt.state.collection_download_counts(&series), (1, 3, 0));
+        rt.state.start_download(&series);
+        assert!(
+            rt.state.listing_includes(&season),
+            "the series lookup covers this season"
+        );
         rt.state.cancel_collection_download(&season);
+        assert!(
+            !rt.state.listing_includes(&season),
+            "exclude it from the late response"
+        );
         assert_eq!(rt.state.collection_download_counts(&season), (1, 0, 0));
         assert_eq!(rt.state.collection_download_counts(&series), (1, 1, 0));
         assert_eq!(rt.state.downloads.pending.len(), 1);
+        rt.state.start_download(&season);
         rt.state.cancel_collection_download(&series);
+        assert!(
+            rt.state.loading_episodes.is_empty(),
+            "both requests were cancelled"
+        );
         assert_eq!(rt.state.collection_download_counts(&series), (1, 0, 0));
         assert!(rt.state.downloads.pending.is_empty(), "nothing will resume");
     }
 
     #[test]
-    fn tv_downloads_queue_only_new_episodes_and_advance_after_failure() {
+    fn a_truncated_stream_does_not_block_the_next_download() {
+        let info = r#"{"MediaSources":[{"Container":"mp4","SupportsDirectPlay":true,"Size":100}]}"#;
+        let base = crate::jellyfin::tests::serve_with_lengths(vec![
+            ("200 OK", info, info.len()),
+            ("200 OK", "short", 100),
+            ("200 OK", "{}", 2),
+            ("404 Not Found", "", 0),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        rt.state.set_download_limit(1);
+        rt.state.set_download_quality(Quality::Original);
+        rt.state.start_download(&movie("broken", 0));
+        rt.state.start_download(&movie("next", 0));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt
+            .state
+            .jobs
+            .values()
+            .any(crate::downloads::Job::is_running)
+        {
+            rt.frame(0.0);
+            assert!(
+                rt.state.is_online(),
+                "a truncated response only fails one item"
+            );
+            assert!(std::time::Instant::now() < end, "second download started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let error = |id| {
+            rt.state.jobs[&rt.state.key_of(&movie(id, 0))]
+                .error
+                .as_deref()
+                .unwrap()
+        };
+        assert!(
+            error("broken").contains("interrupted"),
+            "{}",
+            error("broken")
+        );
+        assert!(error("next").contains("404"), "{}", error("next"));
+    }
+
+    #[test]
+    fn tv_downloads_queue_only_new_episodes_and_respect_limit_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = watching(
             Paths {
@@ -4437,7 +4505,6 @@ mod tests {
             1,
             "active downloads keep running"
         );
-        assert_eq!(rt.state.store.settings().download_limit, 1);
         let key = rt.state.key_of(&episode("d"));
         rt.state.cancel_download(&key);
         assert!(!rt.state.stopping.contains_key(&key), "no thread to stop");
@@ -4445,15 +4512,54 @@ mod tests {
             !rt.state.downloads.pending.contains_key(&key),
             "cancelled episode forgotten"
         );
+    }
+
+    #[test]
+    fn reconnect_resumes_in_order_and_failed_episodes_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        rt.state.set_download_limit(1);
+        let base = crate::jellyfin::tests::serve(vec![
+            ("401 Unauthorized", ""),
+            ("503 Service Unavailable", ""),
+        ]);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "expired".into()),
+        );
+        let episode = |id: &str| BaseItem {
+            kind: "Episode".into(),
+            series_id: Some("show".into()),
+            ..movie(id, 0)
+        };
+        for id in ["c", "b", "a"] {
+            rt.state.start_download(&episode(id));
+        }
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while rt.state.jobs.values().any(|j| !j.queued) {
             assert!(
                 std::time::Instant::now() < end,
-                "unreachable server paused transfers"
+                "expired session paused transfers"
             );
             rt.frame(0.0);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        rt.state.refresh();
+        while rt.state.connection == Connection::Checking {
+            assert!(std::time::Instant::now() < end, "refresh finished");
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            matches!(rt.state.connection, Connection::Offline(_)),
+            "Retry stays available after HTTP 503"
+        );
         let restored = rt.state.store.downloads(&rt.state.paths).unwrap();
         assert_eq!(
             restored
@@ -4474,6 +4580,7 @@ mod tests {
             !rt.state.jobs[&rt.state.key_of(&episode("c"))].queued,
             "first transfer resumed"
         );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while rt
             .state
             .jobs

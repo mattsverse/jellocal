@@ -400,6 +400,13 @@ impl Marks {
     }
 }
 
+/// An outstanding episode lookup. A season can be cancelled while its series is loading.
+pub struct EpisodeListing {
+    request: Arc<()>,
+    series_id: Option<String>,
+    excluded: Vec<BaseItem>,
+}
+
 pub struct App {
     pub paths: Paths,
     /// The database every record is written through to.
@@ -477,10 +484,10 @@ pub struct App {
     // Keep the initiating client even if the user switches servers.
     download_clients: HashMap<String, Arc<Client>>,
     download_workers: usize,
-    pub loading_episodes: HashMap<DownloadKey, Arc<()>>,
+    pub loading_episodes: HashMap<DownloadKey, EpisodeListing>,
     /// Cancelled downloads whose thread hasn't stopped yet (it may be waiting on the server).
     /// The same item can't start again until it has, as both would write one file.
-    pub stopping: BTreeMap<DownloadKey, Arc<AtomicBool>>,
+    pub stopping: BTreeMap<DownloadKey, (Arc<AtomicBool>, PathBuf)>,
 
     pub playing: Option<NowPlaying>,
     reports: Reports,
@@ -1408,7 +1415,10 @@ impl App {
                 self.libraries = Loadable::Failed("Offline".into());
             }
             other => {
-                self.connection = Connection::Online;
+                // Keep Retry available when a refresh reaches a server that is still starting.
+                if self.connection == Connection::Checking {
+                    self.connection = Connection::Offline(other.to_string());
+                }
                 self.toast = Some(other.to_string());
                 if matches!(self.libraries, Loadable::Loading) {
                     self.libraries = Loadable::Failed(other.to_string());
@@ -3373,9 +3383,32 @@ impl App {
         })
     }
 
+    pub fn listing_includes(&self, item: &BaseItem) -> bool {
+        let key = self.key_of(item);
+        self.loading_episodes.iter().any(|(k, listing)| {
+            k.server_id == key.server_id
+                && (k == &key
+                    || listing.series_id.as_ref() == Some(&key.item_id)
+                    || (item.series_id.as_ref() == Some(&k.item_id)
+                        && !listing.excluded.iter().any(|season| season.id == item.id)))
+        })
+    }
+
     /// Failed episodes are pending on disk too. Cancelling must prevent their restart.
     pub fn cancel_collection_download(&mut self, collection: &BaseItem) {
-        self.loading_episodes.remove(&self.key_of(collection));
+        let key = self.key_of(collection);
+        self.loading_episodes.remove(&key);
+        if collection.kind == "Series" {
+            self.loading_episodes.retain(|k, listing| {
+                k.server_id != key.server_id || listing.series_id.as_ref() != Some(&key.item_id)
+            });
+        } else if let Some(series) = &collection.series_id
+            && let Some(listing) = self
+                .loading_episodes
+                .get_mut(&DownloadKey::new(&key.server_id, series))
+        {
+            listing.excluded.push(collection.clone());
+        }
         let keys: Vec<_> = self
             .collection_jobs(collection)
             .map(|(key, _)| key.clone())
@@ -3415,21 +3448,28 @@ impl App {
             }
             // Ignore late listings after cancellation, a server switch or a new request.
             let request = Arc::new(());
-            self.loading_episodes
-                .insert(key.clone(), Arc::clone(&request));
+            self.loading_episodes.insert(
+                key.clone(),
+                EpisodeListing {
+                    request: Arc::clone(&request),
+                    series_id: item.series_id.clone(),
+                    excluded: Vec::new(),
+                },
+            );
             let handle = self.handle.clone();
             let collection = item.clone();
             let spawned = rune::task::spawn("list-episodes", move || {
                 let episodes = client.episodes_of(&collection);
                 handle.update(move |s, _| {
-                    if !s
-                        .loading_episodes
-                        .get(&key)
-                        .is_some_and(|current| Arc::ptr_eq(current, &request))
-                    {
+                    let std::collections::hash_map::Entry::Occupied(entry) =
+                        s.loading_episodes.entry(key.clone())
+                    else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(&entry.get().request, &request) {
                         return;
                     }
-                    s.loading_episodes.remove(&key);
+                    let listing = entry.remove();
                     if !s.can_download() || !s.is_online() {
                         s.toast = Some("Episode downloads are unavailable.".into());
                         return;
@@ -3439,8 +3479,12 @@ impl App {
                         Ok(items) if items.is_empty() => {
                             "No episodes available to download.".into()
                         }
-                        Ok(items) => {
+                        Ok(mut items) => {
                             s.remember_collection(key, &items);
+                            for season in &listing.excluded {
+                                let key = s.key_of(season);
+                                items.retain(|ep| !s.collection_contains(&key, season, ep));
+                            }
                             let count = s.enqueue_downloads(&items, quality);
                             match count {
                                 0 => "No new episodes to download.".into(),
@@ -3860,7 +3904,15 @@ impl App {
             .is_some_and(|job| Arc::ptr_eq(&job.cancel, run));
         if !current {
             // A cancelled download's thread, catching up. Once it ends, the item can start again.
-            if ended && self.stopping.get(key).is_some_and(|s| Arc::ptr_eq(s, run)) {
+            if ended
+                && let Some((_, dir)) = self
+                    .stopping
+                    .get(key)
+                    .filter(|(token, _)| Arc::ptr_eq(token, run))
+            {
+                if matches!(event, downloads::Event::Failed(_)) {
+                    remove_partials(dir, &HashSet::from([key.file_stem()]));
+                }
                 if let downloads::Event::Finished(record) = event {
                     for file in record.files() {
                         best_effort(
@@ -3938,7 +3990,8 @@ impl App {
             if let Some(job) = self.jobs.remove(key) {
                 job.cancel.store(true, Ordering::Relaxed);
                 if job.is_running() && !job.queued {
-                    self.stopping.insert(key.clone(), job.cancel);
+                    let dir = self.downloads.pending[key].dir.clone();
+                    self.stopping.insert(key.clone(), (job.cancel, dir));
                 } else if !self.stopping.contains_key(key)
                     && let Some(p) = self.downloads.pending.get(key)
                 {

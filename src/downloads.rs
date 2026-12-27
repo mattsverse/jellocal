@@ -79,6 +79,15 @@ pub fn run(req: &Request<'_>, cancel: &AtomicBool, emit: &dyn Fn(Event)) {
     match download(req, cancel, emit) {
         Ok(Some(record)) => emit(Event::Finished(Box::new(record))),
         Ok(None) => emit(Event::Cancelled),
+        // A single transcode can stall or end mid-response while Jellyfin is healthy.
+        // Confirm that the server itself is unreachable before pausing its whole queue.
+        Err(ApiError::Unreachable(why)) if !cancel.load(Ordering::Relaxed) => {
+            let error = match req.client.public_info() {
+                Err(e @ ApiError::Unreachable(_)) => e,
+                _ => ApiError::Other(format!("Download interrupted: {why}")),
+            };
+            emit(Event::Failed(error));
+        }
         Err(e) => emit(Event::Failed(e)),
     }
 }
