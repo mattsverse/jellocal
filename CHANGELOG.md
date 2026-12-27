@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.9.0](https://github.com/mattsverse/jellocal/compare/v0.8.0...v0.9.0) (2026-12-27)
+
+
+### Features
+
+* add a context menu to Home's cards ([7d3650e](https://github.com/mattsverse/jellocal/commit/7d3650e0ce59673022708ac667b1dccf76ac521e))
+* add download button for full seasons and series ([d9edc6f](https://github.com/mattsverse/jellocal/commit/d9edc6f7742a741e6928e46f5a2174c091b82790))
+* make simultaneous downloads configurable and paginate episode lists ([238af9a](https://github.com/mattsverse/jellocal/commit/238af9ac1a44c07d547545bf2003939b86ed48bd))
+
+
+### Bug Fixes
+
+* avoid double-counting resumed downloads in header ([bb13dc7](https://github.com/mattsverse/jellocal/commit/bb13dc780041950b6dd1e7661ef80159833eb35a))
+* bound concurrent downloads and address review findings ([f640b97](https://github.com/mattsverse/jellocal/commit/f640b97bb8f5d6612b0e0ed1c1268a52d4605125))
+* clear a download's place when another device cleared it ([e27c092](https://github.com/mattsverse/jellocal/commit/e27c0927b1349282c4adf7f5e9942cf10a969c8f))
+* count stopping jobs, clean queued partials, and show waiting downloads ([efdca1c](https://github.com/mattsverse/jellocal/commit/efdca1c0605227a087e1b3d1c5f51fdd4bd8f91e))
+* isolate interrupted streams and cancel overlapping episode requests ([59dde93](https://github.com/mattsverse/jellocal/commit/59dde9311d0cfdaefda1a41552eb62110b57926a))
+* keep a late start from undoing the stop on quitting ([28f5e65](https://github.com/mattsverse/jellocal/commit/28f5e658042f76ec35ea559ea7b0b33057c8788e))
+* keep a stuck progress report from holding up the stop ([3bcc902](https://github.com/mattsverse/jellocal/commit/3bcc902594e0d2859cc62b5d15c748dff3ce7854))
+* keep cropped pictures sharp and animated covers moving ([20b4952](https://github.com/mattsverse/jellocal/commit/20b4952ae12ff239cd58eda34398158d367865fb))
+* keep the last mark made and when an item was played ([e8f0e04](https://github.com/mattsverse/jellocal/commit/e8f0e042cdeb18fdf56d29e6c0ab30a4914730b5))
+* keep the place when quitting while something plays ([e656f39](https://github.com/mattsverse/jellocal/commit/e656f399d38280d4ab0b6c90b7840b3491725faa))
+* pause downloads during proxy outages and respect cancelled episodes ([fbfcf6a](https://github.com/mattsverse/jellocal/commit/fbfcf6addad17f8b0aef979f9c6d4de7fdd79519))
+* preserve episode membership and resume downloads after reconnecting ([2b27e6f](https://github.com/mattsverse/jellocal/commit/2b27e6fccf6b9e4f66dcd18a2612ce6b26933334))
+* refresh cancelled season membership and retry transient lookups ([916eee7](https://github.com/mattsverse/jellocal/commit/916eee7783ee833ecbefec703369c3640abd6ed5))
+* resolve cancelled season specials before queueing a series ([f22cfac](https://github.com/mattsverse/jellocal/commit/f22cfaca8367d804815ac36e0b6ba0761e616f23))
+* restore queued downloads before reconnecting ([9d2c49a](https://github.com/mattsverse/jellocal/commit/9d2c49a25cc444b515e984e2df176fd32d8ad7d3))
+* send playback reports through one queue ([3c2df56](https://github.com/mattsverse/jellocal/commit/3c2df5664f3f926265e30ddd62f895916df4ec60))
+* send the stop after any progress still on its way ([c7d1344](https://github.com/mattsverse/jellocal/commit/c7d13444abde1bc6c6455ddacae560217318e2af))
+* wait for a stop still being sent when quitting ([59b03cb](https://github.com/mattsverse/jellocal/commit/59b03cb6f6d6af9c85cf11fa35d89c96267121fd))
+
+
+### Performance Improvements
+
+* build only the library rows in view ([fecb164](https://github.com/mattsverse/jellocal/commit/fecb1646d78e8e583c9a4a4e6d3fd332c7d4c552))
+
 ## [0.8.0](https://github.com/mattsverse/jellocal/compare/v0.7.0...v0.8.0) (2026-12-14)
 
 
