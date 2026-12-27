@@ -4,7 +4,7 @@ heading: A Jellyfin client for Linux
 description: Jellocal is a free Jellyfin desktop client for Linux on x86_64 and aarch64, with .deb and .rpm packages, GStreamer playback, and offline downloads.
 summary: Packages, the GStreamer plugins to install, what plays without transcoding, and HDR.
 platform: Linux
-updated: '2026-12-12'
+updated: '2026-12-27'
 order: 2
 ---
 
@@ -23,6 +23,13 @@ The formula installs only the binary, so GStreamer's plugins come from your dist
 packages (below). You can also install the `.deb` or `.rpm` from the
 [latest release](https://github.com/mattsverse/jellocal/releases/latest), which depend on
 GStreamer and its plugins, or unpack an archive from the same page.
+
+## Vulkan driver
+
+Jellocal needs a working Vulkan driver to display video. With only the Vulkan loader installed,
+the interface may open while the video stays blank. Install the Vulkan driver for your GPU.
+If your GPU lacks Vulkan support or you're running in a virtual machine, try Mesa's software
+driver (Lavapipe). Debian, Ubuntu and Fedora include it in `mesa-vulkan-drivers`.
 
 ## GStreamer plugins
 

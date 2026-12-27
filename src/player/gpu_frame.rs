@@ -15,8 +15,8 @@
 
 use gstreamer as gst;
 use gstreamer::glib;
-use objc2_core_foundation::{CFGetTypeID, CFRetained};
-use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetTypeID};
+use rune_objc::cf::{CFGetTypeID, CfRef};
+use rune_objc::core_video::CVPixelBuffer;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -35,20 +35,22 @@ struct CoreVideoMeta {
 const CORE_VIDEO_META_API: &str = "GstCoreVideoMetaAPI";
 
 /// The `CVPixelBuffer` `VideoToolbox` decoded `buffer` into, retained, if it was decoded so.
-pub fn pixel_buffer(buffer: &gst::BufferRef) -> Option<CFRetained<CVPixelBuffer>> {
+pub fn pixel_buffer(buffer: &gst::BufferRef) -> Option<CfRef<CVPixelBuffer>> {
     let api = glib::Type::from_name(CORE_VIDEO_META_API)?;
     let meta = buffer.iter_meta::<gst::Meta>().find(|m| m.api() == api)?;
     // SAFETY: a meta of the `GstCoreVideoMetaAPI` API is a `GstCoreVideoMeta`, laid out as
     // `CoreVideoMeta`; `applemedia` registers no other meta under that API. It's attached to
     // `buffer`, which this borrow keeps alive, so the read is of a live struct.
     let cvbuf = unsafe { (*meta.as_ptr().cast::<CoreVideoMeta>()).cvbuf };
-    let cvbuf = NonNull::new(cvbuf.cast::<CVPixelBuffer>())?;
+    let cvbuf = NonNull::new(cvbuf)?;
+    // SAFETY: The meta owns a live CVBuffer, which is a Core Foundation object.
+    if unsafe { CFGetTypeID(cvbuf.as_ptr()) } != CVPixelBuffer::cf_type_id() {
+        return None;
+    }
     // SAFETY: the meta holds a retain on `cvbuf` (`CVBufferRetain` in `gst_core_video_meta_add`)
     // for as long as `buffer` lives, so it's a live CoreVideo buffer; retaining it here keeps it
     // alive past `buffer`. Its pixels don't change after this: `VideoToolbox` hands each decoded
     // frame out once and reuses a pixel buffer from its pool only after every retain on it has
     // been released, this one included.
-    let retained = unsafe { CFRetained::retain(cvbuf) };
-    // `cvbuf` is any CVBuffer; only a pixel buffer has planes to sample.
-    (CFGetTypeID(Some(&retained)) == CVPixelBufferGetTypeID()).then_some(retained)
+    unsafe { CfRef::from_get_rule(cvbuf.as_ptr().cast::<CVPixelBuffer>()) }
 }
