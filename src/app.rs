@@ -3447,63 +3447,93 @@ impl App {
             if self.loading_episodes.contains_key(&key) {
                 return;
             }
-            // Ignore late listings after cancellation, a server switch or a new request.
-            let request = Arc::new(());
             self.loading_episodes.insert(
                 key.clone(),
                 EpisodeListing {
-                    request: Arc::clone(&request),
+                    request: Arc::new(()),
                     series_id: item.series_id.clone(),
                     excluded: Vec::new(),
                     cancelled_ids: HashSet::new(),
                 },
             );
-            let handle = self.handle.clone();
-            let collection = item.clone();
-            let spawned = rune::task::spawn("list-episodes", move || {
-                let episodes = client.episodes_of(&collection);
-                handle.update(move |s, _| {
-                    let std::collections::hash_map::Entry::Occupied(entry) =
-                        s.loading_episodes.entry(key.clone())
-                    else {
-                        return;
-                    };
-                    if !Arc::ptr_eq(&entry.get().request, &request) {
-                        return;
-                    }
-                    let listing = entry.remove();
-                    if !s.can_download() || !s.is_online() {
-                        s.toast = Some("Episode downloads are unavailable.".into());
-                        return;
-                    }
-                    s.toast = Some(match episodes {
-                        Err(e) => format!("Couldn't list episodes: {e}"),
-                        Ok(items) if items.is_empty() => {
-                            "No episodes available to download.".into()
-                        }
-                        Ok(mut items) => {
-                            s.remember_collection(key, &items);
-                            items.retain(|ep| !listing.cancelled_ids.contains(&ep.id));
-                            for season in &listing.excluded {
-                                let key = s.key_of(season);
-                                items.retain(|ep| !s.collection_contains(&key, season, ep));
-                            }
-                            let count = s.enqueue_downloads(&items, quality);
-                            match count {
-                                0 => "No new episodes to download.".into(),
-                                1 => "Added 1 episode to Downloads.".into(),
-                                n => format!("Added {n} episodes to Downloads."),
-                            }
-                        }
-                    });
-                });
-            });
-            if spawned.is_err() {
-                self.loading_episodes.remove(&self.key_of(item));
-                self.toast = Some("Couldn't start loading episodes.".into());
-            }
+            self.fetch_download_episodes(client, &key, item.clone(), quality, None);
         } else if item.is_playable() {
             self.enqueue_downloads(std::slice::from_ref(item), quality);
+        }
+    }
+
+    /// Keep the original request cancellable while resolving any unlisted seasons it excludes.
+    fn fetch_download_episodes(
+        &mut self,
+        client: Client,
+        key: &DownloadKey,
+        collection: BaseItem,
+        quality: Quality,
+        series: Option<Vec<BaseItem>>,
+    ) {
+        let handle = self.handle.clone();
+        let request = Arc::clone(&self.loading_episodes[key].request);
+        let owner = key.clone();
+        let spawned = rune::task::spawn("list-episodes", move || {
+            let episodes = client.episodes_of(&collection);
+            handle.update(move |s, _| {
+                let Some(listing) = s.loading_episodes.get(&owner) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&listing.request, &request) {
+                    return;
+                }
+                let Some(listing) = s.loading_episodes.remove(&owner) else {
+                    return;
+                };
+                if !s.can_download() || !s.is_online() {
+                    s.toast = Some("Episode downloads are unavailable.".into());
+                    return;
+                }
+                let items = match episodes {
+                    Ok(items) => items,
+                    Err(e) => {
+                        s.toast = Some(format!("Couldn't list episodes: {e}"));
+                        return;
+                    }
+                };
+                s.remember_collection(s.key_of(&collection), &items);
+                let mut items = series.unwrap_or(items);
+                if items.is_empty() {
+                    s.toast = Some("No episodes available to download.".into());
+                    return;
+                }
+                // A special's metadata can point to season zero even when Jellyfin places
+                // it in a regular season. Wait for that season's IDs before starting any jobs.
+                if let Some(season) = listing
+                    .excluded
+                    .iter()
+                    .find(|season| {
+                        !s.downloads
+                            .collection_members
+                            .contains_key(&s.key_of(season))
+                    })
+                    .cloned()
+                {
+                    s.loading_episodes.insert(owner.clone(), listing);
+                    s.fetch_download_episodes(client, &owner, season, quality, Some(items));
+                    return;
+                }
+                items.retain(|ep| !listing.cancelled_ids.contains(&ep.id));
+                for season in &listing.excluded {
+                    let key = s.key_of(season);
+                    items.retain(|ep| !s.collection_contains(&key, season, ep));
+                }
+                s.toast = Some(match s.enqueue_downloads(&items, quality) {
+                    0 => "No new episodes to download.".into(),
+                    1 => "Added 1 episode to Downloads.".into(),
+                    n => format!("Added {n} episodes to Downloads."),
+                });
+            });
+        });
+        if spawned.is_err() {
+            self.loading_episodes.remove(key);
+            self.toast = Some("Couldn't start loading episodes.".into());
         }
     }
 

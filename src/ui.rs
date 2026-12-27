@@ -4618,6 +4618,56 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_an_unlisted_season_excludes_its_specials_from_a_late_series_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        let base = crate::jellyfin::tests::serve(vec![
+            (
+                "200 OK",
+                r#"{"Items":[{"Id":"extra","Type":"Episode","SeasonId":"specials"},{"Id":"keep","Type":"Episode","SeasonId":"second"}],"TotalRecordCount":2}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"Items":[{"Id":"extra","Type":"Episode","SeasonId":"specials"}],"TotalRecordCount":1}"#,
+            ),
+            ("404 Not Found", ""),
+        ]);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        rt.state.start_download(&BaseItem {
+            kind: "Series".into(),
+            ..movie("show", 0)
+        });
+        rt.state.cancel_collection_download(&BaseItem {
+            kind: "Season".into(),
+            series_id: Some("show".into()),
+            ..movie("first", 0)
+        });
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rt.state.loading_episodes.is_empty() {
+            assert!(std::time::Instant::now() < end, "episode lists arrived");
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            rt.state
+                .jobs
+                .keys()
+                .map(|k| k.item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["keep"]
+        );
+    }
+
+    #[test]
     fn season_membership_survives_reopening_the_index() {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = watching(
