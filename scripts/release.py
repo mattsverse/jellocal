@@ -159,8 +159,10 @@ class Jellocal < Formula
 
   def caveats
     <<~EOS
-      Jellocal links the system's GStreamer, libxkbcommon and Vulkan, and plays media with
-      GStreamer's plugins. Install them with the system's package manager, for example:
+      Video playback needs a Vulkan driver in addition to the loader listed below.
+      Install your GPU's driver or try Mesa's software driver (mesa-vulkan-drivers).
+
+      Install the Vulkan loader, libxkbcommon and GStreamer plugins with your package manager.
         Debian/Ubuntu: sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav libxkbcommon0 libvulkan1
         Fedora:        sudo dnf install gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav libxkbcommon vulkan-loader
     EOS
