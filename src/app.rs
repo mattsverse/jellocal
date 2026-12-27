@@ -565,6 +565,13 @@ impl App {
                 (DownloadIndex::default(), Some(e.to_string()))
             }
         };
+        // Waiting transfers remain visible and cancellable before a server connects.
+        let jobs = downloads
+            .pending
+            .iter()
+            .filter(|(key, _)| downloads.get(key).is_none())
+            .map(|(key, p)| (key.clone(), Job::new(p.item.clone(), p.quality)))
+            .collect();
         let server_names = store.server_names().unwrap_or_default();
         let settings = store.settings();
         let server_input = TextEdit::new(session.as_ref().map_or_default(|s| s.server_url.clone()));
@@ -607,7 +614,7 @@ impl App {
             similar: HashMap::new(),
             clock_minute: 0,
             downloads,
-            jobs: BTreeMap::new(),
+            jobs,
             download_clients: HashMap::new(),
             download_workers: 0,
             loading_episodes: HashMap::new(),
@@ -1141,8 +1148,7 @@ impl App {
             && !matches!(self.updater.phase, Phase::Ready | Phase::Downloading(_))
             && self.moving_downloads.is_none()
             && self.loading_episodes.is_empty()
-            && self.stopping.is_empty()
-            && !self.jobs.values().any(Job::is_running)
+            && self.download_workers == 0
     }
 
     pub fn restart_for_hdr(&mut self, tx: &mut Tx) {
@@ -3593,15 +3599,7 @@ impl App {
         else {
             return;
         };
-        self.download_clients
-            .insert(server.clone(), Arc::new(client));
-        for (key, p) in &self.downloads.pending {
-            if key.server_id == server && self.downloads.get(key).is_none() {
-                self.jobs
-                    .entry(key.clone())
-                    .or_insert_with(|| Job::new(p.item.clone(), p.quality));
-            }
-        }
+        self.download_clients.insert(server, Arc::new(client));
         self.run_downloads();
     }
 

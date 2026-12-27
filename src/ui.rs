@@ -895,11 +895,11 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                     button("add-cancel", "Cancel", t, false, dark)
                         .on_press(|s: &mut App| s.cancel_add_server()),
                 );
-            } else if !s.downloads.items.is_empty() {
+            } else if !s.downloads.items.is_empty() || !s.jobs.is_empty() {
                 actions = actions.child(
                     button(
                         "offline",
-                        &format!("Downloads ({})", s.downloads.items.len()),
+                        &format!("Downloads ({})", s.downloads.items.len() + s.jobs.len()),
                         t,
                         false,
                         dark,
@@ -1555,9 +1555,7 @@ fn download_actions(s: &App, item: &BaseItem, card: &str) -> Vec<MenuItem> {
         }
         let mut actions = Vec::new();
         if s.is_active_server(item) {
-            let key = key.clone();
             actions.push(card_action("Retry download", "dl-retry", card, move |s| {
-                s.jobs.remove(&key);
                 s.start_download(&it);
             }));
         }
@@ -2652,11 +2650,10 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
             let mut controls = row().gap(6.0).items_center();
             // Another server's download retries once it's the one in use.
             if s.is_active_server(item) {
-                let (it, retry) = (item.clone(), key.clone());
+                let it = item.clone();
                 controls = controls.child(
                     button("dl-retry", "Retry download", t, false, dark).on_press(
                         move |s: &mut App| {
-                            s.jobs.remove(&retry);
                             s.start_download(&it);
                         },
                     ),
@@ -4564,15 +4561,26 @@ mod tests {
             matches!(rt.state.connection, Connection::Offline(_)),
             "Retry stays available after HTTP 503"
         );
-        let restored = rt.state.store.downloads(&rt.state.paths).unwrap();
+        let paths = rt.state.paths.clone();
+        drop(rt);
+        let mut rt = home_with(paths, &[]);
+        rt.state.connection = Connection::Offline("Disconnected".into());
         assert_eq!(
-            restored
-                .pending
-                .keys()
-                .map(|k| k.item_id.as_str())
+            rt.state
+                .download_jobs()
+                .map(|(k, _)| k.item_id.as_str())
                 .collect::<Vec<_>>(),
             ["c", "b", "a"]
         );
+        rt.state.updater.install = updates::Install::Binary {
+            exe: dir.path().join("jellocal"),
+        };
+        rt.state.settings.hdr_video = !crate::player::hdr_video_running();
+        assert!(
+            rt.state.can_restart_for_hdr(),
+            "queued work survives a restart"
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
         let base = crate::jellyfin::tests::serve(vec![("404 Not Found", ""); 3]);
         rt.state.client = Some(
             crate::jellyfin::Client::new(base, "test".into())
@@ -4584,6 +4592,7 @@ mod tests {
             !rt.state.jobs[&rt.state.key_of(&episode("c"))].queued,
             "first transfer resumed"
         );
+        assert!(!rt.state.can_restart_for_hdr(), "wait for active workers");
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while rt
             .state
