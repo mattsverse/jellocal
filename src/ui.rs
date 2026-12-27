@@ -4516,6 +4516,11 @@ mod tests {
 
     #[test]
     fn reconnect_resumes_in_order_and_failed_episodes_can_be_cancelled() {
+        check_reconnect(vec![("401 Unauthorized", "")]);
+        check_reconnect(vec![("502 Bad Gateway", ""), ("504 Gateway Timeout", "")]);
+    }
+
+    fn check_reconnect(mut responses: Vec<(&'static str, &'static str)>) {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = watching(
             Paths {
@@ -4525,10 +4530,8 @@ mod tests {
         );
         rt.state.session.as_mut().unwrap().can_download = true;
         rt.state.set_download_limit(1);
-        let base = crate::jellyfin::tests::serve(vec![
-            ("401 Unauthorized", ""),
-            ("503 Service Unavailable", ""),
-        ]);
+        responses.push(("503 Service Unavailable", ""));
+        let base = crate::jellyfin::tests::serve(responses);
         rt.state.client = Some(
             crate::jellyfin::Client::new(base, "test".into())
                 .with_session("alice".into(), "expired".into()),
@@ -4544,9 +4547,10 @@ mod tests {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while rt.state.jobs.values().any(|j| !j.queued) {
             assert!(
-                std::time::Instant::now() < end,
-                "expired session paused transfers"
+                rt.state.jobs.values().all(|j| j.error.is_none()),
+                "server outage must not fail individual episodes"
             );
+            assert!(std::time::Instant::now() < end, "the server queue paused");
             rt.frame(0.0);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

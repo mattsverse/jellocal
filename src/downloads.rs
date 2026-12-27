@@ -81,10 +81,19 @@ pub fn run(req: &Request<'_>, cancel: &AtomicBool, emit: &dyn Fn(Event)) {
         Ok(None) => emit(Event::Cancelled),
         // A single transcode can stall or end mid-response while Jellyfin is healthy.
         // Confirm that the server itself is unreachable before pausing its whole queue.
-        Err(ApiError::Unreachable(why)) if !cancel.load(Ordering::Relaxed) => {
+        Err(why @ (ApiError::Unreachable(_) | ApiError::Status(502..=504)))
+            if !cancel.load(Ordering::Relaxed) =>
+        {
             let error = match req.client.public_info() {
                 Err(e @ ApiError::Unreachable(_)) => e,
-                _ => ApiError::Other(format!("Download interrupted: {why}")),
+                // A reverse proxy can still answer while its Jellyfin upstream is down.
+                Err(e @ ApiError::Status(502..=504)) => ApiError::Unreachable(e.to_string()),
+                _ => match why {
+                    ApiError::Unreachable(reason) => {
+                        ApiError::Other(format!("Download interrupted: {reason}"))
+                    }
+                    other => other,
+                },
             };
             emit(Event::Failed(error));
         }

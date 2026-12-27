@@ -405,6 +405,7 @@ pub struct EpisodeListing {
     request: Arc<()>,
     series_id: Option<String>,
     excluded: Vec<BaseItem>,
+    cancelled_ids: HashSet<String>,
 }
 
 pub struct App {
@@ -3454,6 +3455,7 @@ impl App {
                     request: Arc::clone(&request),
                     series_id: item.series_id.clone(),
                     excluded: Vec::new(),
+                    cancelled_ids: HashSet::new(),
                 },
             );
             let handle = self.handle.clone();
@@ -3481,6 +3483,7 @@ impl App {
                         }
                         Ok(mut items) => {
                             s.remember_collection(key, &items);
+                            items.retain(|ep| !listing.cancelled_ids.contains(&ep.id));
                             for season in &listing.excluded {
                                 let key = s.key_of(season);
                                 items.retain(|ep| !s.collection_contains(&key, season, ep));
@@ -3981,6 +3984,12 @@ impl App {
     /// Stops a download, or clears a failed one, and forgets it: it goes from the list at once
     /// and won't come back on the next launch. A running one's thread stops in the background.
     pub fn cancel_download(&mut self, key: &DownloadKey) {
+        // An older bulk lookup must not undo the cancellation when its reply arrives.
+        for (collection, listing) in &mut self.loading_episodes {
+            if collection.server_id == key.server_id {
+                listing.cancelled_ids.insert(key.item_id.clone());
+            }
+        }
         self.cancel_downloads(std::slice::from_ref(key));
     }
 
