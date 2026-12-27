@@ -4627,7 +4627,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_an_unlisted_season_excludes_its_specials_from_a_late_series_reply() {
+    fn cancelled_season_refresh_retries_and_excludes_new_specials() {
         let dir = tempfile::tempdir().unwrap();
         let mut rt = watching(
             Paths {
@@ -4640,6 +4640,7 @@ mod tests {
                 "200 OK",
                 r#"{"Items":[{"Id":"extra","Type":"Episode","SeasonId":"specials"},{"Id":"keep","Type":"Episode","SeasonId":"second"}],"TotalRecordCount":2}"#,
             ),
+            ("503 Service Unavailable", ""),
             (
                 "200 OK",
                 r#"{"Items":[{"Id":"extra","Type":"Episode","SeasonId":"specials"}],"TotalRecordCount":1}"#,
@@ -4651,15 +4652,21 @@ mod tests {
                 .with_session("alice".into(), "token".into()),
         );
         rt.state.session.as_mut().unwrap().can_download = true;
+        let season = BaseItem {
+            kind: "Season".into(),
+            series_id: Some("show".into()),
+            ..movie("first", 0)
+        };
+        // The saved season predates Jellyfin adding the special.
+        rt.state
+            .downloads
+            .collection_members
+            .insert(rt.state.key_of(&season), BTreeSet::new());
         rt.state.start_download(&BaseItem {
             kind: "Series".into(),
             ..movie("show", 0)
         });
-        rt.state.cancel_collection_download(&BaseItem {
-            kind: "Season".into(),
-            series_id: Some("show".into()),
-            ..movie("first", 0)
-        });
+        rt.state.cancel_collection_download(&season);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !rt.state.loading_episodes.is_empty() {
             assert!(std::time::Instant::now() < end, "episode lists arrived");

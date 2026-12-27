@@ -405,6 +405,7 @@ pub struct EpisodeListing {
     request: Arc<()>,
     series_id: Option<String>,
     excluded: Vec<BaseItem>,
+    refreshed_seasons: usize,
     cancelled_ids: HashSet<String>,
 }
 
@@ -3459,6 +3460,7 @@ impl App {
                     request: Arc::new(()),
                     series_id: item.series_id.clone(),
                     excluded: Vec::new(),
+                    refreshed_seasons: 0,
                     cancelled_ids: HashSet::new(),
                 },
             );
@@ -3468,7 +3470,7 @@ impl App {
         }
     }
 
-    /// Keep the original request cancellable while resolving any unlisted seasons it excludes.
+    /// Keep the original request cancellable while refreshing the seasons it excludes.
     fn fetch_download_episodes(
         &mut self,
         client: Client,
@@ -3481,7 +3483,16 @@ impl App {
         let request = Arc::clone(&self.loading_episodes[key].request);
         let owner = key.clone();
         let spawned = rune::task::spawn("list-episodes", move || {
-            let episodes = client.episodes_of(&collection);
+            // Retry a transient season lookup once within this request, preserving
+            // the series results and any cancellations made while it was in flight.
+            let episodes = match client.episodes_of(&collection) {
+                Err(ApiError::Unreachable(_) | ApiError::Status(408 | 502..=504))
+                    if series.is_some() =>
+                {
+                    client.episodes_of(&collection)
+                }
+                result => result,
+            };
             handle.update(move |s, _| {
                 let Some(listing) = s.loading_episodes.get(&owner) else {
                     return;
@@ -3489,7 +3500,7 @@ impl App {
                 if !Arc::ptr_eq(&listing.request, &request) {
                     return;
                 }
-                let Some(listing) = s.loading_episodes.remove(&owner) else {
+                let Some(mut listing) = s.loading_episodes.remove(&owner) else {
                     return;
                 };
                 if !s.can_download() || !s.is_online() {
@@ -3511,16 +3522,10 @@ impl App {
                 }
                 // A special's metadata can point to season zero even when Jellyfin places
                 // it in a regular season. Wait for that season's IDs before starting any jobs.
-                if let Some(season) = listing
-                    .excluded
-                    .iter()
-                    .find(|season| {
-                        !s.downloads
-                            .collection_members
-                            .contains_key(&s.key_of(season))
-                    })
-                    .cloned()
-                {
+                // Saved membership can predate a new special. Refresh each exclusion
+                // once, including cancellations appended during another season's lookup.
+                if let Some(season) = listing.excluded.get(listing.refreshed_seasons).cloned() {
+                    listing.refreshed_seasons += 1;
                     s.loading_episodes.insert(owner.clone(), listing);
                     s.fetch_download_episodes(client, &owner, season, quality, Some(items));
                     return;
