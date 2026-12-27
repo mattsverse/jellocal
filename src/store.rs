@@ -640,6 +640,8 @@ pub struct Settings {
     /// The quality new downloads are made at.
     #[serde(default)]
     pub download_quality: crate::jellyfin::Quality,
+    #[serde(default = "default_download_limit")]
+    pub download_limit: usize,
     /// Where downloads are kept; `None` is the default, `Paths::media_dir`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_dir: Option<PathBuf>,
@@ -667,6 +669,10 @@ pub struct Settings {
     pub hdr_video: bool,
 }
 
+const fn default_download_limit() -> usize {
+    2
+}
+
 const fn on() -> bool {
     true
 }
@@ -677,6 +683,7 @@ impl Default for Settings {
             update_channel: None,
             stream_quality: crate::jellyfin::Quality::default(),
             download_quality: crate::jellyfin::Quality::default(),
+            download_limit: default_download_limit(),
             download_dir: None,
             audio_speed: crate::player::Speed::default(),
             audio_language: None,
@@ -689,6 +696,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const MAX_DOWNLOADS: usize = 4;
+
+    pub fn simultaneous_downloads(&self) -> usize {
+        self.download_limit.clamp(1, Self::MAX_DOWNLOADS)
+    }
+
     /// The speed an item starts at: the one audio last played at, and 1× for video. Speeding
     /// through audiobooks and podcasts is a habit worth keeping; a video sped up for one lecture
     /// shouldn't carry over to the next film.
@@ -1099,6 +1112,7 @@ mod tests {
         let id = store.device_id().unwrap();
         assert_ne!(id, "");
         let settings = Settings {
+            download_limit: 3,
             audio_speed: crate::player::Speed::from(150),
             ..Settings::default()
         };
@@ -1106,7 +1120,17 @@ mod tests {
         drop(store);
         let store = Store::open(&paths).unwrap();
         assert_eq!(store.device_id().unwrap(), id, "the device keeps its id");
-        assert_eq!(store.settings(), settings, "the speed survives a restart");
+        assert_eq!(store.settings(), settings, "preferences survive a restart");
+    }
+
+    #[test]
+    fn download_limit_defaults_to_two_and_stays_in_range() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.simultaneous_downloads(), 2);
+        settings.download_limit = 0;
+        assert_eq!(settings.simultaneous_downloads(), 1);
+        settings.download_limit = 100;
+        assert_eq!(settings.simultaneous_downloads(), 4);
     }
 
     #[test]

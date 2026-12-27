@@ -29,6 +29,7 @@ pub enum Event {
 pub struct Job {
     pub item: BaseItem,
     pub quality: Quality,
+    pub queued: bool,
     pub done: u64,
     pub total: Option<u64>,
     pub error: Option<String>,
@@ -40,6 +41,7 @@ impl Job {
         Self {
             item,
             quality,
+            queued: true,
             done: 0,
             total: None,
             error: None,
