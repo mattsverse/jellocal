@@ -97,6 +97,14 @@ export PKG_CONFIG_PATH="$root/lib/pkgconfig" PKG_CONFIG="$root/bin/pkg-config.ex
 (If its `bin` has no `pkg-config.exe`, `choco install pkgconfiglite` gives one: point
 `PKG_CONFIG` at `C:/ProgramData/chocolatey/bin/pkg-config.exe` instead.)
 
+Choose **Download series** or **Download season** on a show's or season's page to save all
+available episodes at the selected quality. For one episode, open it and choose **Download**.
+The series and season pages show downloaded and pending counts. **Cancel downloads** stops
+the active and queued episodes for that series or season and keeps saved copies.
+Jellocal skips saved and active episodes. You can cancel or retry individual episodes in
+**Downloads**. Under **Settings → Downloads**, choose how many files to download at once
+(1–4, default 2). Lowering the limit lets active transfers finish.
+
 Downloads keep the original file when this platform can open it; otherwise the server converts it
 into a format the installed plugins read (usually MKV for video, MP3 for music). A converted
 download can't resume after an interruption and shows no total size, since the server doesn't

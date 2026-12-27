@@ -37,7 +37,7 @@ const QC_HOW_TO: &str =
     "On a device that's already signed in, open your profile → Quick Connect and enter this code:";
 const OFFLINE_BODY: &str = "The server can't be reached. Everything you've downloaded still plays.";
 const NO_DOWNLOADS_BODY: &str =
-    "Open a movie, episode or song and choose Download to keep it on this computer.";
+    "Download a movie, series, season, episode or song to keep it on this computer.";
 
 /// Body text with room between lines for long descriptions. `lh` takes points, not a ratio.
 const OVERVIEW: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
@@ -590,7 +590,10 @@ fn card_keyed(
                 .child(text("↓").font(type_::LABEL).color(Color::WHITE)),
         );
     }
-    let job = s.jobs.get(&s.key_of(item)).filter(|j| j.is_running());
+    let job = s
+        .jobs
+        .get(&s.key_of(item))
+        .filter(|j| j.is_running() && !j.queued);
     let bar = job.map(|j| j.fraction().unwrap_or(0.05)).or(watched);
     if let Some(fraction) = bar {
         art = art.child(
@@ -892,11 +895,11 @@ fn sign_in_view(s: &App, t: &Theme, dark: bool, insets: ChromeInsets) -> El {
                     button("add-cancel", "Cancel", t, false, dark)
                         .on_press(|s: &mut App| s.cancel_add_server()),
                 );
-            } else if !s.downloads.items.is_empty() {
+            } else if !s.downloads.items.is_empty() || !s.jobs.is_empty() {
                 actions = actions.child(
                     button(
                         "offline",
-                        &format!("Downloads ({})", s.downloads.items.len()),
+                        &format!("Downloads ({})", s.downloads.items.len() + s.jobs.len()),
                         t,
                         false,
                         dark,
@@ -1127,8 +1130,15 @@ fn header(s: &App, t: &Theme, dark: bool, insets: ChromeInsets, width: f32) -> E
             }),
         );
     }
-    let active = s.jobs.values().filter(|j| j.is_running()).count();
-    let dl_label = if active > 0 {
+    let active = s
+        .jobs
+        .values()
+        .filter(|j| j.is_running() && !j.queued)
+        .count();
+    let queued = s.jobs.values().filter(|j| j.queued).count();
+    let dl_label = if queued > 0 {
+        format!("Downloads · {active} active · {queued} queued")
+    } else if active > 0 {
         format!("Downloads · {active} active")
     } else {
         format!("Downloads ({})", s.downloads.items.len())
@@ -1545,9 +1555,7 @@ fn download_actions(s: &App, item: &BaseItem, card: &str) -> Vec<MenuItem> {
         }
         let mut actions = Vec::new();
         if s.is_active_server(item) {
-            let key = key.clone();
             actions.push(card_action("Retry download", "dl-retry", card, move |s| {
-                s.jobs.remove(&key);
                 s.start_download(&it);
             }));
         }
@@ -1786,8 +1794,16 @@ fn folder(s: &App, parent: &BaseItem, t: &Theme, dark: bool, scale: f32) -> El {
     }
     // A series, season, album or artist: a page about it, its list under its own heading.
     let item = s.best_item(parent);
+    let mut below = Vec::new();
+    if matches!(item.kind.as_str(), "Series" | "Season") {
+        below.push(
+            collection_download_control(s, &item, t, dark)
+                .key("actions")
+                .mt(6.0),
+        );
+    }
     let mut sections = vec![
-        item_header(s, &item, Vec::new(), t, scale),
+        item_header(s, &item, below, t, scale),
         col()
             .key("item/children")
             .gap(12.0)
@@ -2634,11 +2650,10 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
             let mut controls = row().gap(6.0).items_center();
             // Another server's download retries once it's the one in use.
             if s.is_active_server(item) {
-                let (it, retry) = (item.clone(), key.clone());
+                let it = item.clone();
                 controls = controls.child(
                     button("dl-retry", "Retry download", t, false, dark).on_press(
                         move |s: &mut App| {
-                            s.jobs.remove(&retry);
                             s.start_download(&it);
                         },
                     ),
@@ -2696,6 +2711,79 @@ fn download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
     controls
 }
 
+fn collection_download_control(s: &App, item: &BaseItem, t: &Theme, dark: bool) -> El {
+    let (downloaded, running, failed) = s.collection_download_counts(item);
+    let mut controls = row().gap(8.0).items_center().flex_wrap();
+    let active_online = s.is_online() && s.is_active_server(item);
+    if active_online && !s.can_download() {
+        controls = controls.child(
+            text("Downloads are turned off for your account.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    } else if active_online {
+        if s.loading_episodes.contains_key(&s.key_of(item)) {
+            controls = controls.child(waiting("Loading episodes…", t, dark));
+        } else {
+            let it = item.clone();
+            let label = if item.kind == "Season" {
+                "Download season"
+            } else {
+                "Download series"
+            };
+            controls = controls
+                .child(
+                    Button::new(label)
+                        .icon(&icons::DOWNLOAD)
+                        .on_press(move |s: &mut App| s.start_download(&it))
+                        .build(kit(dark))
+                        .key("dl-collection-start"),
+                )
+                .child(quality_select(
+                    s,
+                    "dl-quality",
+                    Menu::DownloadQuality,
+                    kit(dark),
+                    SelectAppearance::Inline,
+                ));
+        }
+    }
+    if running > 0 {
+        controls = controls.child(
+            text(format!("{running} pending"))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    if failed > 0 {
+        controls = controls.child(
+            text(format!("{failed} failed"))
+                .font(type_::LABEL)
+                .color(danger(dark)),
+        );
+    }
+    if running + failed > 0 || s.listing_includes(item) {
+        let it = item.clone();
+        let cancel_label = if running + failed <= 1 {
+            "Cancel download"
+        } else {
+            "Cancel downloads"
+        };
+        controls = controls.child(
+            button("dl-collection-cancel", cancel_label, t, false, dark)
+                .on_press(move |s: &mut App| s.cancel_collection_download(&it)),
+        );
+    }
+    if downloaded > 0 {
+        controls = controls.child(
+            text(format!("{downloaded} downloaded"))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    controls
+}
+
 fn job_progress(job: &crate::downloads::Job, dark: bool) -> El {
     if let Some(e) = &job.error {
         return text(format!("Download failed: {e}"))
@@ -2709,6 +2797,11 @@ fn job_progress(job: &crate::downloads::Job, dark: bool) -> El {
     } else {
         format!(" at {}", job.quality.label())
     };
+    if job.queued {
+        return text(format!("Queued{at}"))
+            .font(type_::LABEL)
+            .color(tok::theme(dark).text_secondary);
+    }
     let label = match job.total {
         Some(total) => format!(
             "Downloading{at} · {} of {}",
@@ -2733,7 +2826,7 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
     let several_servers = s.server_names.len() > 1;
     if !s.jobs.is_empty() {
         content = content.child(section("In progress", t));
-        for (key, job) in &s.jobs {
+        for (key, job) in s.download_jobs() {
             let it = BaseItem {
                 server_id: key.server_id.clone(),
                 ..job.item.clone()
@@ -2763,6 +2856,12 @@ fn downloads_page(s: &App, t: &Theme, dark: bool, scale: f32) -> El {
                                     .color(t.text)
                                     .truncate(),
                             )
+                            .children(job.item.series_name.as_ref().map(|name| {
+                                text(name.clone())
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary)
+                                    .truncate()
+                            }))
                             .children(several_servers.then(|| {
                                 text(s.server_name(&key.server_id).to_owned())
                                     .font(type_::LABEL)
@@ -3113,12 +3212,27 @@ fn settings_page(s: &App, t: &Theme, dark: bool) -> El {
             "hdr-video",
             s.settings.hdr_video != running,
         ));
+    let limit_label = "Simultaneous downloads";
+    let limits: [&str; crate::store::Settings::MAX_DOWNLOADS] = ["1", "2", "3", "4"];
+    let limit = SegmentedControl::new(&limits, Some(s.settings.simultaneous_downloads() - 1))
+        .label(limit_label)
+        .fit()
+        .on_pick(|s: &mut App, index: usize, _: &mut Tx| s.set_download_limit(index + 1))
+        .build(&controls)
+        .key("download-limit");
     let downloads = col()
         .gap(12.0)
         .child(setting_row(
             "Download quality",
             setting_hint("Lower quality saves space on new downloads.", t),
             quality("download-quality", Menu::DownloadQuality),
+            t,
+        ))
+        .child(divider(t))
+        .child(setting_row(
+            limit_label,
+            setting_hint("Lower the limit to leave more bandwidth for streaming.", t),
+            leave_on_arrows::<App>(limit, "download-limit", limit_label),
             t,
         ))
         .child(divider(t))
@@ -4246,6 +4360,376 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         key
+    }
+
+    #[test]
+    fn cancelling_a_season_leaves_other_seasons_and_saved_episodes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        rt.state.set_download_limit(1);
+        let series = BaseItem {
+            kind: "Series".into(),
+            ..movie("show", 0)
+        };
+        let season = BaseItem {
+            kind: "Season".into(),
+            series_id: Some(series.id.clone()),
+            ..movie("first", 0)
+        };
+        let episode = |id: &str, parent: &str| BaseItem {
+            kind: "Episode".into(),
+            series_id: Some(series.id.clone()),
+            season_id: Some(parent.into()),
+            ..movie(id, 0)
+        };
+        let saved = download(&mut rt, "saved", 0.0);
+        rt.state.downloads.items.get_mut(&saved).unwrap().item = episode("saved", "first");
+        for (id, parent) in [("a", "first"), ("b", "first"), ("c", "second")] {
+            rt.state.start_download(&episode(id, parent));
+        }
+        assert_eq!(rt.state.collection_download_counts(&season), (1, 2, 0));
+        assert_eq!(rt.state.collection_download_counts(&series), (1, 3, 0));
+        rt.state.start_download(&series);
+        assert!(
+            rt.state.listing_includes(&season),
+            "the series lookup covers this season"
+        );
+        rt.state.cancel_collection_download(&season);
+        assert!(
+            !rt.state.listing_includes(&season),
+            "exclude it from the late response"
+        );
+        assert_eq!(rt.state.collection_download_counts(&season), (1, 0, 0));
+        assert_eq!(rt.state.collection_download_counts(&series), (1, 1, 0));
+        assert_eq!(rt.state.downloads.pending.len(), 1);
+        rt.state.start_download(&season);
+        rt.state.cancel_collection_download(&series);
+        assert!(
+            rt.state.loading_episodes.is_empty(),
+            "both requests were cancelled"
+        );
+        assert_eq!(rt.state.collection_download_counts(&series), (1, 0, 0));
+        assert!(rt.state.downloads.pending.is_empty(), "nothing will resume");
+    }
+
+    #[test]
+    fn a_truncated_stream_does_not_block_the_next_download() {
+        let info = r#"{"MediaSources":[{"Container":"mp4","SupportsDirectPlay":true,"Size":100}]}"#;
+        let base = crate::jellyfin::tests::serve_with_lengths(vec![
+            ("200 OK", info, info.len()),
+            ("200 OK", "short", 100),
+            ("200 OK", "{}", 2),
+            ("404 Not Found", "", 0),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        rt.state.set_download_limit(1);
+        rt.state.set_download_quality(Quality::Original);
+        rt.state.start_download(&movie("broken", 0));
+        rt.state.start_download(&movie("next", 0));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt
+            .state
+            .jobs
+            .values()
+            .any(crate::downloads::Job::is_running)
+        {
+            rt.frame(0.0);
+            assert!(
+                rt.state.is_online(),
+                "a truncated response only fails one item"
+            );
+            assert!(std::time::Instant::now() < end, "second download started");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let error = |id| {
+            rt.state.jobs[&rt.state.key_of(&movie(id, 0))]
+                .error
+                .as_deref()
+                .unwrap()
+        };
+        assert!(
+            error("broken").contains("interrupted"),
+            "{}",
+            error("broken")
+        );
+        assert!(error("next").contains("404"), "{}", error("next"));
+    }
+
+    #[test]
+    fn tv_downloads_queue_only_new_episodes_and_respect_limit_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        download(&mut rt, "saved", 0.0);
+        let episode = |id: &str| BaseItem {
+            kind: "Episode".into(),
+            series_id: Some("show".into()),
+            ..movie(id, 0)
+        };
+        // Worker replies only reach the app on the next frame.
+        for id in ["saved", "c", "b", "a", "c", "d"] {
+            rt.state.start_download(&episode(id));
+        }
+        assert_eq!(rt.state.jobs.len(), 4);
+        assert_eq!(rt.state.jobs.values().filter(|j| j.queued).count(), 2);
+        rt.state.set_download_limit(3);
+        assert_eq!(rt.state.jobs.values().filter(|j| j.queued).count(), 1);
+        rt.state.set_download_limit(1);
+        assert_eq!(
+            rt.state.jobs.values().filter(|j| j.queued).count(),
+            1,
+            "active downloads keep running"
+        );
+        let key = rt.state.key_of(&episode("d"));
+        rt.state.cancel_download(&key);
+        assert!(!rt.state.stopping.contains_key(&key), "no thread to stop");
+        assert!(
+            !rt.state.downloads.pending.contains_key(&key),
+            "cancelled episode forgotten"
+        );
+    }
+
+    #[test]
+    fn reconnect_resumes_in_order_and_failed_episodes_can_be_cancelled() {
+        check_reconnect(vec![("401 Unauthorized", "")]);
+        check_reconnect(vec![("502 Bad Gateway", ""), ("504 Gateway Timeout", "")]);
+    }
+
+    fn check_reconnect(mut responses: Vec<(&'static str, &'static str)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        rt.state.set_download_limit(1);
+        responses.push(("503 Service Unavailable", ""));
+        let base = crate::jellyfin::tests::serve(responses);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "expired".into()),
+        );
+        let episode = |id: &str| BaseItem {
+            kind: "Episode".into(),
+            series_id: Some("show".into()),
+            ..movie(id, 0)
+        };
+        for id in ["c", "b", "a"] {
+            rt.state.start_download(&episode(id));
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.state.jobs.values().any(|j| !j.queued) {
+            assert!(
+                rt.state.jobs.values().all(|j| j.error.is_none()),
+                "server outage must not fail individual episodes"
+            );
+            assert!(std::time::Instant::now() < end, "the server queue paused");
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        rt.state.refresh();
+        while rt.state.connection == Connection::Checking {
+            assert!(std::time::Instant::now() < end, "refresh finished");
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            matches!(rt.state.connection, Connection::Offline(_)),
+            "Retry stays available after HTTP 503"
+        );
+        let paths = rt.state.paths.clone();
+        drop(rt);
+        let mut rt = home_with(paths, &[]);
+        rt.state.connection = Connection::Offline("Disconnected".into());
+        assert_eq!(
+            rt.state
+                .download_jobs()
+                .map(|(k, _)| k.item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c", "b", "a"]
+        );
+        rt.state.updater.install = updates::Install::Binary {
+            exe: dir.path().join("jellocal"),
+        };
+        rt.state.settings.hdr_video = !crate::player::hdr_video_running();
+        assert!(
+            rt.state.can_restart_for_hdr(),
+            "queued work survives a restart"
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        let base = crate::jellyfin::tests::serve(vec![("404 Not Found", ""); 3]);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.state.connection = Connection::Online;
+        rt.state.resume_pending_downloads();
+        assert!(
+            !rt.state.jobs[&rt.state.key_of(&episode("c"))].queued,
+            "first transfer resumed"
+        );
+        assert!(!rt.state.can_restart_for_hdr(), "wait for active workers");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt
+            .state
+            .jobs
+            .values()
+            .any(crate::downloads::Job::is_running)
+        {
+            assert!(std::time::Instant::now() < end, "workers finished");
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.jobs.len(), 3);
+        assert!(
+            rt.state.jobs.values().all(|j| !j.queued),
+            "the queue drained"
+        );
+        let show = BaseItem {
+            kind: "Series".into(),
+            ..movie("show", 0)
+        };
+        assert_eq!(rt.state.collection_download_counts(&show), (0, 0, 3));
+        rt.state.cancel_collection_download(&show);
+        assert!(
+            rt.state
+                .store
+                .downloads(&rt.state.paths)
+                .unwrap()
+                .pending
+                .is_empty(),
+            "failed transfers do not restart"
+        );
+    }
+
+    #[test]
+    fn cancelled_season_refresh_retries_and_excludes_new_specials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        let base = crate::jellyfin::tests::serve(vec![
+            (
+                "200 OK",
+                r#"{"Items":[{"Id":"extra","Type":"Episode","SeasonId":"specials"},{"Id":"keep","Type":"Episode","SeasonId":"second"}],"TotalRecordCount":2}"#,
+            ),
+            ("503 Service Unavailable", ""),
+            (
+                "200 OK",
+                r#"{"Items":[{"Id":"extra","Type":"Episode","SeasonId":"specials"}],"TotalRecordCount":1}"#,
+            ),
+            ("404 Not Found", ""),
+        ]);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        let season = BaseItem {
+            kind: "Season".into(),
+            series_id: Some("show".into()),
+            ..movie("first", 0)
+        };
+        // The saved season predates Jellyfin adding the special.
+        rt.state
+            .downloads
+            .collection_members
+            .insert(rt.state.key_of(&season), BTreeSet::new());
+        rt.state.start_download(&BaseItem {
+            kind: "Series".into(),
+            ..movie("show", 0)
+        });
+        rt.state.cancel_collection_download(&season);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rt.state.loading_episodes.is_empty() {
+            assert!(std::time::Instant::now() < end, "episode lists arrived");
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            rt.state
+                .jobs
+                .keys()
+                .map(|k| k.item_id.as_str())
+                .collect::<Vec<_>>(),
+            ["keep"]
+        );
+    }
+
+    #[test]
+    fn season_membership_survives_reopening_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = watching(
+            Paths {
+                root: dir.path().to_owned(),
+            },
+            &[],
+        );
+        rt.state.session.as_mut().unwrap().can_download = true;
+        let key = download(&mut rt, "saved", 0.0);
+        let rec = rt.state.downloads.items.get_mut(&key).unwrap();
+        rec.item.kind = "Episode".into();
+        rec.item.season_id = Some("specials".into());
+        rt.state.store.put_download(rec).unwrap();
+        let season = BaseItem {
+            kind: "Season".into(),
+            series_id: Some("show".into()),
+            is_folder: true,
+            ..movie("Season", 0)
+        };
+        rt.state.nav.push(Page::Folder(season.clone()));
+        rt.frame(0.0);
+        rt.settle_all();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let base = crate::jellyfin::tests::serve(vec![(
+            "200 OK",
+            r#"{"Items":[{"Id":"new","Type":"Episode"},{"Id":"saved","Type":"Episode"}],"TotalRecordCount":2}"#,
+        )]);
+        rt.state.client = Some(
+            crate::jellyfin::Client::new(base, "test".into())
+                .with_session("alice".into(), "token".into()),
+        );
+        rt.click_by_role("button", "Download season");
+        while !rt.state.loading_episodes.is_empty() {
+            assert!(std::time::Instant::now() < end, "episode list arrived");
+            rt.frame(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let restored = rt.state.store.downloads(&rt.state.paths).unwrap();
+        assert_eq!(restored.pending.len(), 1);
+        rt.state.downloads = restored;
+        assert_eq!(
+            rt.state.collection_download_counts(&season).0,
+            1,
+            "server-listed specials count even without a matching season id"
+        );
     }
 
     #[test]

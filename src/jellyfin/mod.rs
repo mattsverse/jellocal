@@ -543,6 +543,44 @@ impl Client {
         Ok(res.items)
     }
 
+    /// All available episodes under a series or season, independent of the visible page.
+    pub fn episodes_of(&self, item: &BaseItem) -> ApiResult<Vec<BaseItem>> {
+        let mut query = vec![("userId", self.user_id()?), ("isMissing", "false")];
+        query.extend(CARD_FIELDS);
+        let path = match (item.kind.as_str(), item.series_id.as_deref()) {
+            ("Series", _) => format!("/Shows/{}/Episodes", item.id),
+            ("Season", Some(series)) => {
+                query.push(("seasonId", item.id.as_str()));
+                format!("/Shows/{series}/Episodes")
+            }
+            ("Season", None) => {
+                query.extend([
+                    ("parentId", item.id.as_str()),
+                    ("includeItemTypes", "Episode"),
+                    ("sortBy", "IndexNumber"),
+                ]);
+                "/Items".into()
+            }
+            _ => return Ok(Vec::new()),
+        };
+        let mut episodes = Vec::new();
+        loop {
+            let start = episodes.len().to_string();
+            let mut params = query.clone();
+            params.extend([("startIndex", start.as_str()), ("limit", "200")]);
+            let page: ItemsResult = self.get(&path, &params)?;
+            if page.items.is_empty() {
+                break;
+            }
+            episodes.extend(page.items);
+            if episodes.len() >= page.total_record_count {
+                break;
+            }
+        }
+        episodes.retain(|item| item.kind == "Episode" && !item.id.is_empty());
+        Ok(episodes)
+    }
+
     /// What plays before and after `item`, in order: every episode of its series across seasons
     /// (only those with a file), or every track of its album. Empty for anything else.
     pub fn sequence(&self, item: &BaseItem) -> ApiResult<Vec<BaseItem>> {
@@ -1138,7 +1176,7 @@ fn lookup_hostname() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -1203,25 +1241,70 @@ mod tests {
     }
 
     /// Answers each of `answers` (status line and body) to one request in turn, on a local port.
-    fn serve(answers: Vec<(&'static str, &'static str)>) -> String {
-        use std::io::Write;
+    pub fn serve(answers: Vec<(&'static str, &'static str)>) -> String {
+        serve_with_lengths(
+            answers
+                .into_iter()
+                .map(|(status, body)| (status, body, body.len()))
+                .collect(),
+        )
+    }
+
+    pub fn serve_with_lengths(answers: Vec<(&'static str, &'static str, usize)>) -> String {
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            for (status, body) in answers {
+            for (status, body, length) in answers {
                 let (mut conn, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = conn.read(&mut buf).unwrap();
+                // Drain the playback-info POST before closing, or TCP can reset the response.
+                let mut reader = BufReader::new(&conn);
+                let mut size = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                std::io::copy(&mut reader.take(size), &mut std::io::sink()).unwrap();
                 write!(
                     conn,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                     Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                 )
                 .unwrap();
             }
         });
         base
+    }
+
+    #[test]
+    fn episode_downloads_read_every_page_and_skip_folders() {
+        let base = serve(vec![
+            (
+                "200 OK",
+                r#"{"Items":[{"Id":"a","Type":"Episode"},{"Id":"s","Type":"Season"}],"TotalRecordCount":3}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"Items":[{"Id":"b","Type":"Episode"}],"TotalRecordCount":3}"#,
+            ),
+        ]);
+        let client = Client::new(base, "dev".into()).with_session("u".into(), "tok".into());
+        let episodes = client
+            .episodes_of(&BaseItem {
+                kind: "Series".into(),
+                id: "show".into(),
+                ..BaseItem::default()
+            })
+            .unwrap();
+        assert_eq!(
+            episodes.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
     }
 
     #[test]

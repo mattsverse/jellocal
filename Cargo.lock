@@ -884,6 +884,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "imagesize",
+ "indexmap",
  "libass-next",
  "rune",
  "rune-kit-core",

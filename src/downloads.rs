@@ -6,7 +6,7 @@
 //! with an HTTP range request; a server-converted one starts over.
 
 use crate::artwork;
-use crate::jellyfin::{BaseItem, Client, MediaSourceInfo, Opened, Quality, Stream};
+use crate::jellyfin::{ApiError, BaseItem, Client, MediaSourceInfo, Opened, Quality, Stream};
 use crate::store::{DownloadKey, DownloadRecord, Paths, now_secs};
 use crate::subtitles::{self, Track};
 use crate::util::best_effort;
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 pub enum Event {
     Progress { done: u64, total: Option<u64> },
     Finished(Box<DownloadRecord>),
-    Failed(String),
+    Failed(ApiError),
     Cancelled,
 }
 
@@ -29,6 +29,7 @@ pub enum Event {
 pub struct Job {
     pub item: BaseItem,
     pub quality: Quality,
+    pub queued: bool,
     pub done: u64,
     pub total: Option<u64>,
     pub error: Option<String>,
@@ -40,6 +41,7 @@ impl Job {
         Self {
             item,
             quality,
+            queued: true,
             done: 0,
             total: None,
             error: None,
@@ -77,6 +79,24 @@ pub fn run(req: &Request<'_>, cancel: &AtomicBool, emit: &dyn Fn(Event)) {
     match download(req, cancel, emit) {
         Ok(Some(record)) => emit(Event::Finished(Box::new(record))),
         Ok(None) => emit(Event::Cancelled),
+        // A single transcode can stall or end mid-response while Jellyfin is healthy.
+        // Confirm that the server itself is unreachable before pausing its whole queue.
+        Err(why @ (ApiError::Unreachable(_) | ApiError::Status(502..=504)))
+            if !cancel.load(Ordering::Relaxed) =>
+        {
+            let error = match req.client.public_info() {
+                Err(e @ ApiError::Unreachable(_)) => e,
+                // A reverse proxy can still answer while its Jellyfin upstream is down.
+                Err(e @ ApiError::Status(502..=504)) => ApiError::Unreachable(e.to_string()),
+                _ => match why {
+                    ApiError::Unreachable(reason) => {
+                        ApiError::Other(format!("Download interrupted: {reason}"))
+                    }
+                    other => other,
+                },
+            };
+            emit(Event::Failed(error));
+        }
         Err(e) => emit(Event::Failed(e)),
     }
 }
@@ -85,7 +105,7 @@ fn download(
     req: &Request<'_>,
     cancel: &AtomicBool,
     emit: &dyn Fn(Event),
-) -> Result<Option<DownloadRecord>, String> {
+) -> Result<Option<DownloadRecord>, ApiError> {
     let Request {
         client,
         dir,
@@ -98,17 +118,13 @@ fn download(
     } = *req;
     let key = DownloadKey::new(server_id, &item.id);
     // Asked at the original's bitrate: a capped download is converted whatever the source is.
-    let info = client
-        .playback_info(&item.id, Quality::Original)
-        .map_err(|e| e.to_string())?;
+    let info = client.playback_info(&item.id, Quality::Original)?;
     let audio = audio.or_else(|| {
         let source = info.media_sources.first()?;
         crate::jellyfin::audio::pick(source, language)
     });
     let source = info.media_sources.first();
-    let (url, ext, expected) = client
-        .download_url(item, &info, quality, audio)
-        .map_err(|e| e.to_string())?;
+    let (url, ext, expected) = client.download_url(item, &info, quality, audio)?;
     let converted = expected.is_none();
     let kept: Vec<MediaSourceInfo> = info
         .media_sources
@@ -118,8 +134,12 @@ fn download(
         .collect();
     let final_path = Paths::media_file_in(dir, &key, &ext);
     let part = final_path.with_extension(format!("{ext}.part"));
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Couldn't use the downloads folder {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        ApiError::Other(format!(
+            "Couldn't use the downloads folder {}: {e}",
+            dir.display()
+        ))
+    })?;
 
     let mut existing = if converted {
         0
@@ -128,10 +148,7 @@ fn download(
     };
     // The size the server sends is what counts: the library's record of it (`expected`) can be
     // off by a few bytes, or more when the file has changed since the last scan.
-    let stream = match client
-        .open(&url, Some(existing))
-        .map_err(|e| e.to_string())?
-    {
+    let stream = match client.open(&url, Some(existing))? {
         Opened::Body(stream) => stream,
         // Nothing past the `.part`'s end: it's the whole file, and only needs its rename.
         Opened::PastEnd { total } if total.is_none_or(|t| t == existing) => {
@@ -153,7 +170,7 @@ fn download(
                 std::fs::remove_file(&part),
             );
             existing = 0;
-            client.open_body(&url).map_err(|e| e.to_string())?
+            client.open_body(&url)?
         }
     };
     let Stream {
@@ -168,7 +185,7 @@ fn download(
         .append(resuming)
         .truncate(!resuming)
         .open(&part)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ApiError::Other(e.to_string()))?;
     let mut done = if resuming { existing } else { 0 };
     // For the progress bar, the library's record will do when the response gives no size.
     let total = sent_total.or(expected);
@@ -183,7 +200,7 @@ fn download(
         }
         let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("Download interrupted: {e}"))?;
+            .map_err(|e| ApiError::Unreachable(e.to_string()))?;
         if n == 0 {
             break;
         }
@@ -192,23 +209,24 @@ fn download(
             return Ok(cancelled(file, &part));
         }
         file.write_all(&buf[..n])
-            .map_err(|e| format!("Couldn't write the file: {e}"))?;
+            .map_err(|e| ApiError::Other(format!("Couldn't write the file: {e}")))?;
         done += n as u64;
         if last_emit.elapsed() > Duration::from_millis(250) {
             last_emit = Instant::now();
             emit(Event::Progress { done, total });
         }
     }
-    file.sync_all().map_err(|e| e.to_string())?;
+    file.sync_all()
+        .map_err(|e| ApiError::Other(e.to_string()))?;
     drop(file);
     // Whether it all arrived, though, only the response can say. (A converted file's size is
     // never known ahead.)
     if let Some(total) = sent_total.filter(|_| !converted)
         && done < total
     {
-        return Err(format!(
+        return Err(ApiError::Other(format!(
             "Download ended early ({done} of {total} bytes). Try again to resume."
-        ));
+        )));
     }
     finish(req, &part, &final_path, &ext, done, (kept, audio), source).map(Some)
 }
@@ -263,7 +281,7 @@ fn finish(
     size: u64,
     (kept, audio): (Vec<MediaSourceInfo>, Option<i32>),
     source: Option<&MediaSourceInfo>,
-) -> Result<DownloadRecord, String> {
+) -> Result<DownloadRecord, ApiError> {
     let Request {
         client,
         paths,
@@ -273,7 +291,7 @@ fn finish(
         quality,
         ..
     } = *req;
-    std::fs::rename(part, final_path).map_err(|e| e.to_string())?;
+    std::fs::rename(part, final_path).map_err(|e| ApiError::Other(e.to_string()))?;
     // Apple's players show no picture for HEVC tagged `hev1`, which a remux from Matroska gives.
     if cfg!(target_os = "macos") && matches!(ext, "mp4" | "m4v" | "mov") {
         best_effort(
