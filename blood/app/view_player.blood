@@ -1,0 +1,167 @@
+/// The player: the video, and what floats over it.
+namespace jellocal
+
+/// The external texture slot video frames are bound to, and the one styled subtitles go in.
+pub const VIDEO_SLOT: u32 = 1
+pub const SUBTITLE_SLOT: u32 = 2
+
+pub fn player_view(s: App, p: Playing, st: Styles, mut v: ui.View<Msg>) {
+    let item = s.items[p.item.at()]
+    let black = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    // The system draws a video that's under this window, and black round it.
+    let ground = v.style(ui.Style { bg: if s.beneath { .None } else { .Some(black) } })
+    let chrome = v.style(ui.Style { bg: .Some(black.with_alpha(0.6)), transition: ui.Transition.Inherit, fade_enter: true, fade_exit: true })
+    let band = v.style(ui.Style { bg: .Some(black) })
+    let badge = v.style(ui.Style { bg: .Some(black.with_alpha(0.75)), radius: 10.0, pad: ui.Insets.xy(16.0, 10.0) })
+    let (x, y, w, h) = s.picture_area(p.aspect)
+    let top = if s.full_screen { 0.0 } else { TITLEBAR }
+    v.stack("player", ui.Box { h: .Fill, style: ground }) { mut v =>
+        v.col("stage", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            if p.player.is_audio() {
+                let (cw, ch) = card_size(item.kind)
+                poster(s, item, 280.0, 280.0 * ch / cw, st, mut v)
+                v.text("title", item.display_title(), st.heading)
+                if item.subtitle() is .Some(sub) { v.text("sub", sub, st.body) }
+            } else if !s.video_image.is_none() && !s.beneath {
+                v.image("video", ui.Size { w, h }, s.video_image)
+            }
+        }
+        // A click pauses or resumes, a double click turns full screen on or off: playback ends where it was.
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, clicks } => ui.Reply<Msg>.Send(if clicks == 2 { Msg.DoubleClick } else { Msg.Toggle })
+            .Move => ui.Reply<Msg>.Send(Msg.Stir)
+            _ => ui.Reply<Msg>.Pass
+        } }
+        if !s.subtitle_image.is_none() && p.ass is .Some(a) && a.place(w.to_f64(), h.to_f64()) is .Some(r) {
+            v.col("ass", ui.Box { h: .Fill, pad: ui.Insets { left: x + r.x.to_f32(), top: y + r.y.to_f32(), right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.image("lines", ui.Size { w: r.w.to_f32(), h: r.h.to_f32() }, s.subtitle_image)
+            }
+        }
+        if p.line is .Some(line) {
+            // Sized with the window, as a TV's are, and lifted clear of the controls when they show.
+            let size = (s.h * 0.045).max(18.0).min(48.0)
+            let words = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }), text_align: .Some(.Center), bg: .Some(black.with_alpha(0.55)), radius: 6.0, pad: ui.Insets.xy(size * 0.4, size * 0.15) })
+            v.col("line", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: s.w * 0.075, top: 0.0, right: s.w * 0.075, bottom: if p.controls { CONTROLS + 16.0 } else { (s.h * 0.06).max(24.0) }, specified: true } }) { mut v =>
+                v.text_box("words", line, .Hug, .Hug, words)
+            }
+        }
+        if p.is_late(s.now_ns) { over("Loading…", badge, st, mut v) } else { match p.status {
+            .Loading => if p.frame is .None { over("Loading…", badge, st, mut v) }
+            .Failed(why) => if p.retry is .None { over("Couldn't play this: $why", badge, st, mut v) }
+            _ => {}
+        } }
+        v.col("chrome", ui.Box { h: .Fill }) { mut v =>
+            // In a window the band holds the window's own controls above the picture, and stays.
+            if p.controls || !s.full_screen {
+                v.row("title-band", ui.Box { h: .Fixed(TITLEBAR), align: .Center, style: if s.full_screen { chrome } else { band }, pad: ui.Insets { left: s.title_left(), top: 0.0, right: 20.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.text("title", item.display_title(), st.title)
+                    v.space()
+                    if item.subtitle() is .Some(sub) { v.text("sub", sub, st.label) }
+                }
+            }
+            v.space()
+            v.row("corner", ui.Box { justify: .End, pad: ui.Insets.all(24.0) }) { mut v =>
+                if s.up_next_card() is .Some(u) { next_card(s, u.0, u.1, st, mut v) }
+                else if jf.skip_button(p.segments, s.settings.skip, p.time) is .Some(i) {
+                    ui.kit.button(mut v, "skip", p.segments[i].segment_kind().skip_label(), ui.kit.ButtonStyle {}, st.tone(), Msg.SkipSegment)
+                }
+            }
+            if p.controls { controls(s, p, st, chrome, mut v) }
+        }
+    }
+}
+
+/// What plays next, how soon, and buttons to start it now or keep watching.
+priv fn next_card(s: App, next: jf.Item, left: f64, st: Styles, mut v: ui.View<Msg>) {
+    ui.kit.card(mut v, "next", 14.0, 0.0, 12.0, st.tone()) { mut v =>
+        v.row("both", ui.Box { w: .Hug, gap: 14.0 }) { mut v =>
+            let (w, h) = card_size(next.kind)
+            poster(s, next, 90.0 * w / h, 90.0, st, mut v)
+            v.col("info", ui.Box { w: .Fixed(220.0), gap: 4.0 }) { mut v =>
+                v.text("when", "${if next.kind == "Episode" { "Next episode" } else { "Up next" }} in ${left.ceil().to_u64()} s", st.label)
+                v.text("what", next.display_title(), st.heading)
+                if next.subtitle() is .Some(sub) { v.text("sub", sub, st.label) }
+                v.row("do", ui.Box { gap: 8.0, w: .Hug }) { mut v =>
+                    ui.kit.button(mut v, "now", "Play now", ui.kit.ButtonStyle { kind: .Primary }, st.tone(), Msg.Next)
+                    ui.kit.button(mut v, "no", "Cancel", ui.kit.ButtonStyle {}, st.tone(), Msg.CancelUpNext)
+                }
+            }
+        }
+    }
+}
+
+priv fn over(text: str, style: ui.StyleId, st: Styles, mut v: ui.View<Msg>) {
+    v.col("over", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("badge", ui.Box { w: .Hug, max_w: 560.0, style }) { mut v => v.text("words", text, st.text) }
+    }
+}
+
+priv fn icon(s: App, key: str, label: str, what: Icon, mut v: ui.View<Msg>, move act: Msg) { icon_button(s, mut v, key, label, what, true, move act) }
+
+priv fn controls(s: App, p: Playing, st: Styles, chrome: ui.StyleId, mut v: ui.View<Msg>) {
+    let playing = p.means_to_play()
+    v.row("controls", ui.Box { h: .Fixed(CONTROLS), gap: 8.0, align: .Center, style: chrome, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        icon(s, "close", "Close player", Icon.Close, mut v, Msg.ClosePlayer)
+        if s.previous_of() is .Some(i) { icon(s, "previous", "Previous: ${i.display_title()}", Icon.Previous, mut v, Msg.Previous) }
+        icon(s, "toggle", if playing { "Pause" } else { "Play" }, if playing { Icon.Pause } else { Icon.Play }, mut v, Msg.Toggle)
+        if s.next_of() is .Some(i) { icon(s, "next", "Next: ${i.display_title()}", Icon.Next, mut v, Msg.Next) }
+        v.text("at", jf.format_time(p.at()), st.mono)
+        timeline(s, p, mut v)
+        v.text("of", jf.format_time(p.duration), st.mono)
+        icon(s, "mute", if p.muted { "Unmute" } else { "Mute" }, if p.muted { Icon.Muted } else { Icon.Volume }, mut v, Msg.Mute)
+        ui.kit.slider(mut v, "volume", "Volume", if p.muted { 0.0 } else { s.volume.to_f32() }, ui.kit.SliderSpec { width: 90.0 }, .Dark) { x => Msg.Volume(x) }
+        if !s.items[p.item.at()].chapters.is_empty() { icon(s, "chapters", "Chapters", Icon.Chapters, mut v, Msg.Open_(Menu.Chapters)) }
+        icon(s, "full", if s.full_screen { "Exit full screen" } else { "Full screen" }, if s.full_screen { Icon.LeaveFullScreen } else { Icon.FullScreen }, mut v, Msg.FullScreen)
+        if p.local { v.text("local", "Local copy", st.label) }
+        // Not while a stream with another track or quality is on its way.
+        if (p.retry is .Some(_)) || s.opening != Option<Ref>.Some(p.item) { icon(s, "options", "Options", Icon.Options, mut v, Msg.Open_(Menu.Player)) }
+    }
+}
+
+const KNOB: f32 = 14.0
+
+priv fn from_left(left: f32, top: f32) -> ui.Insets { ui.Insets { left, top, right: 0.0, bottom: 0.0, specified: true } }
+
+/// The position, with a mark where each chapter after the first begins. Dragging previews; letting go
+/// seeks. Its keys are the player's own: seconds and chapters, not shares of the film.
+priv fn timeline(s: App, p: Playing, mut v: ui.View<Msg>) {
+    let room = (s.w - 560.0 - (if p.local { 70.0 } else { 0.0 })).max(80.0)
+    let most = p.duration.to_f32().max(0.001)
+    let travel = room - KNOB
+    let done = (p.at().to_f32() / most).max(0.0).min(1.0) * travel
+    let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let mark = v.style(ui.Style { bg: .Some(white.with_alpha(0.75)), radius: 1.0 })
+    let track = v.style(ui.Style { bg: .Some(white.with_alpha(0.28)), radius: 2.0 })
+    let fill = v.style(ui.Style { bg: .Some(ui.Theme.dark().accent), radius: 2.0 })
+    let knob = v.style(ui.Style { bg: .Some(white), radius: KNOB * 0.5 })
+    let bare = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.stack("timeline", ui.Box { w: .Fixed(room), h: .Fixed(28.0) }) { mut v =>
+        for c in jf.chapters(s.items[p.item.at()].chapters, .Some(p.duration)) {
+            let f = c.start.to_f32() / most
+            if f <= 0.0 || f >= 1.0 { continue }
+            v.row("mark${(c.start * 10.0).to_u64()}", ui.Box { pad: from_left(f * travel + KNOB * 0.5 - 1.0, 1.0) }) { mut v => v.rect("tick", ui.Box { w: .Fixed(2.0), h: .Fixed(5.0), style: mark }) }
+        }
+        v.row("track", ui.Box { pad: from_left(KNOB * 0.5, 13.0) }) { mut v => v.rect("line", ui.Box { w: .Fixed(travel), h: .Fixed(4.0), style: track }) }
+        v.row("fill", ui.Box { pad: from_left(KNOB * 0.5, 13.0) }) { mut v => v.rect("line", ui.Box { w: .Fixed(done.max(0.1)), h: .Fixed(4.0), style: fill }) }
+        v.row("knob", ui.Box { pad: from_left(done, 8.0) }) { mut v => v.rect("dot", ui.Box { w: .Fixed(KNOB), h: .Fixed(KNOB), style: knob }) }
+        // What a screen reader and the pointer find.
+        v.button_box("scrub", "Playback position", .Fill, .Fill, bare, Msg.Toggle)
+        v.describe(0, "${jf.format_time(p.at())} of ${jf.format_time(p.duration)}")
+        timeline_input(p, travel, most, mut v)
+        ring(s, v.scope_id().child("scrub"), 6.0, mut v)
+    }
+}
+
+priv fn timeline_input(p: Playing, travel: f32, most: f32, mut v: ui.View<Msg>) {
+    let dragging = p.scrub is .Some(_)
+    v.on_input { move e =>
+        let to = ((e.x - e.rect.x - KNOB * 0.5) / travel).max(0.0).min(1.0) * most
+        match e.kind {
+            .Down { button: .Left, .. } => ui.Reply<Msg>.Send(Msg.Scrub(to))
+            .Move => ui.Reply<Msg>.Send(if dragging { Msg.Scrub(to) } else { Msg.Stir })
+            .Up { button: .Left } => ui.Reply<Msg>.Send(Msg.Seek(to))
+            .Cancel => ui.Reply<Msg>.Send(Msg.Seek(p.at().to_f32()))
+            _ => ui.Reply<Msg>.Pass
+        }
+    }
+}

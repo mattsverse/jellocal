@@ -1,0 +1,147 @@
+namespace jf
+
+const SAMPLE_VTT: str = "WEBVTT\n\nNOTE this --> is not a cue\n\n1\n00:00:01.000 --> 00:00:04.000 align:start\n<i>Hello</i> &amp; welcome\n\n00:00:03.500 --> 00:00:06.000\n{\\an8}Overlap\nsecond line\n\n01:00:00.000 --> 01:00:02.000\nAn hour in\n"
+
+/// The text showing, "" for none.
+priv fn shown(c: Cues, time: f64) -> str { c.text_at(time) ?? "" }
+
+test "WebVTT cues read without their markup" {
+    let c = Cues.parse(.Vtt, SAMPLE_VTT)
+    assert c.len() == 3 && c.text_at(0.5) is .None
+    assert shown(c, 1.0) == "Hello & welcome"
+    // Overlapping cues both show, earliest first.
+    assert shown(c, 3.75) == "Hello & welcome\nOverlap\nsecond line"
+    assert shown(c, 4.0) == "Overlap\nsecond line"
+    // A cue ends at its end time.
+    assert c.text_at(6.0) is .None
+    assert shown(c, 3601.0) == "An hour in"
+}
+
+test "animated letters do not scramble the lyric" {
+    let vtt = "WEBVTT\n\n00:01.000 --> 00:06.000\nI'll be your contradiction\n\n"
+    let letters = "NATITAIDICCOICODRIOAAITRDOONNNTDIONRATCNTTOI"
+    for i in 0..letters.len() { vtt.push("00:02.000 --> 00:05.000\n${letters[i..i + 1]}\n\n") }
+    let c = Cues.parse(.ConvertedAss, vtt)
+    assert shown(c, 3.0) == "I'll be your contradiction"
+    // The animation's timing is ignored.
+    assert c.next_change(1.0) == Option<f64>.Some(6.0)
+}
+
+test "staggered letters do not flash as the effect starts or ends" {
+    let vtt = "WEBVTT\n\n00:01.000 --> 00:05.000\nn\n\n00:01.100 --> 00:05.100\no\n\n00:01.200 --> 00:05.200\nw\n\n00:01.100 --> 00:05.100\nYou got me speechless"
+    // Every cue is kept in native WebVTT.
+    assert Cues.parse(.Vtt, vtt).len() == 4
+    let c = Cues.parse(.ConvertedAss, vtt)
+    assert c.text_at(1.05) is .None && c.text_at(5.15) is .None
+    for at in [1.15f64, 2.0, 5.05] { assert shown(c, at) == "You got me speechless" }
+}
+
+test "short dialogue keeps its line breaks" {
+    let c = Cues.parse(.ConvertedAss, "00:00.000 --> 00:02.000\nえ\n\n00:00.500 --> 00:03.000\n?\n\n00:01.000 --> 00:03.000\nHello")
+    assert shown(c, 1.0) == "え\n?\nHello"
+}
+
+test "consecutive single characters are not an effect" {
+    let c = Cues.parse(.ConvertedAss, "00:00.000 --> 00:01.000\n3\n\n00:01.000 --> 00:02.000\n2\n\n00:02.000 --> 00:03.000\n1")
+    assert shown(c, 0.5) == "3" && shown(c, 1.0) == "2" && shown(c, 2.0) == "1"
+}
+
+test "SRT reads with CRLF and a byte order mark" {
+    let c = Cues.parse(.Vtt, "\u{feff}1\r\n00:00:02,500 --> 00:00:03,000\r\nOne\r\n\r\n2\r\n00:01:00,000 --> 00:01:01,250\r\nTwo <b>bold</b>\r\n")
+    assert c.len() == 2 && shown(c, 2.75) == "One" && shown(c, 61.0) == "Two bold"
+    // Only leading marks go.
+    assert shown(Cues.parse(.Vtt, "\u{feff}\u{feff}00:01.000 --> 00:02.000\na\u{feff}b"), 1.0) == "a\u{feff}b"
+}
+
+test "cues that cannot be read are skipped" {
+    let c = Cues.parse(.Vtt, "WEBVTT\n\nxx:00 --> 00:01.000\nbad\n\n00:05.000 --> 00:04.000\nbackwards\n\n00:00.000 --> 00:01.000\n<i></i>\n")
+    assert c.len() == 0
+    assert Cues.parse(.Vtt, "").text_at(0.0) is .None
+}
+
+test "the next change of text is known" {
+    let c = Cues.parse(.Vtt, SAMPLE_VTT)
+    assert c.next_change(0.0) == Option<f64>.Some(1.0)
+    assert c.next_change(1.0) == Option<f64>.Some(3.5)
+    assert c.next_change(3.6) == Option<f64>.Some(4.0)
+    assert c.next_change(5.0) == Option<f64>.Some(6.0)
+    assert c.next_change(7.0) == Option<f64>.Some(3600.0)
+    assert c.next_change(3602.0) is .None
+}
+
+priv fn sub_stream(index: i32, language: str, text: bool, forced: bool) -> Stream {
+    Stream {
+        index, kind: "Subtitle", language: .Some(language.clone()), display_title: .Some("$language - Subtitle")
+        is_text_subtitle_stream: text, is_forced: forced
+    }
+}
+
+test "subtitle tracks are listed with the server's default" {
+    let s = Source {
+        media_streams: [Stream { kind: "Video" }, sub_stream(2, "eng", true, false), sub_stream(3, "und", false, false)]
+        default_subtitle_stream_index: .Some(2)
+    }
+    let t = s.subtitle_tracks()
+    assert t.len() == 2 && t[0].label == "eng - Subtitle" && t[0].default && t[0].text
+    // `und` is no language.
+    assert t[1].language is .None && t[1].label == "und - Subtitle"
+    let bare = Source { media_streams: [Stream { index: 5, kind: "Subtitle" }] }
+    assert bare.subtitle_tracks()[0].label == "Track 5"
+}
+
+test "a script's own extension tells SSA from ASS" {
+    let s = Stream { codec: .Some("ass"), path: .Some("/subs/film.eng.SSA"), is_external: true }
+    assert SubFormat.for_stream(s) == SubFormat.Ssa
+    s.is_external = false
+    assert SubFormat.for_stream(s) == SubFormat.Ass
+    assert SubFormat.for_stream(Stream { codec: .Some("subrip") }) == SubFormat.Vtt
+    assert SubFormat.Ssa.is_styled() && !SubFormat.ConvertedAss.is_styled() && SubFormat.ConvertedAss.extension() == "vtt"
+}
+
+test "the preference picks a track" {
+    let s = Source {
+        media_streams: [
+            sub_stream(2, "eng", true, true), sub_stream(3, "fre", false, false), sub_stream(4, "eng", false, false),
+            sub_stream(5, "eng", true, false), sub_stream(6, "fre", true, false),
+        ]
+        default_subtitle_stream_index: .Some(6)
+    }
+    let t = s.subtitle_tracks()
+    assert SubPreference.Auto.choose(t) == Option<i32>.Some(6)
+    assert SubPreference.Off.choose(t) is .None && SubPreference.Auto.choose([]) is .None
+    // Full text before bitmaps before forced.
+    assert SubPreference.Language("ENG").choose(t) == Option<i32>.Some(5)
+    assert SubPreference.Language("ger").choose(t) is .None
+
+    assert SubPreference.after_picking(.None) == Option<SubPreference>.Some(.Off)
+    assert SubPreference.after_picking(t.get_view(1)) == Option<SubPreference>.Some(.Language("fre"))
+    t[0].language = .None
+    assert SubPreference.after_picking(t.get_view(0)) is .None
+}
+
+test "burn-in is asked for only when the server's answer would be wrong" {
+    let s = Source {
+        media_streams: [sub_stream(2, "eng", true, false), sub_stream(3, "fre", false, false)]
+        default_subtitle_stream_index: .Some(2)
+    }
+    let text_default = s.subtitle_tracks()
+    assert burn_in_request(text_default, .Some(2)) is .None && burn_in_request(text_default, .None) is .None
+    assert burn_in_request(text_default, .Some(3)) == Option<i32>.Some(3)
+    // The server would burn in its bitmap default whatever is shown, so it's told.
+    s.default_subtitle_stream_index = .Some(3)
+    let bitmap_default = s.subtitle_tracks()
+    assert burn_in_request(bitmap_default, .None) == Option<i32>.Some(-1)
+    assert burn_in_request(bitmap_default, .Some(2)) == Option<i32>.Some(-1)
+    assert burn_in_request(bitmap_default, .Some(3)) == Option<i32>.Some(3)
+}
+
+test "subtitle menu entries read differently" {
+    let t: Vec<SubTrack> = [SubTrack { index: 2, label: "English" }, SubTrack { index: 3, label: "English" }, SubTrack { index: 4, label: "Off" }]
+    let want: Vec<SubChoice> = [
+        SubChoice { label: "Off" },
+        SubChoice { label: "English", index: .Some(2) },
+        SubChoice { label: "English (2)", index: .Some(3) },
+        SubChoice { label: "Off (2)", index: .Some(4) },
+    ]
+    assert subtitle_menu(t) == want
+}

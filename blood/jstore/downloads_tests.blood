@@ -1,0 +1,257 @@
+namespace jstore
+
+test "downloads round trip and drop missing files" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        let a = movie("s", "a")
+        a.item.chapters = [jf.ChapterInfo { start_position_ticks: 600_000_000, name: .Some("Act two") }]
+        a.item.community_rating = .Some(7.9)
+        a.segments = [jf.Segment { kind: "Intro", start_ticks: 0, end_ticks: 450_000_000 }]
+        a.quality = .Hd720
+        a.audio = .Some(2)
+        a.position = 12.5
+        a.pending_sync = true
+        a.image = .Some("a-tag.img")
+        put(mut store, paths, a)?
+        let b = movie("s", "b")
+        put(mut store, paths, b)?
+        std.sys.Fs.remove(record_path(b, paths))?
+
+        let loaded = store.downloads(paths)?
+        // Everything about it is kept.
+        assert loaded.items == [a.clone()]
+        // b has no file on disk, and is forgotten.
+        assert saved(mut store, "SELECT item_id FROM downloads")? == ["a"]
+        assert loaded.local_path(paths, record_key(a)) == Option<str>.Some(std.path.join(paths.media_dir(), "s_a.mp4"))
+        // The bare name, as the Rust app saves it.
+        assert saved(mut store, "SELECT quality FROM downloads")? == ["720p-4"]
+    }
+}
+
+test "what only the server may know isn't saved with an item" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        store.save_session(session("s", "u"))?
+        let rec = movie("s", "a")
+        rec.item.media_sources = [jf.Source {
+            id: "m",
+            transcoding_url: .Some("/videos/a?api_key=secret"),
+            media_streams: [jf.Stream { index: 1, kind: "Audio", path: .Some("/srv/films/a.mka") }],
+        }]
+        store.put_download(rec)?
+        store.put_pending(jf.PendingDownload { server_id: "s", item: rec.item.clone(), dir: "/d" })?
+        for table in ["downloads", "pending_downloads"] {
+            let saved = saved(mut store, "SELECT item FROM $table")?[0].clone()
+            assert !saved.contains("secret") && !saved.contains("/srv/films") && saved.contains("\"Audio\"")
+        }
+    }
+}
+
+test "the same item id on two servers are two downloads" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        put(mut store, paths, movie("two", "x"))?
+        put(mut store, paths, movie("one", "x"))?
+        let index = store.downloads(paths)?
+        assert index.items.len() == 2 && index.items[0].server_id == "one"
+        assert index.local_path(paths, key("one", "x")) != index.local_path(paths, key("two", "x"))
+    }
+}
+
+test "signing out keeps the downloads" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        put(mut store, paths, movie("s", "a"))?
+        store.forget_session("s")?
+        assert store.downloads(paths)?.items.len() == 1
+    }
+}
+
+test "pending downloads round trip" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        store.save_session(session("s", "u"))?
+        let p = jf.PendingDownload {
+            server_id: "s",
+            item: jf.Item { id: "a" },
+            quality: .Sd480,
+            dir: "/media",
+            audio: .Some(1),
+            language: .Some("fra"),
+        }
+        store.put_pending(p)?
+        assert store.downloads(Paths { root: "/none" })?.pending == [p.clone()]
+        store.delete_pending(pending_key(p))?
+        assert store.downloads(Paths { root: "/none" })?.pending.is_empty()
+    }
+}
+
+test "finishing a download forgets it as pending" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        let rec = movie("s", "a")
+        put(mut store, paths, rec)?
+        store.delete_download(record_key(rec))?
+        store.put_pending(jf.PendingDownload { server_id: "s", item: rec.item.clone(), dir: paths.media_dir() })?
+        store.finish_download(rec)?
+        let index = store.downloads(paths)?
+        assert index.pending.is_empty() && index.items == [rec.clone()]
+    }
+}
+
+test "remove deletes the file, its subtitles and its fonts" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        let rec = movie("s", "a")
+        let sub = subtitle_file_in(paths.media_dir(), record_key(rec), 3, .Ass)
+        rec.subtitles = [jf.SubTrack {
+            index: 3, label: "English", language: .Some("eng"), default: true, text: true, format: .Ass, file: .Some("s_a.sub3.ass"),
+        }]
+        rec.item.media_sources = [jf.Source { media_attachments: [
+            jf.Attachment { index: 4, codec: .Some("ttf") },
+            jf.Attachment { index: 5, codec: .Some("png") },
+        ] }]
+        put(mut store, paths, rec)?
+        write_atomic(sub, "[Script Info]")?
+        write_atomic(std.path.join(paths.media_dir(), "s_a.font4"), "font")?
+        assert record_files(rec) == ["s_a.mp4", "s_a.sub3.ass", "s_a.font4"]
+        let index = store.downloads(paths)?
+        assert index.items[0].subtitles == rec.subtitles
+        index.remove(paths, mut store, record_key(rec))?
+        assert index.items.is_empty()
+        assert std.sys.Fs.list(paths.media_dir())?.is_empty()
+        assert store.downloads(paths)?.items.is_empty()
+        // Gone already: nothing to do.
+        index.remove(paths, mut store, record_key(rec))?
+    }
+}
+
+test "downloads in a missing folder are kept until it is back" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        let drive = dir.join("drive")?
+        let a = movie("s", "a")
+        let b = movie("s", "b")
+        a.dir = .Some(drive.clone())
+        b.dir = .Some(drive.clone())
+        put(mut store, paths, a)?
+        put(mut store, paths, b)?
+        std.sys.Fs.remove(record_path(b, paths))?
+        let index = store.downloads(paths)?
+        assert index.local_path(paths, record_key(a)) == Option<str>.Some(std.path.join(drive, "s_a.mp4"))
+        // Its file was deleted.
+        assert index.get(record_key(b)) is .None
+
+        std.sys.Fs.rename(drive, dir.join("unplugged")?)?
+        let index = store.downloads(paths)?
+        // Kept while the drive is away, but it can't play.
+        assert index.items == [a.clone()] && unavailable(a, paths)
+        assert index.local_path(paths, record_key(a)) is .None
+    }
+}
+
+test "groups episodes by series in order" {
+    let index = DownloadIndex {}
+    let second_season = record("s", "a1", "Episode", .Some("Show"), 1)
+    second_season.item.parent_index_number = .Some(2)
+    index.put(move second_season)
+    index.put(record("s", "e2", "Episode", .Some("Show"), 2))
+    index.put(record("s", "e1", "Episode", .Some("Show"), 1))
+    index.put(movie("s", "mb"))
+    index.put(movie("s", "Ma"))
+    index.put(record("s", "t", "Audio", .None, 1))
+    index.put(record("s", "z", "Photo", .None, 1))
+    let shown: Vec<str> = []
+    for g in index.grouped() {
+        let line = g.name.clone()
+        for i in g.items { line.push(" ${index.items[i].item.id}") }
+        shown.push(line)
+    }
+    assert shown == ["Movies Ma mb", "Music t", "Other z", "Show e1 e2 a1"]
+}
+
+test "the index keeps one entry for a key, in order" {
+    let index = DownloadIndex {}
+    index.put(movie("b", "1"))
+    index.put(movie("a", "2"))
+    index.put(movie("a", "1"))
+    let again = movie("a", "2")
+    again.position = 9.0
+    index.put(move again)
+    assert index.items.len() == 3
+    assert index.position(key("a", "2")) == Option<u64>.Some(1) && index.items[1].position == 9.0
+    assert index.position(key("c", "1")) is .None
+    index.put_pending(jf.PendingDownload { server_id: "a", item: jf.Item { id: "1" } })
+    assert index.get_pending(key("a", "1")) is .Some(_)
+    index.drop_pending(key("a", "1"))
+    assert index.pending.is_empty()
+}
+
+test "stray partials go and wanted ones stay" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for f in ["s_keep.mp4.part", "s_stray.mp4.part", "t_keep.mp4.part", "s_old.moving", "s_done.mp4", "s_keep.mp4"] {
+            write_atomic(dir.join(f)?, "x")?
+        }
+        let keep = jf.PendingDownload { server_id: "s", item: jf.Item { id: "keep" }, dir: root.clone() }
+        assert remove_stray_partials([root.clone(), dir.join("missing")?], [move keep]) == 3
+        // An unfinished download's part stays, but not one of the same item id on another server.
+        let left = std.sys.Fs.list(root)?.map { e => e.name.clone() }
+        assert left == ["s_done.mp4", "s_keep.mp4", "s_keep.mp4.part"]
+    }
+}
+
+test "a download moved as the app quit is found where it went" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        let a = movie("s", "a")
+        a.subtitles = [jf.SubTrack { index: 2, label: "English", text: true, file: .Some("s_a.sub2.srt") }]
+        put(mut store, paths, a)?
+        write_atomic(std.path.join(paths.media_dir(), "s_a.sub2.srt"), "words")?
+        // Its folder was changed and its film moved, but not its subtitles, and nothing wrote that down.
+        let there = dir.join("there")?
+        store.save_settings(jf.Settings { download_dir: .Some(there.clone()), ..store.settings() })?
+        move_file(record_path(a, paths), std.path.join(there, a.file))?
+        // With the old folder's drive away it plays from its new place, and its subtitles wait.
+        std.sys.Fs.rename(paths.media_dir(), dir.join("unplugged")?)?
+        assert store.downloads(paths)?.local_path(paths, record_key(a)) == Option<str>.Some(std.path.join(there, "s_a.mp4"))
+        std.sys.Fs.rename(dir.join("unplugged")?, paths.media_dir())?
+        for _i in 0..2 {
+            let index = store.downloads(paths)?
+            assert index.local_path(paths, record_key(a)) == Option<str>.Some(std.path.join(there, "s_a.mp4"))
+            assert is_file(std.path.join(there, "s_a.sub2.srt")) && !is_file(std.path.join(paths.media_dir(), "s_a.sub2.srt"))
+        }
+    }
+}

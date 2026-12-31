@@ -1,0 +1,34 @@
+namespace jf
+
+const SYNC_AT: u64 = 1_796_234_400
+
+priv fn local_state(position: f64, at: u64, pending: bool) -> DownloadRecord { DownloadRecord { position, position_at: at, pending_sync: pending } }
+
+/// The server's side, last played at `SYNC_AT`.
+priv fn server_state(position: f64, played: bool) -> UserData {
+    UserData { playback_position_ticks: (position * TICKS_PER_SECOND).to_i64(), played, last_played_date: .Some("2026-12-02T18:00:00Z") }
+}
+
+test "an offline watch newer than the server is pushed" {
+    assert decide_sync(local_state(600.0, SYNC_AT + 60, true), server_state(100.0, false)) == SyncDecision.Push
+    // A tie pushes.
+    assert decide_sync(local_state(600.0, SYNC_AT, true), server_state(100.0, false)) == SyncDecision.Push
+    // Never played there.
+    assert decide_sync(local_state(5.0, 10, true), UserData {}) == SyncDecision.Push
+}
+
+test "a later watch elsewhere wins over an older local one" {
+    let d = decide_sync(local_state(600.0, SYNC_AT - 3600, true), server_state(1200.0, false))
+    assert d == SyncDecision.Adopt { position: 1200.0, played: false, at: SYNC_AT }
+}
+
+test "without local changes the server is followed only when it moved on" {
+    let newer = decide_sync(local_state(100.0, SYNC_AT - 10, false), server_state(900.0, true))
+    assert newer == SyncDecision.Adopt { position: 900.0, played: true, at: SYNC_AT }
+    assert decide_sync(local_state(900.0, SYNC_AT - 10, false), server_state(900.2, false)) == SyncDecision.Nothing
+    // An older server state doesn't overwrite.
+    assert decide_sync(local_state(100.0, SYNC_AT + 10, false), server_state(900.0, false)) == SyncDecision.Nothing
+    // Cleared on another device, which keeps when it was last played.
+    let cleared = decide_sync(local_state(100.0, SYNC_AT, false), server_state(0.0, false))
+    assert cleared == SyncDecision.Adopt { position: 0.0, played: false, at: SYNC_AT }
+}

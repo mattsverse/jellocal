@@ -1,0 +1,114 @@
+/// Bringing watched positions in step with the server, and moving downloads to another folder: work over
+/// the downloads that a worker does and the state takes in after.
+namespace jellocal
+
+/// What came of comparing one download with the server.
+pub struct Synced {
+    pub item_id: str = ""
+    /// `position_at` when it was compared: a download watched again since is left alone.
+    pub was_at: u64 = 0
+    /// The server's place, when that's newer; `.None` when ours was sent.
+    pub adopted: Option<Place> = .None
+}
+@derive(Copy)
+pub struct Place { pub position: f64, pub played: bool, pub at: u64 }
+
+/// Asks for the server in use's downloads to be compared with it.
+pub fn App.sync_positions(mut s: App) {
+    if !s.is_online() { return }
+    let mine: Vec<jf.DownloadRecord> = []
+    for r in s.downloads.items { if r.server_id == s.server_id() { mine.push(r.clone()) } }
+    if !mine.is_empty() { s.outbox.push(Job.Sync { records: mine }) }
+}
+
+/// Whichever changed last wins: ours is sent with the time it was watched, or the server's is taken.
+pub fn sync_with(a: jnet.Account, records: Vec<jf.DownloadRecord>) -> Vec<Synced> needs { http.Client } {
+    let out: Vec<Synced> = []
+    let ids: Vec<str> = []
+    for r in records { ids.push(r.item.id.clone()) }
+    let there = jnet.user_data(a, ids) catch { _ => return out }
+    for r in records {
+        for i in there {
+            if i.id != r.item.id { continue }
+            let data = i.user_data.clone() ?? jf.UserData {}
+            match jf.decide_sync(r, data) {
+                .Push => if (try { jnet.set_user_data(a, r.item.id, r.position, r.played, .Some(std.num.max(r.position_at, 1)))? }).is_ok() {
+                    out.push(Synced { item_id: r.item.id.clone(), was_at: r.position_at })
+                }
+                .Adopt { position, played, at } => out.push(Synced { item_id: r.item.id.clone(), was_at: r.position_at, adopted: .Some(Place { position, played, at }) })
+                .Nothing => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn App.synced(mut s: App, list: Vec<Synced>) {
+    let sent = false
+    for x in list {
+        let key = jf.DownloadKey { server_id: s.server_id(), item_id: x.item_id.clone() }
+        let .Some(found) = s.downloads.get(key) else { continue }
+        if found.position_at != x.was_at { continue }
+        let rec = found.to_owned()
+        rec.pending_sync = false
+        if x.adopted is .Some(p) {
+            rec.position = p.position
+            rec.played = p.played
+            rec.position_at = p.at
+            if s.by_id.get_cloned(x.item_id) is .Some(at) { s.set_place(at, p.position, p.played) }
+        } else { sent = true }
+        s.put_record(move rec)
+    }
+    // What was watched here is on the server now, so its lists can say so.
+    if sent { s.refresh_played() }
+}
+
+/// One download's files on their way to another folder.
+pub struct Move { pub key: jf.DownloadKey, pub from: str, pub files: Vec<str> }
+
+/// Stores downloads in `dir` from now on (`.None`: the default folder), and moves those already here.
+/// One on a drive that isn't there stays put.
+pub fn App.set_download_dir(mut s: App, dir: Option<str>) needs { std.sys.Fs } {
+    let target = dir.clone() ?? s.paths.media_dir()
+    if target == s.paths.downloads_dir(s.settings) || (s.moving is .Some(_)) { return }
+    let probe = std.path.join(target, ".jellocal-write-test")
+    let writable = try { std.sys.Fs.make_dir_all(target)?; std.sys.write_text(probe, "")?; std.sys.Fs.remove(probe)? }
+    if writable.is_err() { s.toast = .Some("Can't store downloads in $target."); return }
+    s.settings.download_dir = dir.clone()
+    s.saves.push(Save.Settings)
+    let moves: Vec<Move> = []
+    for r in s.downloads.items {
+        let from = jstore.record_dir(r, s.paths)
+        if from != target && !jstore.unavailable(r, s.paths) { moves.push(Move { key: jstore.record_key(r), from, files: jstore.record_files(r) }) }
+    }
+    if moves.is_empty() { return }
+    s.moving = .Some(target.clone())
+    s.outbox.push(Job.MoveDownloads { moves, to: target })
+}
+
+/// Moves each download's media, then its subtitles and fonts. Gives those moved, and how many weren't.
+pub fn move_downloads(moves: Vec<Move>, to: str) -> (Vec<jf.DownloadKey>, u64) needs { std.sys.Fs } {
+    let done: Vec<jf.DownloadKey> = []
+    let failed: u64 = 0
+    for m in moves {
+        let first = true
+        for f in m.files {
+            let ok = (try { jstore.move_file(std.path.join(m.from, f), std.path.join(to, f))? }).is_ok()
+            if first { if ok { done.push(m.key.clone()) } else { failed += 1; break } }
+            first = false
+        }
+    }
+    (done, failed)
+}
+
+pub fn App.moved(mut s: App, done: Vec<jf.DownloadKey>, failed: u64, to: str) {
+    s.moving = .None
+    for key in done {
+        let .Some(found) = s.downloads.get(key) else { continue }
+        let rec = found.to_owned()
+        rec.dir = .Some(to.clone())
+        s.put_record(move rec)
+    }
+    let what = if done.len() == 1 { "1 download" } else { "${done.len()} downloads" }
+    s.toast = .Some(if failed == 0 { "Moved $what to $to" } else { "Moved $what; $failed couldn't move" })
+}

@@ -1,0 +1,38 @@
+namespace jstore
+
+/// Why something couldn't be saved or read back.
+@derive(Eq)
+pub enum Error {
+    Database { cause: bsqlite.Error }
+    File { cause: std.sys.IoError }
+    /// A row this version can't read: a value of the wrong shape in `column`.
+    Unreadable { column: str }
+    /// The schema is from a later Jellocal, whose data this one could damage.
+    TooNew { version: i64 }
+    /// The system gave no random bytes for this install's id.
+    NoRandom
+}
+
+/// Whether someone else has the database open.
+pub fn Error.is_in_use(e: Error) -> bool { e is .Database(cause) && (cause is .Busy) }
+
+/// What to show the user.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Database(cause) => bsqlite.error_text(cause)
+        .File(cause) => "$cause"
+        .Unreadable(column) => "couldn't read the saved $column"
+        .TooNew(version) => "couldn't update the database: it was made by a later version (schema $version)"
+        .NoRandom => "the system gave no random numbers"
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+/// For work whose failure changes nothing for the user (tidying a file): note it on stderr instead
+/// of dropping it silently.
+priv fn note_failure(what: str, e: Error) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("jellocal: $what failed: ${e.message()}")
+}

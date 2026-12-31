@@ -1,0 +1,66 @@
+namespace jf
+
+priv fn audio_stream(index: i32, language: str, default: bool) -> Stream {
+    Stream { index, kind: "Audio", codec: .Some("ac3"), language: .Some(language.clone()), channels: .Some(6), is_default: default }
+}
+
+priv fn audio_source(move streams: Vec<Stream>) -> Source {
+    streams.push(Stream { index: 0, kind: "Video" })
+    Source { id: "ms", media_streams: streams }
+}
+
+test "labels say language, codec, channels and title" {
+    let s = audio_source([
+        audio_stream(1, "eng", true),
+        Stream { title: .Some("Director's Commentary"), codec: .Some("aac"), channels: .Some(2), ..audio_stream(2, "eng", false) },
+        Stream { title: .Some("Français"), channel_layout: .Some("5.1(side)"), ..audio_stream(3, "fre", false) },
+        Stream { codec: .Some("truehd"), channels: .Some(8), ..audio_stream(4, "und", false) },
+        Stream { title: .Some("English"), ..audio_stream(5, "en", false) },
+    ])
+    let labels: Vec<str> = [t.label.clone() for t in s.audio_tracks()]
+    // A title only shows when it adds something, and repeats are told apart.
+    let want: Vec<str> = [
+        "English · AC3 5.1 · Track 1",
+        "English · AAC Stereo · Director's Commentary",
+        "French · AC3 5.1 · Français",
+        "Unknown language · TrueHD 7.1",
+        "English · AC3 5.1 · Track 5",
+    ]
+    assert labels == want
+}
+
+test "the preferred language is picked, else the server's default" {
+    let s = audio_source([audio_stream(1, "eng", true), audio_stream(2, "fra", false), audio_stream(3, "fre", false)])
+    assert s.pick_audio(.None) == Option<i32>.Some(1)
+    // fra and fre are one language.
+    assert s.pick_audio(.Some("fre")) == Option<i32>.Some(2)
+    assert s.pick_audio(.Some("fr")) == Option<i32>.Some(2)
+    assert s.pick_audio(.Some("jpn")) == Option<i32>.Some(1)
+    s.default_audio_stream_index = .Some(3)
+    assert s.pick_audio(.None) == Option<i32>.Some(3)
+    // Of two French tracks, the one the server would play.
+    assert s.pick_audio(.Some("fre")) == Option<i32>.Some(3)
+    assert s.audio_ordinal(3) == Option<u64>.Some(2)
+    assert s.audio_ordinal(0) is .None
+    assert audio_source([]).pick_audio(.Some("eng")) is .None
+}
+
+test "of several in the language, the flagged one is picked" {
+    let s = audio_source([audio_stream(1, "eng", true), audio_stream(2, "fra", false), audio_stream(3, "fre", true)])
+    assert s.pick_audio(.Some("fr")) == Option<i32>.Some(3)
+}
+
+test "external audio is not a track of the file" {
+    let s = audio_source([audio_stream(1, "eng", false), Stream { is_external: true, ..audio_stream(2, "ger", false) }])
+    assert s.audio_tracks().len() == 1
+    assert s.pick_audio(.Some("ger")) == Option<i32>.Some(1)
+    // The first when none is flagged.
+    assert s.file_default_audio() == Option<i32>.Some(1)
+}
+
+test "channels go by the layout, else the count" {
+    assert channel_name(Stream { channels: .Some(1) }) == Option<str>.Some("Mono")
+    assert channel_name(Stream { channels: .Some(4), channel_layout: .Some("quad") }) == Option<str>.Some("4 ch")
+    assert channel_name(Stream { channel_layout: .Some("Stereo") }) == Option<str>.Some("Stereo")
+    assert channel_name(Stream { channels: .Some(0) }) is .None && channel_name(Stream {}) is .None
+}

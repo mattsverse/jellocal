@@ -1,0 +1,47 @@
+/// What updating needs of GitHub: the list of releases, and a release's files. No Jellyfin account
+/// goes with these requests.
+namespace jnet
+
+const RELEASE_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+
+/// The newest `count` releases of `repository` ("owner/name"), as GitHub's JSON.
+pub fn releases(repository: str, count: u64) -> Vec<u8> needs { http.Client } fails { ApiError } {
+    let req = with_headers(
+        http.ClientRequest.get("https://api.github.com/repos/$repository/releases?per_page=$count"),
+        [("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")],
+    )?
+    body_of(exchange(move req, MAX_ANSWER, RELEASE_TIMEOUT)?)
+}
+
+/// The small text file at `url`: a release's `SHA256SUMS`. One that's gone is `Status(404)`.
+pub fn fetch_text(url: str) -> str needs { http.Client } fails { ApiError } {
+    std.text.from_utf8_lossy(body_of(exchange(http.ClientRequest.get(url), MAX_ANSWER, FILE_TIMEOUT)?))
+}
+
+/// The whole file at `url`, in memory: a release's archive, to check before any of it is unpacked.
+/// `progress` hears the share fetched so far, 0 to 100, as it changes, when the size is known.
+pub fn fetch_file(url: str, progress: (u8) -> ()) -> Vec<u8> needs { http.Client } fails { ApiError } {
+    provide { http.Client.Redirects(http.RedirectConfig {}) } {
+        let (head, body) = open_file(http.ClientRequest.get(url))?
+        defer http.Client.close_body_quiet(move body)
+        if !is_success(head.status) { fail status_error(head.status) }
+        let size = head.length ?? 0
+        let out: Vec<u8> = []
+        let told: Option<u8> = .None
+        loop {
+            let chunk = http.Client.read_body(mut body, READ_CHUNK) catch { e => fail api_error(e) }
+            out.push_bytes(chunk.data)
+            if size > 0 {
+                let percent = std.num.min(out.len() * 100 / size, 100).to_u8()
+                if told != Option<u8>.Some(percent) { told = .Some(percent); progress(percent) }
+            }
+            if chunk.done { break }
+        }
+        out
+    }
+}
+
+priv fn body_of(move res: http.ClientResponse) -> Vec<u8> {
+    let http.ClientResponse { body, .. } = move res
+    body
+}

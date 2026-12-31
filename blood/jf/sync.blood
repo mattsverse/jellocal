@@ -1,0 +1,32 @@
+/// Keeping a downloaded item's watched position in step with the server.
+///
+/// Watching a download records the position locally with the time it changed, and flags it to sync
+/// (offline, or before the server hears). When the server can be reached, each download's local
+/// state is compared with the server's: the side that changed more recently wins, judged by the
+/// server's `LastPlayedDate` against the local change time. A local win is pushed (with its own
+/// time, so the server keeps when it was watched); a server win (watched further on the TV, say) is
+/// adopted, so the download resumes from there.
+namespace jf
+
+@derive(Copy, Eq, Show)
+pub enum SyncDecision {
+    /// Tell the server the local position and played state.
+    Push
+    /// Take the server's: it changed after the local copy did.
+    Adopt { position: f64, played: bool, at: u64 }
+    /// Already in step, or nothing newer either side.
+    Nothing
+}
+
+/// What to do for `local` given the server's user data for it.
+pub fn decide_sync(local: DownloadRecord, server: UserData) -> SyncDecision {
+    let at: u64 = 0
+    if server.last_played_date is .Some(date) { at = parse_rfc3339(date) ?? 0 }
+    let position = server.playback_position_ticks.to_f64() / TICKS_PER_SECOND
+    let adopt = SyncDecision.Adopt { position, played: server.played, at }
+    // A tie goes to the local change: it's the one nobody has heard about.
+    if local.pending_sync { return if at > local.position_at { adopt } else { SyncDecision.Push } }
+    let same = (position - local.position).abs() < 1.0 && server.played == local.played
+    // A tie goes to the server: its position was changed (cleared, say) without being played.
+    if !same && at >= local.position_at { adopt } else { SyncDecision.Nothing }
+}

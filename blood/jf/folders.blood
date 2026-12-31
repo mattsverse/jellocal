@@ -1,0 +1,154 @@
+/// Folders' items as the server pages them out. Sorting or filtering a folder lists it again from
+/// the top, and any page still on its way from before (the first or a later one) is dropped when it
+/// lands, so it can't mix into the new list.
+namespace jf
+
+/// Something asked of the server: on its way, here, or failed with what to show instead.
+@derive(Eq)
+pub enum Loadable<T> { Loading, Ready(T), Failed(str) }
+
+@derive(Eq)
+pub struct Folder {
+    pub items: Vec<Item> = []
+    pub total: u64 = 0
+    pub loading_more: bool = false
+    /// A random listing's every item id, in the order drawn, which its pages follow.
+    priv order: Option<Vec<str>> = .None
+    /// Where the next page starts: in `order` when there is one, else in the server's listing.
+    priv next: u64 = 0
+}
+
+/// A listing whose first page is `first`.
+pub fn Folder.listed(move first: Items) -> Folder {
+    let next = first.items.len()
+    Folder { total: first.total_record_count, items: first.items, next }
+}
+
+/// A random listing: `order` is every item's id as drawn, and `items` the first `asked` of them
+/// (fewer, if some have gone since).
+pub fn Folder.shuffled(move order: Vec<str>, move items: Vec<Item>, asked: u64) -> Folder {
+    let total = order.len()
+    Folder { items, total, order: .Some(order), next: asked }
+}
+
+/// Whether there's another page to ask for.
+pub fn Folder.has_more(f: Folder) -> bool { f.next < f.total }
+
+/// One request for a folder's items: which folder, which listing of it, and which part.
+@derive(Eq)
+pub struct FolderPage {
+    pub id: str = ""
+    pub start: u64 = 0
+    /// For a random listing, the ids to ask for; `.None` to ask the server for its listing from
+    /// `start`.
+    pub ids: Option<Vec<str>> = .None
+    priv load: u64 = 0
+}
+
+/// Every folder listed, by id.
+pub struct Folders {
+    priv lists: Map<str, Loadable<Folder>> = Map.new()
+    /// The listing in use for each folder; pages for any other are stale.
+    priv loads: Map<str, u64> = Map.new()
+    /// Counts listings, so none is ever reused (not even across `clear`).
+    priv started: u64 = 0
+}
+
+/// No folder listed yet.
+pub fn Folders.new() -> Folders { Folders {} }
+
+pub fn Folders.get(f: Folders, id: str) -> Option<view Loadable<Folder>> { f.lists.get_view(id) }
+
+/// Forgets every folder, and the pages on their way.
+pub fn Folders.clear(mut f: Folders) {
+    f.lists.clear()
+    f.loads.clear()
+}
+
+/// Forgets `id`'s listing, and the pages on their way for it.
+pub fn Folders.forget(mut f: Folders, id: str) {
+    let _ = f.lists.remove(id)
+    let _ = f.loads.remove(id)
+}
+
+/// Lists `id` again from the top: it shows as loading, and pages for any earlier listing are
+/// dropped from now on.
+pub fn Folders.start(mut f: Folders, id: str) -> FolderPage {
+    f.started += 1
+    f.loads.insert(id.clone(), f.started)
+    f.lists.insert(id.clone(), .Loading)
+    FolderPage { id: id.clone(), load: f.started }
+}
+
+/// Asks for `id`'s next page of up to `size` items, unless one is on its way, every item is here,
+/// or it isn't listed.
+pub fn Folders.start_more(mut f: Folders, id: str, size: u64) -> Option<FolderPage> {
+    let .Some(load) = f.loads.get_cloned(id) else { return .None }
+    if !(f.lists.get_view(id) is .Some(l) && l is .Ready(folder) && !folder.loading_more && folder.has_more()) { return .None }
+    let .Some(taken) = f.lists.remove(id) else { return .None }
+    match move taken {
+        .Ready(ready) => {
+            let folder = ready
+            folder.loading_more = true
+            let start = folder.next
+            let ids: Option<Vec<str>> = .None
+            if folder.order is .Some(order) {
+                let end = std.num.min(order.len(), start + size)
+                ids = .Some(order.slice(start, end))
+            }
+            f.lists.insert(id.clone(), .Ready(folder))
+            .Some(FolderPage { id: id.clone(), start, ids, load })
+        }
+        other => {
+            f.lists.insert(id.clone(), other)
+            .None
+        }
+    }
+}
+
+/// Whether `page` belongs to the listing in use.
+pub fn Folders.is_current(f: Folders, page: FolderPage) -> bool { f.loads.get_cloned(page.id) == Option<u64>.Some(page.load) }
+
+/// The first page's answer (`.Err` with what to show instead). Returns whether it was kept: a stale
+/// one isn't.
+pub fn Folders.finish(mut f: Folders, page: FolderPage, move res: Result<Folder, str>) -> bool {
+    if !f.is_current(page) { return false }
+    match move res {
+        .Ok(folder) => f.lists.insert(page.id.clone(), .Ready(folder))
+        .Err(why) => f.lists.insert(page.id.clone(), .Failed(why))
+    }
+    true
+}
+
+/// A later page's answer, added to the list (`.None` when asking failed, to ask again). Returns
+/// whether it was kept: a stale one isn't.
+pub fn Folders.finish_more(mut f: Folders, page: FolderPage, move res: Option<Items>) -> bool {
+    if !f.is_current(page) { return false }
+    if !(f.lists.get_view(page.id) is .Some(l) && l is .Ready(folder) && folder.loading_more && folder.next == page.start) { return false }
+    let .Some(taken) = f.lists.remove(page.id) else { return false }
+    match move taken {
+        .Ready(ready) => {
+            let folder = ready
+            folder.loading_more = false
+            match move res {
+                .Some(more) => {
+                    if page.ids is .Some(ids) {
+                        // Some may have gone since they were drawn, so count those asked for.
+                        folder.next = page.start + ids.len()
+                    } else {
+                        folder.next = page.start + more.items.len()
+                        folder.total = more.total_record_count
+                    }
+                    folder.items.append_move(more.items)
+                }
+                .None => {}
+            }
+            f.lists.insert(page.id.clone(), .Ready(folder))
+            true
+        }
+        other => {
+            f.lists.insert(page.id.clone(), other)
+            false
+        }
+    }
+}

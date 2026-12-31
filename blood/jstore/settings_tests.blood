@@ -1,0 +1,55 @@
+namespace jstore
+
+/// Written by hand from the Rust types: serde keeps the fields' order, writes `null` for no
+/// channel, and leaves out a folder or language that isn't set.
+test "settings are written as serde writes them" {
+    assert encode_settings(jf.Settings {}) ==
+        "{\"update_channel\":null,\"stream_quality\":\"original\",\"download_quality\":\"original\",\"audio_speed\":100,\"subtitles\":\"auto\",\"skip\":{\"intro\":\"show_button\",\"recap\":\"show_button\",\"outro\":\"show_button\",\"preview\":\"show_button\",\"commercial\":\"show_button\"},\"autoplay\":true,\"hdr_video\":false}"
+    assert encode_settings(full()) ==
+        "{\"update_channel\":\"nightly\",\"stream_quality\":\"1080p-20\",\"download_quality\":\"480p-1.5\",\"download_dir\":\"/media/a \\\"b\\\"\",\"audio_speed\":150,\"audio_language\":\"fra\",\"subtitles\":{\"language\":\"eng\"},\"skip\":{\"intro\":\"skip\",\"recap\":\"nothing\",\"outro\":\"show_button\",\"preview\":\"show_button\",\"commercial\":\"show_button\"},\"autoplay\":false,\"hdr_video\":true}"
+}
+
+priv fn full() -> jf.Settings {
+    jf.Settings {
+        update_channel: .Some(.Nightly),
+        stream_quality: .Hd1080High,
+        download_quality: .Sd480,
+        download_dir: .Some("/media/a \"b\""),
+        audio_speed: 150,
+        audio_language: .Some("fra"),
+        subtitles: .Language("eng"),
+        skip: jf.SkipSettings { intro: .Skip, recap: .Nothing },
+        autoplay: false,
+        hdr_video: true,
+    }
+}
+
+test "settings read back as they were" {
+    assert decode_settings(encode_settings(full()))? == full()
+    assert decode_settings(encode_settings(jf.Settings { subtitles: .Off }))? == jf.Settings { subtitles: .Off }
+}
+
+test "keys that are missing or unknown don't matter" {
+    assert decode_settings("{}")? == jf.Settings {}
+    let older = decode_settings("{\"stream_quality\":\"720p-4\",\"download_dir\":\"/x\",\"later\":[1,{}],\"subtitles\": \"off\"}")?
+    assert older == jf.Settings { stream_quality: .Hd720, download_dir: .Some("/x"), subtitles: .Off }
+    // Saved before these existed: the button, no HDR, and the next episode by itself.
+    assert older.skip == jf.SkipSettings {} && !older.hdr_video && older.autoplay
+    assert older.audio_speed == 100
+}
+
+test "settings with a value that can't be read are refused whole" {
+    for bad in ["", "[]", "{\"stream_quality\":\"8k\"}", "{\"subtitles\":\"loud\"}", "{\"subtitles\":{\"tongue\":\"eng\"}}", "{\"autoplay\":null}"] {
+        assert (try decode_settings(bad)) is .Err(_)
+    }
+}
+
+test "a speed that isn't a step snaps to the nearest" {
+    assert decode_settings("{\"audio_speed\":160}")?.audio_speed == 150
+    assert encode_settings(jf.Settings { audio_speed: 160 }).contains("\"audio_speed\":150,")
+}
+
+test "audio starts at the kept speed, video at normal" {
+    let settings = jf.Settings { audio_speed: 150 }
+    assert starting_speed(settings, true) == 150 && starting_speed(settings, false) == 100
+}

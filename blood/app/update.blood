@@ -1,0 +1,80 @@
+/// Checking for a newer release. A build made here never installs one: it says what's out and opens its
+/// page, as the Rust app does for a copy it can't replace.
+namespace jellocal
+
+pub enum Phase { Idle, Checking(bool), UpToDate, CheckFailed(str), Available }
+
+pub struct Updater {
+    /// `owner/name` on GitHub, from JELLOCAL_REPOSITORY; empty turns checking off, as in a local Rust
+    /// build.
+    pub repository: str = ""
+    pub phase: Phase = Phase.Idle
+    pub available: Option<jupdate.Available> = .None
+    pub dialog: bool = false
+    pub dismissed: str = ""
+    /// What it said before the check that's running.
+    pub quiet: Phase = Phase.Idle
+}
+
+pub fn Updater.is_enabled(u: Updater) -> bool { !u.repository.is_empty() }
+pub fn Updater.can_check(u: Updater) -> bool { !(u.phase is .Checking(_)) }
+pub fn Updater.latest(u: Updater) -> Option<str> { if u.available is .Some(a) { .Some("${a.latest.version}") } else { .None } }
+
+/// Takes in a check's answer. A newer release opens the dialog, unless it was closed for that release
+/// already and nobody asked for this check.
+pub fn Updater.checked(mut u: Updater, move answer: Result<Option<jupdate.Available>, str>) {
+    let manual = if u.phase is .Checking(m) { m } else { false }
+    match move answer {
+        .Ok(.Some(a)) => {
+            if manual || u.dismissed != "${a.latest.version}" { u.dialog = true }
+            u.available = .Some(a)
+            u.phase = Phase.Available
+        }
+        .Ok(.None) => { u.available = .None; u.dialog = false; u.phase = Phase.UpToDate }
+        // A release found earlier is still out.
+        .Err(why) => u.phase = if u.available is .Some(_) { Phase.Available } else { Phase.CheckFailed(why) }
+    }
+}
+
+/// Closes the dialog; the same release won't open it again this session.
+pub fn Updater.dismiss(mut u: Updater) {
+    u.dialog = false
+    u.dismissed = u.latest() ?? ""
+}
+
+pub fn Updater.status(u: Updater) -> str {
+    match u.phase {
+        .Idle => ""
+        .Checking(_) => "Checking for updates…"
+        .UpToDate => "Jellocal is up to date."
+        .CheckFailed(why) => "Couldn't check for updates: $why"
+        .Available => "Jellocal ${u.latest() ?? ""} is available."
+    }
+}
+
+/// The channel followed until one is picked in Settings: releases.
+pub fn App.track(s: App) -> jf.Channel { s.settings.update_channel ?? jf.Channel.Stable }
+
+pub fn running_version() -> jupdate.Version { jupdate.Version.parse(jnet.VERSION) ?? jupdate.Version {} }
+
+pub fn App.check_updates(mut s: App, manual: bool) {
+    if !s.updater.is_enabled() || !s.updater.can_check() { return }
+    s.updater.quiet = std.mem.replace(mut s.updater.phase, Phase.Checking(manual))
+    s.outbox.push(Job.Updates { repository: s.updater.repository.clone(), track: s.track() })
+}
+
+/// Follows another channel, and checks it straight away.
+pub fn App.set_update_track(mut s: App, track: jf.Channel) {
+    if track == s.track() { return }
+    s.settings.update_channel = .Some(track)
+    s.saves.push(Save.Settings)
+    if s.updater.can_check() { s.updater.available = .None; s.updater.phase = Phase.Idle; s.check_updates(true) }
+}
+
+pub fn App.updates_landed(mut s: App, track: jf.Channel, move answer: Result<Option<jupdate.Available>, str>) {
+    // A check for a channel left since says nothing now.
+    if track != s.track() { return }
+    // A background check that failed leaves things as they were.
+    if (answer is .Err(_)) && (s.updater.phase is .Checking(false)) && s.updater.available is .None { s.updater.phase = std.mem.replace(mut s.updater.quiet, Phase.Idle); return }
+    s.updater.checked(move answer)
+}

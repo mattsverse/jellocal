@@ -1,0 +1,59 @@
+namespace jupdate
+
+test "Homebrew installs are left to Homebrew" {
+    assert classify("/opt/homebrew/Cellar/jellocal/0.1.0/Jellocal.app/Contents/MacOS/jellocal", .MacOs) == Install.Homebrew
+    assert classify("/usr/local/Cellar/jellocal/0.1.0/Jellocal.app/Contents/MacOS/jellocal", .MacOs) == Install.Homebrew
+    assert classify("/home/linuxbrew/.linuxbrew/Cellar/jellocal/0.1.0/bin/jellocal", .Linux) == Install.Homebrew
+}
+
+test "Mac apps outside Homebrew are replaced whole" {
+    assert classify("/Applications/Jellocal.app/Contents/MacOS/jellocal", .MacOs) == Install.App("/Applications/Jellocal.app")
+    // A bare binary isn't what macOS releases ship.
+    assert classify("/Users/me/bin/jellocal", .MacOs) == Install.Unsupported
+    assert classify("/Users/me/Jellocal/Contents/MacOS/jellocal", .MacOs) == Install.Unsupported
+}
+
+test "Linux packages are left to the package manager" {
+    assert classify("/usr/bin/jellocal", .Linux) == Install.Package
+    for exe in ["/usr/local/bin/jellocal", "/home/me/.local/bin/jellocal"] {
+        assert classify(exe, .Linux) == Install.Binary(exe.clone())
+    }
+}
+
+test "a build from source is never updated" {
+    assert Install.detect("/Applications/Jellocal.app/Contents/MacOS/jellocal", .None) == Install.Unsupported
+}
+
+test "only self-managed copies install and the rest say how" {
+    let app = Install.App("/Applications/Jellocal.app")
+    assert app.can_install() && app.instructions() is .None
+    for other in [Install.Homebrew, Install.Package, Install.Unsupported] {
+        assert !other.can_install() && other.instructions() is .Some(_)
+    }
+}
+
+test "assets are named as the release names them" {
+    assert asset_name(v("0.2.0"), .MacOs, .Aarch64) == "Jellocal-0.2.0-universal.zip"
+    assert asset_name(v("0.2.0"), .Linux, .X86_64) == "jellocal-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+    assert asset_name(v("0.2.0"), .Windows, .Aarch64) == "jellocal-0.2.0-aarch64-pc-windows-msvc.zip"
+}
+
+test "sums are found by file name" {
+    let a = std.text.repeat("a", 64)
+    let b = std.text.repeat("b", 64)
+    let sums = "$a  Jellocal-0.2.0-universal.zip\r\n$b *jellocal-0.2.0.zip\nshort  x\n"
+    assert expected_sum(sums, "Jellocal-0.2.0-universal.zip") == Option<str>.Some(a)
+    assert expected_sum(sums, "jellocal-0.2.0.zip") == Option<str>.Some(b)
+    // Not a SHA-256.
+    assert expected_sum(sums, "x") is .None
+    assert expected_sum(sums, "missing") is .None
+}
+
+test "a download is checked against its sum" {
+    let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256("abc") == sum
+    let sums = "${std.text.ascii_upper_str(sum)}  abc.zip\n"
+    assert matches_sum(sums, "abc.zip", "abc") == Option<bool>.Some(true)
+    assert matches_sum(sums, "abc.zip", "abd") == Option<bool>.Some(false)
+    assert matches_sum(sums, "other.zip", "abc") is .None
+}

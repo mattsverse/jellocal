@@ -1,0 +1,198 @@
+name: Blood
+
+# The app's port to Blood (blood/), which no release carries. Only what can change it runs this.
+on:
+  pull_request:
+    paths: ["blood/**", "bench/**", "migrations/**", ".github/workflows/blood.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD: "0.0.23"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: blood (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            archive: linux-x86_64.tar.gz
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - os: macos-15
+            archive: macos-arm64.tar.gz
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+          - os: windows-2025
+            archive: windows-x86_64.zip
+            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      # Blood refuses a package whose files' line endings Git has changed.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false && git config --global core.eol lf
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          ARCHIVE: blood-${{ env.BLOOD }}-${{ matrix.archive }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v$BLOOD/$ARCHIVE"
+          echo "$SHA256  $ARCHIVE" | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; }
+          mkdir blood
+          if [[ "$ARCHIVE" == *.zip ]]; then
+            "$SYSTEMROOT/System32/tar.exe" xf "$ARCHIVE" -C blood  # Git Bash has no unzip
+            cygpath -w "$PWD/blood/bin" >> "$GITHUB_PATH"
+          else
+            tar xzf "$ARCHIVE" -C blood
+            echo "$PWD/blood" >> "$GITHUB_PATH"
+          fi
+
+      # Blood UI on Linux draws with wgpu-native, and its own C needs inline assembly, which Blood turns
+      # off for packages it fetches (anomalyco/blood#229). The wrapper lifts that for those files alone.
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        env:
+          WGPU: https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          WGPU_SHA256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            clang lld libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev libass-dev libglib2.0-dev libudev-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \
+            ffmpeg xvfb mesa-vulkan-drivers fonts-dejavu-core
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o wgpu.zip "$WGPU"
+          echo "$WGPU_SHA256  wgpu.zip" | sha256sum -c -
+          unzip -q wgpu.zip -d wgpu
+          sudo cp -r wgpu/include/webgpu /usr/local/include/
+          sudo cp wgpu/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+          cat > blood-clang <<'W'
+          #!/bin/bash
+          args=()
+          for a in "$@"; do [[ $a == */linux/*_linux.c ]] && ours=1; done
+          for a in "$@"; do [[ -n ${ours:-} && $a == -fno-gnu-inline-asm ]] || args+=("$a"); done
+          exec clang "${args[@]}"
+          W
+          chmod +x blood-clang
+          echo "BLOOD_CC=$PWD/blood-clang" >> "$GITHUB_ENV"
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install --quiet gstreamer libass ffmpeg
+
+      - name: Restore GStreamer (Windows)
+        if: runner.os == 'Windows'
+        id: gstreamer
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            C:/gstreamer/bin/*.dll
+            C:/gstreamer/include
+            C:/gstreamer/lib/*.lib
+            C:/gstreamer/lib/pkgconfig
+            C:/gstreamer/lib/glib-2.0
+            C:/gstreamer/lib/gio/modules/*.dll
+            C:/gstreamer/lib/gstreamer-1.0/*.dll
+            C:/gstreamer/libexec/gstreamer-1.0/gst-plugin-scanner.exe
+            C:/gstreamer/share/licenses
+          key: gstreamer-blood-${{ runner.os }}-${{ hashFiles('scripts/gstreamer.py') }}
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        env:
+          CACHED: ${{ steps.gstreamer.outputs.cache-hit }}
+        run: |
+          choco install -y --no-progress ffmpeg sqlite >/dev/null &
+          [[ "$CACHED" == true ]] || python scripts/gstreamer.py fetch --dest C:/gstreamer
+          wait
+      # Visual Studio's folders, and GStreamer's, as blood/jplayer/package.blood says.
+      - name: Point the build at them (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^(INCLUDE|LIB|LIBPATH)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] }
+          }
+          $gst = 'C:\gstreamer'
+          "INCLUDE=$env:INCLUDE;$gst\include;$gst\include\gstreamer-1.0;$gst\include\glib-2.0;$gst\lib\glib-2.0\include" >> $env:GITHUB_ENV
+          "LIB=$env:LIB;$gst\lib" >> $env:GITHUB_ENV
+          "LIBPATH=$env:LIBPATH" >> $env:GITHUB_ENV
+          "$gst\bin" >> $env:GITHUB_PATH
+
+      - name: Fetch packages
+        working-directory: blood
+        run: blood --version && blood pkg fetch
+
+      # Blood runs a test that asks for nothing of the system without PATH, so Windows can't find
+      # GStreamer's DLLs for it. They go where it always looks while the tests run, and are told where
+      # their plugins are, which they'd look for beside themselves.
+      - name: Let every test find GStreamer (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          for f in /c/gstreamer/bin/*.dll; do
+            to="/c/Windows/System32/${f##*/}"
+            [[ -e "$to" ]] || { cp "$f" "$to"; echo "$to" >> "$RUNNER_TEMP/copied"; }
+          done
+      # Each with a store of its own, as they can't share one at the same time.
+      - name: Test
+        working-directory: blood
+        run: |
+          status=0
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            gst=C:/gstreamer
+            export GST_PLUGIN_SYSTEM_PATH_1_0="$gst/lib/gstreamer-1.0" GST_PLUGIN_SCANNER_1_0="$gst/libexec/gstreamer-1.0/gst-plugin-scanner.exe"
+          fi
+          suites() {
+            for p in "$@"; do blood --db "$RUNNER_TEMP/db-$p" test "$p" > "$RUNNER_TEMP/$p.log" 2>&1 && echo ok > "$RUNNER_TEMP/$p.ok" & done
+            wait
+            for p in "$@"; do
+              echo "::group::$p $(cat "$RUNNER_TEMP/$p.ok" 2>/dev/null || echo FAILED)"; tail -60 "$RUNNER_TEMP/$p.log"; echo '::endgroup::'
+              [[ -e "$RUNNER_TEMP/$p.ok" ]] || status=1
+            done
+          }
+          suites jf jupdate jsystem
+          suites jstore jnet
+          suites jplayer jellocal
+          if [[ -e "$RUNNER_TEMP/copied" ]]; then xargs -d '\n' rm -f < "$RUNNER_TEMP/copied"; fi
+          exit $status
+
+      - name: Build
+        if: ${{ !cancelled() }}
+        working-directory: blood
+        run: |
+          out="$RUNNER_TEMP/jellocal"; [[ "$RUNNER_OS" == Windows ]] && out+=.exe
+          blood build jellocal.main -o "$out"
+          ls -l "$out"
+
+      # The real app in a real window, page by page. `home` also says what it costs to sit there.
+      - name: Open it
+        if: ${{ !cancelled() }}
+        run: |
+          python3() { if [[ "$RUNNER_OS" == Windows ]]; then command python "$@"; else command python3 "$@"; fi; }
+          app="$RUNNER_TEMP/jellocal"; [[ "$RUNNER_OS" == Windows ]] && app+=.exe
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
+            export DISPLAY=:99
+          fi
+          python3 bench/mock_server.py --assets "$RUNNER_TEMP/assets" > "$RUNNER_TEMP/mock.log" 2>&1 &
+          for _ in $(seq 90); do grep -q ready "$RUNNER_TEMP/mock.log" && break; sleep 1; done
+          python3 bench/run.py --quick --runs 1 "blood=$app"

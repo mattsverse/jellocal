@@ -137,6 +137,12 @@ impl Artwork {
         lock(&self.failed).contains(&art.file(paths))
     }
 
+    /// Whether no artwork is on its way.
+    #[cfg(feature = "bench")]
+    pub fn settled(&self) -> bool {
+        lock(&self.in_flight).is_empty()
+    }
+
     /// Forget failures so artwork is retried (after reconnecting).
     pub fn retry_failed(&self) {
         lock(&self.failed).clear();

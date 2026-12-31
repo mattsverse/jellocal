@@ -1,0 +1,10 @@
+/// The SQLite database and the files beside it (../../src/store.rs).
+Package {
+    name: "jstore"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env, .Process]
+    deps: [
+        Dep { name: "jf", source: .Path { path: "../jf" } },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

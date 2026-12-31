@@ -1,0 +1,118 @@
+/// The folder picker, and opening links and folders: AppKit's, Windows' shell's, or on Linux the
+/// desktop portal's.
+namespace jsystem
+
+@derive(Copy, Eq, Show)
+pub enum DesktopError {
+    /// Not on this system. macOS, Linux and Windows never say so.
+    Unsupported
+    /// Not a web link, not a folder that's there, or not a title.
+    Invalid
+}
+
+/// Asks for a folder, starting in `from` or the nearest folder above it that exists. Returns at once;
+/// how it ends comes as [[Event.FolderPicked]], [[Event.FolderCancelled]] or [[Event.FolderFailed]].
+/// While one is open, asking again does nothing. Fails `.Invalid` only for a title with a NUL in it.
+pub fn System.pick_folder(mut s: System, title: str, from: str) needs { Native } fails { DesktopError } {
+    if title.contains("\0") { fail .Invalid }
+    if s.picking { return }
+    s.picking = true
+    Native.pick_folder(title, nearest_folder(from))
+}
+
+/// `from`, or the nearest folder above it that's there; empty when none is.
+priv fn nearest_folder(from: str) -> str needs { Native } {
+    let start = from.clone()
+    // `std.path.parent` goes by POSIX paths on Windows too.
+    while is_path(start) && Native.is_folder(start) == 0 { start = std.path.parent_in(std.path.host_flavor(), start) ?? "" }
+    if is_path(start) { start } else { "" }
+}
+
+/// Opens an http or https link in the browser. Returns at once: [[Event.NotOpened]] comes if nothing
+/// could.
+pub fn open_link(url: str) needs { Native } fails { DesktopError } {
+    let .Some(link) = web_link(url) else { fail .Invalid }
+    Native.open_link(link)
+}
+
+/// Shows a folder, given by its absolute path, in the file manager: what's in it, or on macOS the
+/// folder itself, selected in Finder. Returns at once:
+/// [[Event.NotOpened]] comes if nothing could.
+pub fn open_folder(path: str) needs { Native } fails { DesktopError } {
+    if !is_path(path) || Native.open_folder(path) == 0 { fail .Invalid }
+}
+
+/// Whether it's an absolute path C can take whole.
+priv fn is_path(path: str) -> bool {
+    if path.contains("\0") { return false }
+    if std.os.target() is .Windows { is_windows_path(path) } else { path.starts_with("/") }
+}
+
+/// Whether it's a Windows path from a drive (`C:\films`) or another machine (`\\nas\films`).
+priv fn is_windows_path(path: str) -> bool {
+    if path.starts_with("\\\\") { return path.len() > 2 }
+    path.len() >= 3 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/')
+}
+
+/// The link as it's handed on, or `.None` if it isn't http or https with a host. What a URL can't
+/// have in it is escaped: a browser would do the same, and `xdg-open` is a shell script.
+priv fn web_link(url: str) -> Option<str> {
+    let bytes: [u8] = url
+    let from: u64 = 0
+    for scheme in ["https://", "http://"] {
+        if bytes.len() >= scheme.len() && std.bytes.eq_ignore_ascii_case(bytes, 0, scheme.len(), scheme) { from = scheme.len() }
+    }
+    if from == 0 { return .None }
+    let end = from
+    while end < bytes.len() && bytes[end] != '/' && bytes[end] != '?' && bytes[end] != '#' { end += 1 }
+    // The host is what's after any `name:password@`, before any port.
+    let host = from
+    for i in from..end { if bytes[i] == '@' { host = i + 1 } }
+    if host == end || bytes[host] == ':' { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b <= ' ' || b == 127 { return .None }
+        if b > 127 || is_never_in_url(b) {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+        } else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn is_never_in_url(b: u8) -> bool {
+    match b {
+        '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => true
+        _ => false
+    }
+}
+
+/// The path in a `file://` URI, as the portal gives what was picked. `.None` for another machine's, or
+/// a name that isn't UTF-8.
+priv fn path_of(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let rest: view str = uri["file://".len()..]
+    let from: u64 = if rest.starts_with("localhost/") { "localhost".len() } else { 0 }
+    let path = ""
+    try { std.enc.push_percent_decode(mut path, rest[from..])? } catch { std.Malformed { .. } => return .None }
+    if path.starts_with("/") && !path.contains("\0") { .Some(path) } else { .None }
+}
+
+/// The text of the event just taken.
+priv fn text_of(raw: RawEvent) -> str needs { Native } {
+    let bytes: Vec<u8> = Vec.filled(raw.value.to_u64(), 0)
+    let _ = Native.text(mut bytes.slice_mut(0, bytes.len()))
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// How the picker ended.
+priv fn folder_event(raw: RawEvent) -> Event needs { Native } {
+    if raw.code == CANCELLED { return .FolderCancelled }
+    if raw.code != PICKED { return .FolderFailed }
+    if !(std.os.target() is .Linux) { return .FolderPicked(text_of(raw)) }
+    let .Some(path) = path_of(text_of(raw)) else { return .FolderFailed }
+    // A portal too old to pick folders lets a file be picked instead.
+    if Native.is_folder(path) == 0 { return .FolderFailed }
+    .FolderPicked(path)
+}

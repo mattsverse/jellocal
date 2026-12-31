@@ -1,0 +1,122 @@
+namespace jnet
+
+test "direct play streams the file as it is" {
+    provide { std.sys.Host } {
+        let a = account("http://srv")
+        let info = playable(jf.Source { id: "ms", container: .Some("mp4"), supports_direct_play: true })
+        info.play_session_id = .Some("ps")
+        let choice = stream_url(a, movie(), info, .Original, .None, usual_formats())?
+        assert choice.url.starts_with("http://srv/Videos/i1/stream.mp4?static=true&mediaSourceId=ms")
+        assert choice.url.contains("api_key=tok") && choice.method == "DirectPlay" && choice.play_session_id == "ps"
+        let from = download_url(a, movie(), info, .Original, .None, usual_formats())?
+        assert from.url.starts_with("http://srv/Items/i1/Download?") && from.ext == "mp4"
+    }
+}
+
+test "transcodes use the server's address and downloads convert" {
+    provide { std.sys.Host } {
+        let a = account("http://srv")
+        let info = playable(jf.Source { id: "ms", container: .Some("avi_unknown"), supports_transcoding: true, transcoding_url: .Some("/videos/i1/master.m3u8?MediaSourceId=ms") })
+        let choice = stream_url(a, movie(), info, .Original, .None, usual_formats())?
+        assert choice.url.starts_with("http://srv/videos/i1/master.m3u8?MediaSourceId=ms&api_key=tok")
+        let signed_ = playable(jf.Source { transcoding_url: .Some("/videos/i1/master.m3u8?ApiKey=srvtok") })
+        // A token isn't added twice.
+        assert stream_url(a, movie(), signed_, .Original, .None, usual_formats())?.url == "http://srv/videos/i1/master.m3u8?ApiKey=srvtok"
+        let from = download_url(a, movie(), info, .Original, .None, usual_formats())?
+        assert from.ext == "mkv" && from.size is .None && from.url.contains("static=false")
+        // An original that has to change container copies H.264/HEVC as it is and never falls back to
+        // the server's tiny default bitrate.
+        assert from.url.contains("videoCodec=h264%2Chevc") && from.url.contains("videoBitRate=120000000") && from.url.contains("AllowVideoStreamCopy=true")
+        // Copied only in a range this player shows, and no deeper than its decoders take.
+        assert from.url.contains("&hevc-rangetype=SDR%2CHDR10%2C") && from.url.contains("&h264-videobitdepth=8") && !from.url.contains("hevc-videobitdepth")
+        assert !from.url.contains("maxWidth") && !from.url.contains("maxAudioChannels")
+        assert (try download_url(a, movie(), info, .Original, .None, jf.Formats {})) is .Err(.Other(_))
+        assert (try stream_url(a, movie(), playable(jf.Source {}), .Original, .None, usual_formats())) is .Err(.Other(_))
+        assert (try stream_url(a, movie(), jf.PlaybackInfo {}, .Original, .None, usual_formats())) is .Err(.Other(_))
+    }
+}
+
+test "music converts into music" {
+    provide { std.sys.Host } {
+        let song = jf.Item { id: "s1", kind: "Audio" }
+        let from = download_url(account("http://srv"), song, playable(jf.Source { id: "ms", container: .Some("wma") }), .Hd720, .None, usual_formats())?
+        assert from.url.starts_with("http://srv/Audio/s1/stream.mp3?static=false&mediaSourceId=ms&audioCodec=mp3") && from.ext == "mp3"
+    }
+}
+
+test "another audio track converts an original download" {
+    provide { std.sys.Host } {
+        let a = account("http://srv")
+        let info = playable(jf.Source {
+            id: "ms", container: .Some("mp4"), supports_direct_play: true
+            media_streams: [jf.Stream { index: 1, kind: "Audio", is_default: true }, jf.Stream { index: 2, kind: "Audio" }]
+        })
+        // The default track: the file as it is, every track with it.
+        assert download_url(a, movie(), info, .Original, .Some(1), usual_formats())?.url.contains("/Download?")
+        let other = download_url(a, movie(), info, .Original, .Some(2), usual_formats())?
+        assert other.url.contains("static=false") && other.url.contains("audioStreamIndex=2") && other.url.contains("AllowVideoStreamCopy=true") && other.size is .None
+        assert download_url(a, movie(), info, .Hd720, .Some(2), usual_formats())?.url.contains("audioStreamIndex=2")
+        let choice = stream_url(a, movie(), info, .Original, .Some(2), usual_formats())?
+        assert choice.audio == Option<i32>.Some(2)
+        assert progress_body("i1", choice, 1.0, false).contains("\"PositionTicks\":10000000,\"IsPaused\":false,\"CanSeek\":true,\"PlayMethod\":\"DirectPlay\",\"AudioStreamIndex\":2}")
+    }
+}
+
+test "a capped quality converts downloads and caps transcodes" {
+    provide { std.sys.Host } {
+        let a = account("http://srv")
+        let direct = playable(jf.Source { id: "ms", container: .Some("mp4"), supports_direct_play: true })
+        let from = download_url(a, movie(), direct, .Hd720, .None, usual_formats())?
+        assert from.url.contains("static=false") && from.url.contains("videoBitRate=3808000") && from.url.contains("maxWidth=1280&maxHeight=720") && from.size is .None
+        let transcode = playable(jf.Source { id: "ms", transcoding_url: .Some("/videos/i1/master.m3u8?VideoBitrate=4000000&ApiKey=t") })
+        assert stream_url(a, movie(), transcode, .Hd720, .None, usual_formats())?.url.ends_with("&MaxWidth=1280&MaxHeight=720")
+        assert !stream_url(a, movie(), transcode, .Original, .None, usual_formats())?.url.contains("MaxHeight")
+    }
+}
+
+test "asking how to play" {
+    provide { http.Client.Stub(stubbed([("/Items/i1/PlaybackInfo", 200, "{\"mediaSources\":[{\"id\":\"ms\",\"transcodingUrl\":\"/v/master.M3U8?x=1\"}],\"playSessionId\":\"ps\"}")])) } {
+        let a = account("http://srv")
+        assert playback_info(a, "i1", .Hd720, "{\"Name\":\"J\"}")?.play_session_id == Option<str>.Some("ps")
+        assert asked(0) == "/Items/i1/PlaybackInfo?userId=u"
+        assert sent(0) == "{\"UserId\":\"u\",\"DeviceProfile\":{\"Name\":\"J\"},\"MaxStreamingBitrate\":4000000,\"EnableDirectPlay\":true,\"EnableDirectStream\":true,\"AllowVideoStreamCopy\":true,\"EnableTranscoding\":true,\"AutoOpenLiveStream\":true}"
+        let _ = playback_info_with_tracks(a, "i1", .Original, "{}", "ms", Tracks { audio: .Some(2), subtitle: .Some(-1) })?
+        assert asked(1) == "/Items/i1/PlaybackInfo?userId=u&mediaSourceId=ms&audioStreamIndex=2&subtitleStreamIndex=-1"
+        let seek = stream_for_seek(a, movie(), .Original, "{}", "ms", Tracks { audio: .Some(2) })?
+        assert seek.method == "Transcode" && seek.audio == Option<i32>.Some(2)
+        assert sent(2).contains("\"EnableDirectPlay\":false,\"EnableDirectStream\":false,\"AllowVideoStreamCopy\":false,\"EnableTranscoding\":true")
+    }
+    provide { http.Client.Stub(stubbed([("/Items/i1/PlaybackInfo", 200, "{\"MediaSources\":[{\"Id\":\"ms\",\"TranscodingUrl\":\"/v/stream.mkv\"}]}")])) } {
+        // A progressive conversion would refuse the same seek.
+        assert (try stream_for_seek(account("http://srv"), movie(), .Original, "{}", "ms", Tracks {})) is .Err(.Other(_))
+    }
+    assert is_hls("a.m3u8") && !is_hls("é8") && !is_hls("/v/ééé") && !is_hls("/stream.mkv?x=a.m3u8")
+}
+
+test "styled subtitles fall back to converted ones" {
+    provide { http.Client.Stub(stubbed([
+        ("/Videos/i/m/Subtitles/1/Stream.ass", 200, "[Script Info]\r\n [events]\r\nDialogue: x"), ("/Videos/i/m/Subtitles/1/Stream.vtt", 200, "WEBVTT")
+        ("/Videos/i/m/Subtitles/2/Stream.ass", 200, "nothing here"), ("/Videos/i/m/Subtitles/2/Stream.vtt", 200, "WEBVTT 2")
+        ("/Videos/i/m/Attachments/7", 200, "font")
+    ])) } {
+        let a = account("http://srv")
+        let (format, text) = subtitle(a, "i", "m", jf.SubTrack { index: 1, format: .Ass })?
+        assert format == jf.SubFormat.Ass && text.contains("Dialogue")
+        assert subtitle(a, "i", "m", jf.SubTrack { index: 2, format: .Ass })? == (jf.SubFormat.ConvertedAss, "WEBVTT 2")
+        assert (try subtitle(a, "i", "m", jf.SubTrack { index: 3, format: .Ssa })) is .Err(.Unreachable(_))
+        assert subtitle(a, "i", "m", jf.SubTrack { index: 1 })? == (jf.SubFormat.Vtt, "WEBVTT")
+        assert subtitle_font(a, "i", "m", 7)? == b"font"
+    }
+}
+
+test "playing is reported" {
+    provide { http.Client.Stub(stubbed([("/Sessions/Playing", 204, ""), ("/Sessions/Playing/Progress", 204, ""), ("/Sessions/Playing/Stopped", 204, "")])) } {
+        let a = account("http://srv")
+        let choice = StreamChoice { media_source_id: "ms", play_session_id: "ps", method: "Transcode" }
+        report_start(a, "i1", choice, 0.0)?
+        report_progress(a, "i1", choice, 2.5, true)?
+        report_stopped(a, "i1", choice, -1.0)?
+        assert sent(1) == "{\"ItemId\":\"i1\",\"MediaSourceId\":\"ms\",\"PlaySessionId\":\"ps\",\"PositionTicks\":25000000,\"IsPaused\":true,\"CanSeek\":true,\"PlayMethod\":\"Transcode\",\"AudioStreamIndex\":null}"
+        assert sent(2).contains("\"PositionTicks\":0,\"IsPaused\":false")
+    }
+}

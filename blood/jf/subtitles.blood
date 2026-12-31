@@ -1,0 +1,273 @@
+/// Styled ASS and SSA tracks keep their script for the player to draw. Other text tracks arrive as
+/// `WebVTT`. Bitmap tracks (PGS, DVD) are burned into a transcode by the server.
+namespace jf
+
+/// The format to ask for `s` in. Jellyfin can report both codecs as "ass", and requesting the wrong
+/// extension for an external script can make the server rewrite all its styles, so an external
+/// file's own extension is looked at first.
+pub fn SubFormat.for_stream(s: Stream) -> SubFormat {
+    if s.is_external && s.path is .Some(path) {
+        let ext = (try std.text.rsplit_once(path, ".")).ok()
+        if ext is .Some(halves) && styled_format(halves.after) is .Some(f) { return f }
+    }
+    if s.codec is .Some(codec) && styled_format(codec) is .Some(f) { return f }
+    .Vtt
+}
+
+priv fn styled_format(name: str) -> Option<SubFormat> {
+    if name.eq_ignore_ascii_case("ssa") { return .Some(.Ssa) }
+    if name.eq_ignore_ascii_case("ass") { return .Some(.Ass) }
+    .None
+}
+
+pub fn SubFormat.is_styled(f: SubFormat) -> bool { f is .Ass | .Ssa }
+
+pub fn SubFormat.extension(f: SubFormat) -> str {
+    match f {
+        .Vtt | .ConvertedAss => "vtt"
+        .Ass => "ass"
+        .Ssa => "ssa"
+    }
+}
+
+/// The subtitle tracks of this source, in its order.
+pub fn Source.subtitle_tracks(s: Source) -> Vec<SubTrack> {
+    let tracks: Vec<SubTrack> = []
+    for m in s.media_streams {
+        if !m.is_subtitle() { continue }
+        let language: Option<str> = .None
+        if m.language is .Some(l) && !l.is_empty() && !l.eq_ignore_ascii_case("und") { language = .Some(l.clone()) }
+        tracks.push(SubTrack {
+            index: m.index
+            label: subtitle_label(m, language)
+            language
+            forced: m.is_forced
+            default: s.default_subtitle_stream_index == Option<i32>.Some(m.index)
+            text: m.is_text_subtitle_stream
+            format: SubFormat.for_stream(m)
+        })
+    }
+    tracks
+}
+
+/// What Jellyfin's own clients call it, else its title, its language, or its number.
+priv fn subtitle_label(m: Stream, language: Option<str>) -> str {
+    if m.display_title is .Some(l) && !is_blank(l) { return trimmed(l).to_owned() }
+    if m.title is .Some(l) && !is_blank(l) { return trimmed(l).to_owned() }
+    if language is .Some(l) && !is_blank(l) { return trimmed(l).to_owned() }
+    "Track ${m.index}"
+}
+
+/// The subtitle track to name when asking the server how to play an item with `chosen` showing: a
+/// bitmap track to burn in, or -1 (none) when the server would otherwise burn in its own default
+/// bitmap track. `.None` when the server's first answer stands.
+pub fn burn_in_request(tracks: [SubTrack], chosen: Option<i32>) -> Option<i32> {
+    let burns_default = false
+    for t in tracks {
+        if t.text { continue }
+        if chosen == Option<i32>.Some(t.index) { return chosen }
+        burns_default = burns_default || t.default
+    }
+    if burns_default { .Some(-1) } else { .None }
+}
+
+/// An entry in the player's subtitle list; "Off" has no index.
+@derive(Eq)
+pub struct SubChoice { pub label: str = "", pub index: Option<i32> = .None }
+
+/// The player's subtitle list: "Off", then each track by its label, numbered where labels repeat so
+/// every entry reads differently.
+pub fn subtitle_menu(tracks: [SubTrack]) -> Vec<SubChoice> {
+    let entries: Vec<SubChoice> = [SubChoice { label: "Off" }]
+    for t in tracks {
+        let label = t.label.clone()
+        let n: u64 = 1
+        while entries.any({ e => e.label == label }) {
+            n += 1
+            label = "${t.label} ($n)"
+        }
+        entries.push(SubChoice { label, index: .Some(t.index) })
+    }
+    entries
+}
+
+/// The track a new item starts with.
+pub fn SubPreference.choose(p: SubPreference, tracks: [SubTrack]) -> Option<i32> {
+    match p {
+        // None, whatever the server says.
+        .Off => .None
+        // Whatever the server picks for the user (Jellyfin's own subtitle settings).
+        .Auto => if tracks.find_index({ t => t.default }) is .Some(i) { .Some(tracks[i].index) } else { .None }
+        // A track in this language when the item has one: a full one before a forced one (only the
+        // foreign lines), text before bitmaps (no transcode), then the server's own pick.
+        .Language(want) => {
+            let best: Option<i32> = .None
+            let best_rank: u64 = 8
+            for t in tracks {
+                if !(t.language is .Some(l) && l.eq_ignore_ascii_case(want)) { continue }
+                let rank = (if t.forced { 4u64 } else { 0u64 }) + (if t.text { 0u64 } else { 2u64 }) + (if t.default { 0u64 } else { 1u64 })
+                if rank < best_rank {
+                    best = .Some(t.index)
+                    best_rank = rank
+                }
+            }
+            best
+        }
+    }
+}
+
+/// What picking `track` (`.None`: off) in the player says for later items. A track with no language
+/// says nothing (`.None`), so the preference stays as it was.
+pub fn SubPreference.after_picking(track: Option<view SubTrack>) -> Option<SubPreference> {
+    let .Some(t) = track else { return .Some(.Off) }
+    if t.language is .Some(l) { .Some(.Language(l.clone())) } else { .None }
+}
+
+/// One timed line (or lines) of a text track.
+@derive(Eq)
+pub struct Cue { pub start: f64 = 0.0, pub end: f64 = 0.0, pub text: str = "" }
+
+/// A text track's cues, by start time.
+@derive(Eq)
+pub struct Cues {
+    priv cues: Vec<Cue> = []
+    /// The longest cue, which bounds how far back a cue still showing can have started.
+    priv longest: f64 = 0.0
+}
+
+/// Reads `WebVTT` or SRT. Styling (`<i>`, `{\an8}`) is dropped; cues that can't be read are
+/// skipped.
+pub fn Cues.parse(format: SubFormat, source: str) -> Cues {
+    let from: u64 = 0
+    while std.text.matches_at(source, from, "\u{feff}") { from += 3 }
+    let body = source[from..].clone()
+    let text = body.replace("\r\n", "\n").replace("\r", "\n")
+    let cues: Vec<Cue> = []
+    for block in text.split("\n\n") {
+        if read_cue(block) is .Some(cue) { cues.push(cue) }
+    }
+    cues.sort_by { a, b => number_order(a.start, b.start) }
+    if format == SubFormat.ConvertedAss { remove_letter_effects(mut cues) }
+    let longest = 0.0f64
+    for c in cues { longest = longest.max(c.end - c.start) }
+    Cues { cues, longest }
+}
+
+/// The cue in a block of lines: its timing line, then its text. Lines before the timing (a number,
+/// a name) are passed over.
+priv fn read_cue(block: str) -> Option<Cue> {
+    let timing: Option<(f64, f64)> = .None
+    let text: Vec<str> = []
+    for line in block.lines() {
+        if timing is .None {
+            if !line.contains("-->") { continue }
+            timing = cue_timing(line)
+            if timing is .None { return .None }
+            continue
+        }
+        let clean = clean_cue_line(line)
+        if !clean.is_empty() { text.push(clean) }
+    }
+    let .Some(span) = timing else { return .None }
+    if span.1 <= span.0 || text.is_empty() { return .None }
+    .Some(Cue { start: span.0, end: span.1, text: std.text.join(text, "\n") })
+}
+
+pub fn Cues.len(c: Cues) -> u64 { c.cues.len() }
+
+/// The first cue that could still show at `time`, and the first that starts after it.
+priv fn cues_around(c: Cues, time: f64) -> (u64, u64) {
+    let from = c.cues[..].partition_point({ x => x.start < time - c.longest })
+    let upto = c.cues[..].partition_point({ x => x.start <= time })
+    (from, upto)
+}
+
+/// The text showing at `time` seconds: every cue on screen then, earliest first.
+pub fn Cues.text_at(c: Cues, time: f64) -> Option<str> {
+    let (from, upto) = cues_around(c, time)
+    let showing: Vec<str> = [c.cues[i].text.clone() for i in from..upto if c.cues[i].end > time]
+    if showing.is_empty() { .None } else { .Some(std.text.join(showing, "\n")) }
+}
+
+/// When, after `time`, the text on screen next changes.
+pub fn Cues.next_change(c: Cues, time: f64) -> Option<f64> {
+    let (from, upto) = cues_around(c, time)
+    let next: Option<f64> = if c.cues.get_view(upto) is .Some(after) { .Some(after.start) } else { .None }
+    for i in from..upto {
+        let end = c.cues[i].end
+        if end > time && end < (next ?? std.f64.INFINITY) { next = .Some(end) }
+    }
+    next
+}
+
+/// Jellyfin exports positioned ASS animations as overlapping single letters in animation order.
+/// `WebVTT` has lost the positions needed to read them. Drop each glyph's whole cue when three or
+/// more coincide, so the first and last letters don't flash on their own. Ordinary short replies,
+/// even a pair of overlapping ones, stay intact.
+priv fn remove_letter_effects(mut cues: Vec<Cue>) {
+    let active: Vec<u64> = []
+    for i in 0..cues.len() {
+        if cues[i].text.char_count() > 1 { continue }
+        let start = cues[i].start
+        active.retain { j => cues[j].end > start }
+        active.push(i)
+        if active.len() < 3 { continue }
+        for j in active { cues[j].text = "" }
+        // Only the two latest endings matter for detecting the next overlap.
+        active.sort_by { a, b => number_order(cues[b].end, cues[a].end) }
+        active.truncate(2)
+    }
+    cues.retain { c => !c.text.is_empty() }
+}
+
+/// A cue's timing line, `00:01:02.500 --> 00:01:04.000 align:start` (or SRT's commas).
+priv fn cue_timing(line: str) -> Option<(f64, f64)> {
+    let .Some(halves) = (try std.text.split_once(line, "-->")).ok() else { return .None }
+    let words = std.text.split_whitespace(halves.after)
+    if words.is_empty() { return .None }
+    let .Some(start) = cue_time(trimmed(halves.before)) else { return .None }
+    let .Some(end) = cue_time(words[0]) else { return .None }
+    .Some((start, end))
+}
+
+/// `hh:mm:ss.fff` or `mm:ss.fff`, with a dot or a comma, in seconds.
+priv fn cue_time(stamp: str) -> Option<f64> {
+    let parts = stamp.replace(",", ".").split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    parts.reverse()
+    try {
+        let seconds = std.num.parse_f64(parts[0])?
+        let minutes = std.num.parse_u32(parts[1])?
+        let hours = if parts.len() == 3 { std.num.parse_u32(parts[2])? } else { 0u32 }
+        if !seconds.is_finite() || seconds < 0.0 { return .None }
+        .Some((hours.to_f64() * 60.0 + minutes.to_f64()) * 60.0 + seconds)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// A line of cue text without its markup: tags (`<i>`, `<c.yellow>`, `<00:01.000>`), ASS overrides
+/// (`{\an8}`), and the common character references.
+priv fn clean_cue_line(line: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    // What closes the tag being skipped; 0 outside one.
+    let closer: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if closer != 0 {
+            if b == closer {
+                closer = 0
+                from = i + 1
+            }
+        } else if b == '<' || b == '{' {
+            out.push(line[from..i])
+            closer = if b == '<' { '>' } else { '}' }
+        }
+    }
+    if closer == 0 { out.push(line[from..]) }
+    let text = out.replace("\\N", " ").replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
+    let marked = text.replace("&lrm;", "\u{200e}").replace("&rlm;", "\u{200f}").replace("&amp;", "&")
+    trimmed(marked).to_owned()
+}

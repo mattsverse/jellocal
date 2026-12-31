@@ -1,0 +1,159 @@
+/// HDR at the display's full brightness, on macOS and Windows. Blood UI draws 8-bit SDR, so a player opened
+/// with `hdr` keeps its frames as they were decoded and the system shows them itself, in a view between the
+/// window's background and what Blood UI draws. The controls and subtitles go over it as over anything.
+///
+/// macOS works out itself how bright the screen can show each colour. Windows is told: [[curve_for]] has it.
+namespace jplayer
+
+@repr(C) @derive(Copy)
+priv struct RawHdrFrame {
+    format: u32 = 0
+    primaries: u32 = 0, transfer: u32 = 0, matrix: u32 = 0
+    mastering_max: u32 = 0, mastering_min: u32 = 0
+    red_x: u32 = 0, green_x: u32 = 0, blue_x: u32 = 0, white_x: u32 = 0
+    max_cll: u32 = 0, max_fall: u32 = 0
+    y: u32 = 0, cb: u32 = 0, cr: u32 = 0
+}
+
+// jl_hdr_screen's answers, past "no window" and "on no screen".
+priv const SDR_SCREEN: u32 = 2
+priv const HDR_SCREEN: u32 = 3
+
+/// What Windows says of a screen: whether it's in HDR, and how bright it goes and shows SDR's white, in cd/m2.
+@repr(C) @derive(Copy)
+priv struct Display { hdr: u32 = 0, max: f32 = 0.0, white: f32 = 0.0 }
+
+/// How many times brighter than SDR's white a screen goes; 1 when that's as bright as it gets, or is told to.
+priv fn headroom_of(d: Display) -> f64 {
+    if d.hdr == 0 || !(d.white > 0.0) || !(d.max > d.white) { 1.0 } else { d.max.to_f64() / d.white.to_f64() }
+}
+
+/// jl_hdr_screen's answer. Windows leaves it to us whether a screen is an HDR one: brighter than SDR's white,
+/// or our own tone mapping does as well.
+priv fn screen_of(window: u64, mut d: Display) -> u32 needs { Native } {
+    let screen = Native.hdr_screen(window, mut d)
+    if screen == SDR_SCREEN && headroom_of(d) > 1.0 { HDR_SCREEN } else { screen }
+}
+
+/// Whether the screen `window` is on now can show more than SDR's white. `window` is Blood UI's handle
+/// for it: `ui.app.Runner.window_handle` or `ui.Window.host_handle`. False on Linux.
+pub fn display_is_hdr(window: u64) -> bool needs { Native } {
+    let d = Display {}
+    screen_of(window, mut d) == HDR_SCREEN
+}
+
+/// Where in the window, in the points the app lays out in, from the top left.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+/// The video under Blood UI, or none, as it starts. Keep one per window, and [[HdrView.hide]] it when
+/// the player's page goes or the window closes. Main thread only.
+///
+/// What Blood UI leaves empty shows it, and black round it, over the whole window. So while
+/// [[HdrView.show]] is true draw nothing there: no picture, and no background on what's behind it
+/// either. A translucent bar over it blends with the video.
+@derive(Copy)
+pub struct HdrView { priv handle: u64, priv look: Look = Look {} }
+
+pub fn HdrView.new() -> HdrView { HdrView { handle: 0 } }
+
+/// Shows `player`'s picture at `at`. Call it every turn: with nothing changed it does nothing. New
+/// frames need no call, nor a redraw, and neither does the player a [[Player.reopen_for_seek]] gives.
+///
+/// False, showing nothing, when the picture isn't one kept in HDR ([[Picture]]'s `kept_hdr`): none yet,
+/// SDR, or any on Linux. Draw it the usual way then. On a screen that can't show HDR, the player goes
+/// back to bringing it down to SDR with its next frame, so a window may move between screens.
+pub fn HdrView.show(mut v: HdrView, window: u64, player: Player, at: Area) -> bool needs { Native } {
+    let shown = with_player(player, false, { l => v.show_live(window, l, at) })
+    if !shown { v.hide() }
+    shown
+}
+
+priv fn HdrView.show_live(mut v: HdrView, window: u64, l: Live, at: Area) -> bool needs { Native } {
+    let d = Display {}
+    let screen = screen_of(window, mut d)
+    if screen == 0 { return false }
+    // On a screen without it the system cuts everything above SDR white off, whatever the layer asks for.
+    // Our own tone mapping keeps the highlights. No screen (minimized) says nothing.
+    if screen == HDR_SCREEN && is_set(l, FULL_HDR) { Native.raise(l.at, KEEP_HDR) }
+    if screen == SDR_SCREEN { Native.lower(l.at, KEEP_HDR) }
+    let surface = Native.surface(l.at)
+    let raw = RawFrame {}
+    if Native.latest(surface, mut raw, 0) == 0 || raw.flags & KEPT_HDR == 0 { return false }
+    if v.handle != 0 && Native.hdr_shows(v.handle, window, surface) == 0 { v.hide() }
+    if v.handle == 0 {
+        v.handle = Native.hdr_open(window, surface)
+        v.look = Look {}
+    }
+    // Not while it's minimized, which says nothing of the screen.
+    let look = Look { hlg: raw.flags & HLG != 0, full: raw.flags & FULL_CODES != 0, peak: raw.peak, headroom: headroom_of(d), white: d.white }
+    if v.handle != 0 && d.white > 0.0 && look != v.look {
+        Native.hdr_curve(v.handle, curve_for(look))
+        v.look = look
+    }
+    v.handle != 0 && Native.hdr_place(v.handle, 1, at.x, at.y, at.width, at.height) != 0
+}
+
+/// Moves it. A video as big as fits in the window follows a resize by itself, until the app's next.
+pub fn HdrView.place(v: HdrView, at: Area) needs { Native } {
+    let _ = Native.hdr_place(v.handle, 0, at.x, at.y, at.width, at.height)
+}
+
+/// Takes it off the window and lets go of its frames.
+pub fn HdrView.hide(mut v: HdrView) needs { Native } {
+    Native.hdr_close(v.handle)
+    v.handle = 0
+}
+
+// ---- Tone mapping to the screen, on Windows ----
+
+/// All that decides how a code of the video's is shown.
+@derive(Copy, Eq)
+priv struct Look { hlg: bool = false, full: bool = false, peak: u32 = 0, headroom: f64 = 1.0, white: f32 = 0.0 }
+
+/// By 10-bit R'G'B' code: its light, and what a pixel whose brightest channel has that code is scaled by to
+/// come out in scRGB, whose 1 is 80 cd/m2. Then what takes the video's codes to 0..1023, as in [[Range]].
+@repr(C)
+priv struct Curve { light: [f32; 1024], gain: [f32; 1024], black: f32, luma: f32, chroma: f32, pad: f32 = 0.0 }
+
+priv const SCRGB_NITS: f64 = 80.0
+
+/// A pixel read back, for the tests.
+@repr(C) @derive(Copy)
+priv struct Scrgb { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0 }
+
+/// Shows SDR's white of the video (203 cd/m2) as the screen shows SDR's: as bright as Blood UI's, which goes
+/// over it. What's brighter goes as far up as the screen can, by [[fitted]].
+priv fn curve_for(l: Look) -> Curve {
+    let k = range_of(if l.full { 1 } else { 0 })
+    let c = Curve { light: [0.0; 1024], gain: [0.0; 1024], black: k.black.to_f32(), luma: k.luma, chroma: k.chroma }
+    let content = (if l.peak == 0 { 1000.0 } else { std.num.clamp(l.peak.to_f64(), WHITE_NITS, 10_000.0) }) / WHITE_NITS
+    let unit = l.white.to_f64() / SCRGB_NITS
+    for i in 0u64..1024 {
+        let (light, shown) = light_of(i.to_f64() / 1023.0, l.hlg)
+        c.light[i] = light.to_f32()
+        c.gain[i] = if light > 0.0 { (fitted(shown, content, l.headroom) / light * unit).to_f32() } else { 0.0 }
+    }
+    c
+}
+
+/// PQ's code, from 0 to 1, for light where 1 is SDR's white: [[light_of]] backwards.
+priv fn pq_code(light: f64) -> f64 {
+    let y = std.f64.pow(std.num.clamp(light * WHITE_NITS / 10_000.0, 0.0, 1.0), 0.1593017578125)
+    std.f64.pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375)
+}
+
+/// Brings light of a stream that goes up to `content` within `most`, which its peak lands on: ITU-R
+/// BT.2390's curve, as the Rust's. All in multiples of SDR's white.
+priv fn fitted(x: f64, content: f64, most: f64) -> f64 {
+    if content <= most { return std.num.min(x, most) }
+    let top = pq_code(content)
+    let e = std.num.min(pq_code(x) / top, 1.0)
+    let peak = pq_code(most) / top
+    let knee = std.num.max(1.5 * peak - 0.5, 0.0)
+    if e <= knee { return x }
+    let t = (e - knee) / (1.0 - knee)
+    let (t2, t3) = (t * t, t * t * t)
+    let to = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (3.0 * t2 - 2.0 * t3) * peak
+    std.num.min(light_of(to * top, false).0, most)
+}

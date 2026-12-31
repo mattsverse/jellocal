@@ -1,0 +1,82 @@
+/// Getting around: the stack of pages, each remembering where it was left (how far it was scrolled
+/// and which control had focus), so going back finds it as it was. The view does the scrolling and
+/// focusing; this only remembers.
+namespace jf
+
+@derive(Eq)
+pub enum Page { Home, Folder(Item), Detail(Item), Downloads, Settings, Search }
+
+/// The key of a page's scroll view.
+pub fn Page.key(p: Page) -> str {
+    match p {
+        .Home => "page/home"
+        .Folder(item) => "page/folder/${item.id}"
+        .Detail(item) => "page/detail/${item.id}"
+        .Downloads => "page/downloads"
+        .Settings => "page/settings"
+        .Search => "page/search"
+    }
+}
+
+/// A size in points.
+@derive(Copy, Eq, Show)
+pub struct WindowSize { pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+/// Where a page was left.
+@derive(Eq)
+pub struct PagePlace {
+    /// The key of the control last focused on the page, from the keyboard or a controller.
+    pub focus: Option<str> = .None
+    /// Whether `focus` is inside the page's scroll view (not in the header above it).
+    pub focus_in_page: bool = false
+    /// How far down the page is scrolled.
+    pub scroll: f64 = 0.0
+    /// The window's size when `scroll` was noted. In a window of another size the page's rows have
+    /// moved, so the view shows the focused control instead of going back to `scroll`.
+    pub window: WindowSize = WindowSize {}
+}
+
+priv struct NavEntry { pub page: Page, pub place: PagePlace = PagePlace {} }
+
+/// The pages opened, Home (or wherever browsing started) first. Never empty.
+pub struct Nav { priv stack: Vec<NavEntry> }
+
+pub fn Nav.new(move page: Page) -> Nav { Nav { stack: [NavEntry { page }] } }
+
+/// The page showing.
+pub fn Nav.page(n: Nav) -> view Page { n.stack[n.stack.len() - 1].page }
+
+/// Where the page showing was left, or is now.
+pub fn Nav.place(n: Nav) -> view PagePlace { n.stack[n.stack.len() - 1].place }
+
+/// How many pages deep this is: 1 on the first page, which has nothing to go back to.
+pub fn Nav.len(n: Nav) -> u64 { n.stack.len() }
+
+pub fn Nav.push(mut n: Nav, move page: Page) { n.stack.push(NavEntry { page }) }
+
+/// Back to the page before, as it was left. False on the first page.
+pub fn Nav.back(mut n: Nav) -> bool {
+    if n.stack.len() == 1 { return false }
+    n.stack.truncate(n.stack.len() - 1)
+    true
+}
+
+/// Back to the first page, as it was left.
+pub fn Nav.home(mut n: Nav) { n.stack.truncate(1) }
+
+/// Notes the control focused on the page showing, inside the page's scroll view or not, to focus it
+/// again when the page is back. One without a key of its own (`#n`, its place among its siblings)
+/// can't be found again, so it isn't noted.
+pub fn Nav.note_focus(mut n: Nav, key: str, in_page: bool) {
+    if key.starts_with("#") { return }
+    let top = n.stack.len() - 1
+    n.stack[top].place.focus = .Some(key.clone())
+    n.stack[top].place.focus_in_page = in_page
+}
+
+/// Notes how far the page showing is scrolled, in a window of size `window`.
+pub fn Nav.note_scroll(mut n: Nav, scroll: f64, window: WindowSize) {
+    let top = n.stack.len() - 1
+    n.stack[top].place.scroll = scroll
+    n.stack[top].place.window = window
+}

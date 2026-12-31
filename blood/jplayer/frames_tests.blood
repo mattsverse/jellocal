@@ -1,0 +1,75 @@
+namespace jplayer
+
+test "colours left unsaid are guessed by size, and those said are kept" {
+    let sd = settled(Stream { width: 720, height: 576 })
+    assert sd.matrix == MATRIX_BT601 && sd.range == VIDEO_RANGE && sd.transfer == TRANSFER_BT709 && sd.primaries == PRIMARIES_BT709 && sd.hdr == 0
+    assert settled(Stream { height: 720 }).matrix == MATRIX_BT709
+    let pq = settled(Stream { height: 2160, range: FULL_RANGE, matrix: 6, transfer: TRANSFER_PQ, primaries: 7 })
+    assert pq.hdr == 1 && pq.range == FULL_RANGE && pq.matrix == 6 && pq.primaries == 7
+    assert settled(Stream { transfer: TRANSFER_HLG }).hdr == 1
+}
+
+test "highlights roll off to the peak, and midtones stay" {
+    assert roll_off(0.3, 5.0) == 0.3
+    assert (roll_off(5.0, 5.0) - 1.0).abs() < 1e-9
+    // Always rising, never past white.
+    let last: f64 = 0.0
+    for i in 0..100 {
+        let y = roll_off(i.to_f64() * 0.05, 5.0)
+        assert y >= last && y <= 1.0
+        last = y
+    }
+    // SDR has nothing to roll off.
+    assert roll_off(0.9, 1.0) == 0.9
+}
+
+priv const NARROW: Range = Range { black: 64, luma: 1.1678082, chroma: 1.1417411 }
+
+/// The blue, green and red of one pixel of 10-bit codes.
+priv fn toned(t: Tables, y: i32, cb: i32, cr: i32) -> (u32, u32, u32) {
+    let p = tone_pair(t, NARROW, y, y, cb, cr).0
+    assert p >> 24 == 255
+    (p & 255, p >> 8 & 255, p >> 16 & 255)
+}
+
+test "PQ's black, SDR white and peak come out as black, light grey and white" {
+    let t = tables_for(false, 0.0)
+    assert toned(t, 64, 512, 512) == (0, 0, 0)
+    assert toned(t, 940, 512, 512) == (255, 255, 255)
+    // 58% is 203 cd/m2, SDR's own white, brought down a little to leave room for highlights.
+    let (b, g, r) = toned(t, 572, 512, 512)
+    assert b == g && g == r && r > 190 && r < 250
+    // A brighter stream leaves more room.
+    assert toned(tables_for(false, 4000.0), 572, 512, 512).0 < b
+    // 1000 cd/m2 is the brightest most go: white already, but not in one that goes to 4000.
+    let bright = tables_for(false, 4000.0)
+    assert toned(t, 723, 512, 512).0 == 255 && toned(bright, 723, 512, 512).0 < 255 && toned(bright, 940, 512, 512).0 == 255
+}
+
+test "HLG's black and white, and its grey" {
+    let t = tables_for(true, 0.0)
+    assert toned(t, 64, 512, 512) == (0, 0, 0)
+    assert toned(t, 940, 512, 512) == (255, 255, 255)
+    let grey = toned(t, 572, 512, 512).0
+    assert grey > 85 && grey < 185
+}
+
+/// A plane's worth of rows with padding after each, as decoders lay them out, in an odd size.
+test "rows are read and written by their strides, down to an odd last pixel" {
+    let t = tables_for(false, 0.0)
+    // 3 by 3, luma and chroma 5 to a row, out 4 to a row. Padding would show as white.
+    let luma: Vec<u16> = Vec.filled(13, 940 << 6)
+    let chroma: Vec<u16> = Vec.filled(9, 512 << 6)
+    for y in 0u64..3 { for x in 0u64..3 { luma[y * 5 + x] = 64 << 6 } }
+    luma[2 * 5 + 2] = 940 << 6
+    let out: Vec<u32> = Vec.filled(11, 7)
+    tone_p010(t, luma, chroma, mut out, Rows { width: 3, from: 0, to: 3, full: 0, luma_stride: 5, chroma_stride: 5, out_stride: 4 })
+    let (black, white): (u32, u32) = (0xff000000, 0xffffffff)
+    assert out == [black, black, black, 7, black, black, black, 7, black, black, white]
+    // The same from its last two rows only, in 8 bits.
+    let luma8: Vec<u8> = [(v >> 8).to_u8() for v in luma]
+    let chroma8: Vec<u8> = Vec.filled(9, 128)
+    let two: Vec<u32> = Vec.filled(7, 7)
+    tone_nv12(t, luma8, chroma8, mut two, Rows { width: 3, from: 1, to: 3, full: 0, luma_stride: 5, chroma_stride: 5, out_stride: 4 })
+    assert two == [black, black, black, 7, black, black, white]
+}

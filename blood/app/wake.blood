@@ -1,0 +1,16 @@
+/// Wakes the UI thread from a worker, through the player's pipe: one descriptor to watch for both.
+namespace jellocal
+
+extern service WakeSys {
+    fn utc_offset() -> i64 = "jw_utc_offset";
+    fn connect_wake() = "jw_connect_wake";
+    fn wake_window(window: u64) = "jw_wake_window";
+    fn is_full_screen(window: u64) -> u32 = "jw_is_full_screen";
+    fn swap_red_blue(mut pixels: [u8]) = "jw_swap_red_blue";
+    fn hide_pointer() = "jw_hide_pointer";
+    fn show_pointer() = "jw_show_pointer";
+}
+
+pub shareable service Wake { fn wake(); }
+pub layer Wake.Pipe: Wake needs { jplayer.Native } { fn wake() { jplayer.wake() } }
+pub layer Wake.None: Wake { fn wake() {} }

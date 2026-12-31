@@ -1,0 +1,252 @@
+/// What the state does with messages and answers, without drawing.
+namespace jellocal
+
+fn listings(s: App) -> Vec<Job> { [j.clone() for j in s.outbox if j is .Listing { .. }] }
+
+fn saved_film(n: u64, position: f64) -> jf.DownloadRecord { jf.DownloadRecord { item: film(n), server_id: "srv", file: "f$n.mkv", size: 10, position, position_at: 100 } }
+
+test "only the last of two quick marks stays: the second waits for the first" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let at = g.s.by_id.get_cloned("f0") ?? Ref {}
+        g.s.outbox.clear()
+        g.s.on(Msg.Mark { at, played: true })
+        g.s.on(Msg.Mark { at, played: false })
+        assert g.s.outbox.len() == 1
+        g.s.outbox.clear()
+        g.say(Done.Marked { id: "f0", played: true, error: .None })
+        assert g.s.outbox.len() == 1 && g.s.outbox[0] is .Mark { played: false, .. }
+    }
+}
+
+test "a refused sign-in is forgotten, and an unreachable server is only offline" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.saves.clear()
+        g.say(Done.Libraries(.Err(jnet.ApiError.Unreachable("down"))))
+        assert g.s.link == Link.Offline && g.s.saves.is_empty()
+        g.say(Done.Libraries(.Err(jnet.ApiError.Unauthorized)))
+        assert g.s.saves.len() == 1 && g.s.saves[0] is .Drop(_)
+    }
+}
+
+test "offline, search and Continue watching come from the downloads" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.downloads.put(saved_film(3, 0.0))
+        g.s.downloads.put(saved_film(4, 900.0))
+        g.s.keep_saved()
+        g.say(Done.Libraries(.Err(jnet.ApiError.Unreachable("down"))))
+        let .Some(going) = g.s.continue_watching() else { assert false; return }
+        assert going.len() == 1 && g.s.items[going[0].at()].id == "f4"
+        g.s.on(Msg.Typed("film 3"))
+        g.s.on(Msg.Find)
+        let .Ready(hits) = g.s.found else { assert false; return }
+        assert hits.len() == 1 && g.s.searched_here
+        assert g.s.recent_downloads().len() == 2
+    }
+}
+
+test "a position synced in is taken unless the download was watched again since" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.downloads.put(saved_film(3, 50.0))
+        g.s.keep_saved()
+        let newer: Option<Place> = .Some(Place { position: 700.0, played: false, at: 500 })
+        g.s.synced([Synced { item_id: "f3", was_at: 99, adopted: newer }])
+        let key = jf.DownloadKey { server_id: "srv", item_id: "f3" }
+        assert (g.s.downloads.get(key) is .Some(r)) && r.position == 50.0
+        g.s.synced([Synced { item_id: "f3", was_at: 100, adopted: newer }])
+        assert (g.s.downloads.get(key) is .Some(r)) && r.position == 700.0 && r.position_at == 500
+    }
+}
+
+test "a random listing takes its pages from one order" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let at = g.library(3)
+        g.s.outbox.clear()
+        g.s.on(Msg.SortBy { at, sort: jf.Sort.Random })
+        let load = if g.s.folders.get_view(at) is .Some(f) { f.load } else { 0 }
+        let order: Vec<str> = ["f$n" for n in 0..150u64]
+        g.say(Done.Listing { id: "movies", at: 0, load, answer: .Ok(jf.Items { items: films(0, 100), total_record_count: 150 }), order })
+        g.s.outbox.clear()
+        g.s.on(Msg.More(at))
+        assert g.s.outbox.len() == 1
+        let .Listing { random, ids, at: from, .. } = g.s.outbox[0] else { assert false; return }
+        assert random && from == 100 && ids.len() == 50 && ids[0] == "f100"
+    }
+}
+
+test "a library ordered by what's played is listed again after something is" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let at = g.library(3)
+        g.s.outbox.clear()
+        g.say(Done.Stopped)
+        assert g.s.folders.contains(at)
+        g.s.on(Msg.SortBy { at, sort: jf.Sort.DatePlayed })
+        g.s.on(Msg.Back)
+        g.say(Done.Stopped)
+        assert !g.s.folders.contains(at)
+    }
+}
+
+test "a cancelled download has to stop before it can start again" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let at = g.s.by_id.get_cloned("f0") ?? Ref {}
+        g.s.on(Msg.Download(at))
+        assert g.s.fetches.len() == 1
+        g.s.on(Msg.CancelDownload(at))
+        assert g.s.jobs.is_empty() && g.s.cancels.len() == 1
+        g.s.on(Msg.Download(at))
+        assert g.s.fetches.len() == 1
+        g.s.download_ended("srv/f0", jnet.Downloaded.Cancelled)
+        g.s.on(Msg.Download(at))
+        assert g.s.fetches.len() == 2
+    }
+}
+
+test "another account's pages, items and answers aren't this one's" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.downloads.put(saved_film(3, 0.0))
+        g.s.keep_saved()
+        let before = g.s.generation
+        g.s.use_account(account("two"), "t")
+        assert g.s.page() == Page.Home && g.s.by_id.get_cloned("f3") is .None
+        assert g.s.by_id.get_cloned("srv/f3") is .Some(_)
+        g.s.land(Answer { generation: before, done: Done.Resume(.Ok(films(0, 2))) })
+        assert g.s.resume is .Waiting
+        assert g.s.why_not_streamed(g.s.items[g.s.saved[0].at()], "Not here").contains("Switch to")
+    }
+}
+
+test "a new release opens the dialog once, and asking shows it again" {
+    let u = Updater { repository: "a/b" }
+    let one = jupdate.Release { version: jupdate.Version.parse("9.0.0") ?? running_version(), notes: "", page: "https://example.com", assets: [] }
+    for (manual, shown) in [(false, true), (false, false), (true, true)] {
+        u.phase = Phase.Checking(manual)
+        u.checked(.Ok(.Some(jupdate.Available { current: running_version(), latest: one.clone(), changes: [] })))
+        assert u.dialog == shown
+        u.dismiss()
+    }
+    u.phase = Phase.Checking(false)
+    u.checked(.Err("offline"))
+    assert u.phase is .Available
+}
+
+test "release notes lose their marks" {
+    assert plain_text("**Bold** and `code` and [a link](https://example.com).") == "Bold and code and a link."
+}
+
+test "changing the download folder moves what's there, and what can't be moved stays" {
+    provide { std.sys.Host, jplayer.Native } {
+        let root = "/tmp/jellocal-move-${jstore.now_secs()}"
+        let g = Rig.new()
+        g.s.paths = jstore.Paths { root: root.clone() }
+        let made = try {
+            std.sys.Fs.make_dir_all("$root/media")?
+            std.sys.write_text("$root/media/f1.mkv", "film one")?
+            std.sys.write_text("$root/media/f1.en.srt", "words")?
+        }
+        assert made.is_ok()
+        let one = saved_film(1, 0.0)
+        one.subtitles = [jf.SubTrack { index: 3, label: "English", text: true, file: .Some("f1.en.srt") }]
+        g.s.downloads.put(move one)
+        // This one's file is gone.
+        g.s.downloads.put(saved_film(2, 0.0))
+        g.s.keep_saved()
+        g.s.outbox.clear()
+        g.s.set_download_dir(.Some("$root/there"))
+        assert g.s.moving is .Some(_) && g.s.outbox.len() == 1
+        let .MoveDownloads { moves, to } = g.s.outbox[0] else { assert false; return }
+        let (done, failed) = move_downloads(moves, to)
+        assert done.len() == 1 && failed == 1
+        g.s.moved(done, failed, to)
+        let key = jf.DownloadKey { server_id: "srv", item_id: "f1" }
+        assert g.s.downloads.local_path(g.s.paths, key) == Option<str>.Some("$root/there/f1.mkv")
+        assert jstore.is_file("$root/there/f1.en.srt") && !jstore.is_file("$root/media/f1.mkv")
+        assert g.s.moving is .None && g.s.settings.download_dir is .Some(_)
+        // One that can't be made, being in a file, changes nothing.
+        g.s.set_download_dir(.Some("$root/there/f1.mkv/no"))
+        assert g.s.settings.download_dir == Option<str>.Some("$root/there")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a locked keyring is asked again, an empty one means signing in" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let x = account("srv")
+        g.s.outbox.clear()
+        g.s.wait_for_token(x)
+        assert g.s.outbox.len() == 1 && g.s.outbox[0] is .Token(_)
+        g.say(Done.Token { session: x.clone(), got: .Err(jsystem.SecretError.Denied) })
+        assert g.s.link == Link.Offline && g.s.session is .Some(_)
+        g.s.saves.clear()
+        g.s.on(Msg.Retry)
+        assert g.s.saves.len() == 1 && g.s.saves[0] is .Active(_)
+        g.say(Done.Token { session: x.clone(), got: .Ok(.Some("tok")) })
+        assert g.s.unlocked is .Some(_)
+        g.say(Done.Token { session: x.clone(), got: .Ok(.None) })
+        assert g.s.session is .None && g.s.sign_in is .Address { error: .Some(_), .. }
+    }
+}
+
+test "a token goes in the database only where there's no secret store" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.saves.clear()
+        g.say(Done.TokenKept { session: account("srv"), token: "tok", error: .Some(jsystem.SecretError.TimedOut) })
+        assert g.s.saves.is_empty() && g.s.toast is .Some(_)
+        g.say(Done.TokenKept { session: account("srv"), token: "tok", error: .Some(jsystem.SecretError.Unsupported) })
+        assert g.s.saves.len() == 1 && g.s.saves[0] is .Session(_)
+    }
+}
+
+test "what's pressed before the player's formats are known waits for them, and nothing else does" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.formats_due = true
+        g.s.outbox.clear()
+        let .Ready(list) = g.s.resume else { assert false; return }
+        let at = list[0]
+        g.s.on(Msg.Play { at, from: .None })
+        g.s.turn_player()
+        assert g.s.play is .Some(_) && g.s.outbox.is_empty()
+        g.say(Done.Formats(jf.Formats { hls: true }))
+        g.s.turn_player()
+        assert g.s.play is .None && !g.s.outbox.is_empty() && g.s.formats.hls
+    }
+}
+
+test "quitting keeps where a download got to, and hands on only what mustn't be lost" {
+    provide { std.sys.Host, jplayer.Native } {
+        let root = "/tmp/jellocal-leave-${jstore.now_secs()}"
+        let paths = jstore.Paths { root: root.clone() }
+        let store = jstore.Store.open(paths) catch { _ => { assert false; return } }
+        assert (try { std.sys.Fs.make_dir_all("$root/media")?; std.sys.write_text("$root/media/f1.mkv", "film")? }).is_ok()
+        let g = Rig.new()
+        g.s.paths = paths.clone()
+        assert (try { store.save_session(account("srv"))? }).is_ok()
+        g.s.put_record(saved_film(1, 42.0))
+        g.s.outbox.clear()
+        let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded<Ask>()
+        let answers: std.sync.Channel<Answer> = std.sync.Channel.unbounded<Answer>()
+        let account_ = g.s.account.clone()
+        for job in [Job.Libraries, Job.Turnover { stop: .Some(Stop { id: "f1", choice: jnet.StreamChoice {}, position: 42.0, watched_all: false }), start: .None }] {
+            let _ = asks.try_send(Ask { account: account_.clone(), generation: 0, job: job.clone() })
+        }
+        let _ = answers.try_send(Answer { generation: g.s.generation, done: Done.Stopped })
+        leave(mut g.s, mut store, asks, answers)
+        assert asks.len() == 1
+        let kept = store.downloads(paths) ?? jstore.DownloadIndex {}
+        assert kept.items.len() == 1 && kept.items[0].position == 42.0
+        store.close()
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move answers)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

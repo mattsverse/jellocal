@@ -1,0 +1,85 @@
+/// The icons, drawn here on a 16-point grid with the shapes of ../../src/icons.rs: Blood UI has the
+/// system's symbols on a Mac and none on Linux.
+namespace jellocal
+
+@derive(Copy, Eq)
+pub enum Icon { Back, On, Close, Play, Pause, Previous, Next, Volume, Muted, Chapters, FullScreen, LeaveFullScreen, Options }
+
+/// A borderless button with an icon on it.
+pub fn icon_button(s: App, mut v: ui.View<Msg>, key: str, label: str, what: Icon, dark: bool, move act: Msg) {
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let face = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(t.text.with_alpha(0.10)), pressed_bg: .Some(t.text.with_alpha(0.18)), radius: 6.0, pad: ui.Insets.zero() })
+    let inside = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+    v.stack(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, face, move act)
+        v.col("overlay", ui.Box { h: .Fill, style: inside }) { mut v =>
+            v.canvas("icon", ui.Size { w: 16.0, h: 16.0 }) { mut c, _t => paint(mut c, what, t.text) }
+        }
+        v.decorative()
+        ring(s, v.scope_id().child("action"), 6.0, mut v)
+    }
+}
+
+priv fn at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// Strokes through `points`, one to the next.
+priv fn path(mut c: ui.canvas.Ctx, points: [(f32, f32)], width: f32, ink: ui.Color) {
+    for i in 1..points.len() { c.line(at(points[i - 1].0, points[i - 1].1), at(points[i].0, points[i].1), ui.canvas.StrokeStyle { width, ink }) }
+}
+
+/// A filled convex shape.
+priv fn fill(mut c: ui.canvas.Ctx, points: [(f32, f32)], ink: ui.Color) {
+    for i in 2..points.len() { c.tri_solid(at(points[0].0, points[0].1), at(points[i - 1].0, points[i - 1].1), at(points[i].0, points[i].1), ink, 0) }
+}
+
+priv fn paint(mut c: ui.canvas.Ctx, what: Icon, ink: ui.Color) {
+    match what {
+        .Back => path(mut c, [(10.0, 3.0), (5.0, 8.0), (10.0, 13.0)], 1.6, ink)
+        .On => path(mut c, [(6.0, 3.0), (11.0, 8.0), (6.0, 13.0)], 1.6, ink)
+        .Close => { path(mut c, [(3.5, 3.5), (12.5, 12.5)], 1.6, ink); path(mut c, [(12.5, 3.5), (3.5, 12.5)], 1.6, ink) }
+        .Play => fill(mut c, [(5.0, 2.7), (13.8, 8.0), (5.0, 13.3)], ink)
+        .Pause => {
+            fill(mut c, [(3.5, 2.5), (6.5, 2.5), (6.5, 13.5), (3.5, 13.5)], ink)
+            fill(mut c, [(9.5, 2.5), (12.5, 2.5), (12.5, 13.5), (9.5, 13.5)], ink)
+        }
+        .Previous => { fill(mut c, [(2.5, 3.0), (4.1, 3.0), (4.1, 13.0), (2.5, 13.0)], ink); fill(mut c, [(13.5, 3.0), (13.5, 13.0), (5.4, 8.0)], ink) }
+        .Next => { fill(mut c, [(11.9, 3.0), (13.5, 3.0), (13.5, 13.0), (11.9, 13.0)], ink); fill(mut c, [(2.5, 3.0), (10.6, 8.0), (2.5, 13.0)], ink) }
+        .Volume => {
+            speaker(mut c, ink)
+            let s = ui.canvas.StrokeStyle { width: 1.2, ink }
+            c.arc(at(8.0, 8.0), 3.5, -0.8, 0.8, s)
+            c.arc(at(8.0, 8.0), 6.3, -0.8, 0.8, s)
+        }
+        .Muted => { speaker(mut c, ink); path(mut c, [(10.5, 6.0), (14.0, 10.0)], 1.2, ink); path(mut c, [(14.0, 6.0), (10.5, 10.0)], 1.2, ink) }
+        .Chapters => for y in [4.0f32, 8.0f32, 12.0f32] {
+            path(mut c, [(6.0, y), (13.5, y)], 1.3, ink)
+            fill(mut c, [(2.1, y - 0.9), (3.9, y - 0.9), (3.9, y + 0.9), (2.1, y + 0.9)], ink)
+        }
+        .FullScreen => {
+            path(mut c, [(2.5, 6.0), (2.5, 2.5), (6.0, 2.5)], 1.3, ink)
+            path(mut c, [(10.0, 2.5), (13.5, 2.5), (13.5, 6.0)], 1.3, ink)
+            path(mut c, [(13.5, 10.0), (13.5, 13.5), (10.0, 13.5)], 1.3, ink)
+            path(mut c, [(6.0, 13.5), (2.5, 13.5), (2.5, 10.0)], 1.3, ink)
+        }
+        .LeaveFullScreen => {
+            path(mut c, [(2.5, 6.0), (6.0, 6.0), (6.0, 2.5)], 1.3, ink)
+            path(mut c, [(10.0, 2.5), (10.0, 6.0), (13.5, 6.0)], 1.3, ink)
+            path(mut c, [(13.5, 10.0), (10.0, 10.0), (10.0, 13.5)], 1.3, ink)
+            path(mut c, [(6.0, 13.5), (6.0, 10.0), (2.5, 10.0)], 1.3, ink)
+        }
+        .Options => {
+            // A gear: a ring, its hub, and eight teeth.
+            let s = ui.canvas.StrokeStyle { width: 1.2, ink }
+            c.arc(at(8.0, 8.0), 4.6, 0.0, 6.2831855, s)
+            c.arc(at(8.0, 8.0), 1.9, 0.0, 6.2831855, s)
+            for tooth in TEETH { path(mut c, [(8.0 + tooth.0 * 4.6, 8.0 + tooth.1 * 4.6), (8.0 + tooth.0 * 6.6, 8.0 + tooth.1 * 6.6)], 2.0, ink) }
+        }
+    }
+}
+
+const TEETH: [(f32, f32); 8] = [(1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071), (-1.0, 0.0), (-0.7071, -0.7071), (0.0, -1.0), (0.7071, -0.7071)]
+
+priv fn speaker(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    fill(mut c, [(2.5, 6.0), (5.0, 6.0), (5.0, 10.0), (2.5, 10.0)], ink)
+    fill(mut c, [(5.0, 6.0), (8.5, 3.0), (8.5, 13.0), (5.0, 10.0)], ink)
+}

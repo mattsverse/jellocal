@@ -1,0 +1,103 @@
+namespace jf
+
+priv fn chapter_info(start: f64, name: Option<str>) -> ChapterInfo {
+    ChapterInfo { start_position_ticks: (start * TICKS_PER_SECOND).to_i64(), name: name.clone() }
+}
+
+priv fn segment_of(kind: str, start: f64, end: f64) -> Segment {
+    Segment { kind: kind.clone(), start_ticks: (start * TICKS_PER_SECOND).to_i64(), end_ticks: (end * TICKS_PER_SECOND).to_i64() }
+}
+
+/// Unnamed chapters at 0, 60 and 120 seconds.
+priv fn three_chapters() -> Vec<Chapter> {
+    let info: Vec<ChapterInfo> = [chapter_info(0.0, .None), chapter_info(60.0, .None), chapter_info(120.0, .None)]
+    chapters(info, .None)
+}
+
+test "chapters are sorted, named and kept within the runtime" {
+    let info: Vec<ChapterInfo> = [
+        chapter_info(600.0, .Some("Middle")),
+        chapter_info(0.0, .None),
+        chapter_info(1200.0, .Some("  ")),
+        chapter_info(5000.0, .Some("After the end")),
+    ]
+    let titles: Vec<str> = [c.title.clone() for c in chapters(info, .Some(3600.0))]
+    let want: Vec<str> = ["Chapter 2", "Middle", "Chapter 3"]
+    assert titles == want
+    // No runtime: all kept.
+    assert chapters(info, .None).len() == 4
+}
+
+test "the current chapter is the last one started" {
+    let list = three_chapters()
+    assert current_chapter(list, 0.0) == Option<u64>.Some(0)
+    assert current_chapter(list, 59.9) == Option<u64>.Some(0)
+    assert current_chapter(list, 60.0) == Option<u64>.Some(1)
+    assert current_chapter(list, 500.0) == Option<u64>.Some(2)
+    let late: Vec<ChapterInfo> = [chapter_info(30.0, .None)]
+    assert current_chapter(chapters(late, .None), 10.0) is .None
+}
+
+test "previous restarts the chapter, then goes back one" {
+    let list = three_chapters()
+    assert previous_chapter_start(list, 100.0) == Option<f64>.Some(60.0)
+    // Just started: the one before.
+    assert previous_chapter_start(list, 61.0) == Option<f64>.Some(0.0)
+    assert previous_chapter_start(list, 1.0) == Option<f64>.Some(0.0)
+    assert previous_chapter_start([], 50.0) is .None
+}
+
+test "next goes to the following chapter" {
+    let list = three_chapters()
+    assert next_chapter_start(list, 0.0) == Option<f64>.Some(60.0)
+    // A hair before a start counts as at it.
+    assert next_chapter_start(list, 59.8) == Option<f64>.Some(120.0)
+    assert next_chapter_start(list, 130.0) is .None
+}
+
+test "the segment playback is in gets a button" {
+    let s: Vec<Segment> = [segment_of("Unknown", 0.0, 1000.0), segment_of("Intro", 10.0, 90.0), segment_of("Outro", 1300.0, 1400.0)]
+    let settings = SkipSettings {}
+    assert skip_button(s, settings, 5.0) is .None
+    assert skip_button(s, settings, 10.0) == Option<u64>.Some(1)
+    assert skip_button(s, settings, 88.5) == Option<u64>.Some(1)
+    // Too little left to skip.
+    assert skip_button(s, settings, 89.5) is .None
+    assert skip_button(s, settings, 1350.0) == Option<u64>.Some(2)
+}
+
+test "an overlapping segment does not hide another kind" {
+    // A recap that's played, with the intro inside it.
+    let s: Vec<Segment> = [segment_of("Recap", 0.0, 120.0), segment_of("Intro", 30.0, 90.0)]
+    let settings = SkipSettings { recap: .Nothing }
+    assert skip_button(s, settings, 40.0) == Option<u64>.Some(1)
+    settings.intro = .Skip
+    assert auto_skip(s, settings, 40.0, []) == Option<AutoSkip>.Some(AutoSkip { index: 1, to: 90.0 })
+    settings.recap = .Skip
+    // The recap skipped already, the intro inside it still is.
+    assert auto_skip(s, settings, 40.0, [0]) == Option<AutoSkip>.Some(AutoSkip { index: 1, to: 90.0 })
+}
+
+test "each kind of segment follows its setting" {
+    let s: Vec<Segment> = [segment_of("Intro", 10.0, 90.0), segment_of("Recap", 100.0, 160.0), segment_of("Outro", 1300.0, 1400.0)]
+    let settings = SkipSettings { recap: .Skip, outro: .Nothing }
+    assert skip_button(s, settings, 20.0) == Option<u64>.Some(0) && auto_skip(s, settings, 20.0, []) is .None
+    assert skip_button(s, settings, 120.0) is .None
+    assert auto_skip(s, settings, 120.0, []) == Option<AutoSkip>.Some(AutoSkip { index: 1, to: 160.0 })
+    // Skipped once already: going back plays it.
+    assert auto_skip(s, settings, 120.0, [1]) is .None
+    assert skip_button(s, settings, 1350.0) is .None && auto_skip(s, settings, 1350.0, []) is .None
+}
+
+test "skip settings round trip and default to the button" {
+    let settings = SkipSettings {}
+    assert settings.action(.Intro) == SegmentAction.ShowButton
+    settings.choose(.Outro, .Skip)
+    settings.choose(.Unknown, .Skip)
+    assert settings.action(.Outro) == SegmentAction.Skip && settings.action(.Unknown) == SegmentAction.Nothing
+    let json = std.json.encode(settings)
+    assert json.contains("\"outro\":\"skip\"")
+    assert std.json.decode<SkipSettings>(json)? == settings
+    let partial = std.json.decode<SkipSettings>("{\"recap\":\"nothing\"}")?
+    assert partial.recap == SegmentAction.Nothing && partial.intro == SegmentAction.ShowButton
+}

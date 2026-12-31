@@ -1,0 +1,175 @@
+namespace jf
+
+const NOW_MS: i64 = 1_700_000_000_000
+
+priv fn heat() -> Item {
+    Item {
+        id: "m", name: "Heat", kind: "Movie", production_year: .Some(1995), run_time_ticks: .Some(102_000_000_000)
+        community_rating: .Some(8.27), critic_rating: .Some(88.0), official_rating: .Some("R")
+        genres: ["Action", "Crime"], studios: [Named { name: "Warner Bros.", id: "s1" }]
+        people: [
+            Person { id: "p1", name: "Al Pacino", role: .Some("Vincent Hanna"), kind: "Actor", primary_image_tag: .Some("t") },
+            Person { id: "p2", name: "Michael Mann", kind: "Director" },
+            Person { id: "p3", name: "Michael Mann", kind: "Writer" },
+        ]
+        media_sources: [Source {
+            id: "ms", container: .Some("mkv,webm"), size: .Some(4_509_715_660)
+            media_streams: [
+                Stream { index: 0, kind: "Video", codec: .Some("hevc"), width: .Some(1920), height: .Some(800), video_range_type: .Some("HDR10") },
+                Stream { index: 1, kind: "Audio", codec: .Some("eac3"), language: .Some("eng"), channels: .Some(6), is_default: true },
+                Stream { index: 2, kind: "Audio", codec: .Some("aac"), language: .Some("fre"), channels: .Some(2) },
+                Stream { index: 3, kind: "Subtitle", codec: .Some("srt"), language: .Some("eng") },
+            ]
+        }]
+    }
+}
+
+priv fn left_at(ticks: i64, played_date: Option<str>) -> Option<UserData> {
+    .Some(UserData { playback_position_ticks: ticks, last_played_date: played_date.clone() })
+}
+
+priv fn progress_label(item: Item, record: Option<view DownloadRecord>) -> str {
+    if progress(item, record) is .Some(p) { p.label.clone() } else { "" }
+}
+
+test "durations read as hours and minutes" {
+    assert format_duration(10_200.0) == "2h 50m" && format_duration(3_600.0) == "1h"
+    assert format_duration(2_700.0) == "45m"
+    // Never zero.
+    assert format_duration(5.0) == "1m"
+    // A track keeps its clock time.
+    assert Item { kind: "Audio", run_time_ticks: .Some(2_210_000_000) }.runtime_label() == Option<str>.Some("3:41")
+}
+
+test "the facts line has years, runtime, end and ratings" {
+    let item = heat()
+    // 22:13:20 UTC and 2h 50m, an hour ahead of UTC.
+    let want: Vec<str> = ["1995", "2h 50m", "Ends at 02:03", "★ 8.3", "88% critics"]
+    assert facts_line(item, .None, NOW_MS, 3600) == want
+    item.critic_rating = .Some(0.0)
+    item.community_rating = .Some(0.0)
+    let panned: Vec<str> = ["1995", "2h 50m", "Ends at 01:03", "0% critics"]
+    assert facts_line(item, .None, NOW_MS, 0) == panned
+}
+
+test "the end counts from where it was left" {
+    let item = heat()
+    item.user_data = left_at(100_000_000_000, .None)
+    assert end_time(item, .None, NOW_MS) == Option<i64>.Some(NOW_MS + 200_000)
+    assert ends_at(item, .None, NOW_MS, 0) == Option<str>.Some("Ends at 22:16")
+    // Music has no end time.
+    item.kind = "Audio"
+    assert ends_at(item, .None, NOW_MS, 0) is .None
+}
+
+test "clocks are 24-hour, either side of UTC" {
+    assert format_clock(0, 3600 * 9 + 60 * 5) == "09:05"
+    assert format_clock(0, -3600) == "23:00"
+}
+
+test "credits name genres, crew and studios" {
+    let item = heat()
+    let want: Vec<Fact> = [
+        Fact { heading: "Genres", value: "Action, Crime" },
+        Fact { heading: "Director", value: "Michael Mann" },
+        Fact { heading: "Writer", value: "Michael Mann" },
+        Fact { heading: "Studio", value: "Warner Bros." },
+    ]
+    assert credits(item) == want
+    item.studios.push(Named { name: "Forward Pass" })
+    assert credits(item)[3].heading == "Studios"
+}
+
+test "file info describes the source that plays" {
+    // Subtitles aren't listed.
+    let want: Vec<Fact> = [
+        Fact { heading: "File", value: "MKV · 4.2 GB" },
+        Fact { heading: "Video", value: "1080p · HEVC · HDR10 · 1920×800" },
+        Fact { heading: "Audio tracks", value: "English · E-AC3 5.1" },
+        Fact { heading: "", value: "French · AAC Stereo" },
+    ]
+    assert file_info(heat(), .None) == want
+    assert file_info(Item { kind: "Movie" }, .None).is_empty()
+}
+
+test "file info describes a download as it was kept" {
+    let item = heat()
+    let kept = item.media_sources[0].without_subtitles()
+    kept.media_streams.retain { s => s.kind != "Video" && s.index != 2 }
+    let record = DownloadRecord { item: Item { media_sources: [kept], ..item.clone() }, file: "srv_m.mp4", size: 1_073_741_824, quality: .Hd1080 }
+    // One track, and no re-encoded video.
+    let want: Vec<Fact> = [
+        Fact { heading: "File", value: "MP4 · 1.0 GB" },
+        Fact { heading: "Quality", value: "Converted to 1080p · 10 Mbps" },
+        Fact { heading: "Audio", value: "English · E-AC3 5.1" },
+    ]
+    assert file_info(item, .Some(record)) == want
+    // A song isn't converted to a video quality.
+    item.kind = "Audio"
+    assert !file_info(item, .Some(record)).any({ f => f.heading == "Quality" })
+}
+
+test "progress says what's left or watched" {
+    let item = heat()
+    assert progress(item, .None) is .None
+    item.user_data = left_at(60_000_000_000, .None)
+    assert progress(item, .None) is .Some(p) && p.label == "1h 10m left" && ((p.fraction ?? 0.0) - 100.0 / 170.0).abs() < 0.001
+    item.run_time_ticks = .None
+    assert progress_label(item, .None) == "Stopped at 1:40:00"
+    item.user_data = .Some(UserData { played: true })
+    assert progress_label(item, .None) == "Watched"
+    item.kind = "Audio"
+    assert progress_label(item, .None) == "Played"
+    let series = Item { kind: "Series", user_data: .Some(UserData { unplayed_item_count: .Some(3) }) }
+    assert progress_label(series, .None) == "3 unwatched"
+    series.kind = "MusicAlbum"
+    assert progress(series, .None) is .None
+}
+
+priv fn started_record(id: str, kind: str, position: f64, played: bool, at: u64) -> DownloadRecord {
+    DownloadRecord { item: Item { id: id.clone(), kind: kind.clone(), ..heat() }, position, played, position_at: at }
+}
+
+test "offline continue watching is the downloads left partway" {
+    let records: Vec<DownloadRecord> = [
+        started_record("old", "Movie", 60.0, false, 100),
+        started_record("new", "Episode", 30.0, false, 300),
+        started_record("unstarted", "Movie", 0.0, false, 400),
+        started_record("finished", "Movie", 0.0, true, 500),
+        started_record("song", "Audio", 20.0, false, 600),
+        started_record("middle", "Movie", 10.0, false, 200),
+    ]
+    // Started, not music, the latest first.
+    let ids: Vec<str> = [r.item.id.clone() for r in in_progress(records, 10)]
+    let want: Vec<str> = ["new", "middle", "old"]
+    assert ids == want
+    assert in_progress(records, 2).len() == 2
+}
+
+test "a download resumes where playing it would" {
+    let item = heat()
+    item.user_data = left_at(600_000_000, .None)
+    let record = DownloadRecord { item: item.clone() }
+    // Not started here yet: from the server's position.
+    assert resume_position(item, .Some(record)) == Option<f64>.Some(60.0)
+    record.position = 90.0
+    assert resume_position(item, .Some(record)) == Option<f64>.Some(90.0)
+    // One finished here starts over, though the server hasn't heard yet.
+    record.position = 0.0
+    record.played = true
+    assert resume_position(item, .Some(record)) is .None
+    assert progress_label(item, .Some(record)) == "Watched"
+    // Watched part of it again on another device since it finished here: that's newer.
+    record.position_at = 1_796_234_400
+    item.user_data = left_at(600_000_000, .Some("2026-12-02T18:05:00Z"))
+    assert resume_position(item, .Some(record)) == Option<f64>.Some(60.0)
+    // Finishing it here was later.
+    item.user_data = left_at(600_000_000, .Some("2026-12-02T17:55:00Z"))
+    assert resume_position(item, .Some(record)) is .None
+}
+
+test "resolutions follow the wider side" {
+    assert resolution_name(3840, 1600) == "4K" && resolution_name(1920, 800) == "1080p"
+    assert resolution_name(1280, 534) == "720p" && resolution_name(720, 480) == "SD"
+    assert range_name("DOVIWithHDR10") == "Dolby Vision" && video_codec_name("h264") == "H.264"
+}

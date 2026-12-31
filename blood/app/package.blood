@@ -1,0 +1,26 @@
+/// The app itself: window, views, state, server client.
+Package {
+    name: "jellocal"
+    version: "0.8.0"
+    entry: "jellocal.main"
+    deps: [
+        Dep { name: "jf", source: .Path { path: "../jf" } },
+        Dep { name: "jstore", source: .Path { path: "../jstore" }, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "jnet", source: .Path { path: "../jnet" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "jplayer", source: .Path { path: "../jplayer" }, allow_ffi: true },
+        Dep { name: "jsystem", source: .Path { path: "../jsystem" }, caps: [], allow_ffi: true },
+        Dep { name: "jupdate", source: .Path { path: "../jupdate" } },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "image", source: .Blood },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["jw_*"]
+        common: Link { c_sources: ["native/wake.c"], c_flags: ["-std=c17"] }
+        macos: Link { c_sources: ["native/app_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+        // No console window beside the app's.
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    } }
+}

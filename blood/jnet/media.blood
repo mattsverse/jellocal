@@ -1,0 +1,236 @@
+/// Playing and downloading: what the server says of an item's files, the addresses to stream and
+/// download them from, their subtitles and fonts, and the reports of how playing goes.
+namespace jnet
+
+/// The audio bitrate an original-quality conversion is re-encoded at when its audio can't be copied
+/// (Opus or DTS into MP4, say).
+const ORIGINAL_AUDIO_BITRATE: u32 = 320_000
+const MAX_FONT: u64 = 33_554_432
+
+/// The audio and subtitle tracks to ask a source for, by stream index; `.None` leaves the server's
+/// choice. A subtitle index of -1 asks for none.
+@derive(Copy, Eq)
+pub struct Tracks { pub audio: Option<i32> = .None, pub subtitle: Option<i32> = .None }
+
+/// How an item is being played, kept for progress reports.
+@derive(Eq)
+pub struct StreamChoice {
+    pub url: str = ""
+    pub media_source_id: str = ""
+    pub play_session_id: str = ""
+    /// `DirectPlay` or `Transcode`; a downloaded file is `DirectPlay` with no server session.
+    pub method: str = ""
+    /// The audio track's stream index, when one was chosen.
+    pub audio: Option<i32> = .None
+}
+
+/// Where an offline copy is downloaded from, the extension to save it as, and its size when the
+/// library knows it: `.None` for a conversion.
+@derive(Eq)
+pub struct DownloadSource { pub url: str = "", pub ext: str = "", pub size: Option<u64> = .None }
+
+/// Asks the server how to play `id` at `quality`, with its own choice of audio and subtitle tracks:
+/// direct play when the source is under its bitrate and this player opens it, else a transcode
+/// within it. `profile` is the player's `DeviceProfile` as JSON (`jf.Formats.device_profile`).
+pub fn playback_info(a: Account, id: str, quality: jf.Quality, profile: str) -> jf.PlaybackInfo needs { http.Client } fails { ApiError } {
+    ask_playback(a, id, quality, profile, "", true)?
+}
+
+/// [`playback_info`] for the source `source_id` (from an earlier answer) with the chosen tracks
+/// instead of the server's. A bitmap subtitle track is burned in, which makes it a transcode.
+pub fn playback_info_with_tracks(a: Account, id: str, quality: jf.Quality, profile: str, source_id: str, tracks: Tracks) -> jf.PlaybackInfo needs { http.Client } fails { ApiError } {
+    ask_playback(a, id, quality, profile, picks(source_id, tracks), true)?
+}
+
+/// Reopens a direct stream that can't seek. Only HLS is accepted: a progressive conversion would
+/// refuse the same seek.
+pub fn stream_for_seek(a: Account, item: jf.Item, quality: jf.Quality, profile: str, source_id: str, tracks: Tracks) -> StreamChoice needs { http.Client } fails { ApiError } {
+    let info = ask_playback(a, item.id, quality, profile, picks(source_id, tracks), false)?
+    // The formats only name a direct stream's file, and a direct stream is refused here.
+    let choice = stream_url(a, item, info, quality, tracks.audio, jf.Formats {})?
+    if choice.method != "Transcode" || !is_hls(choice.url) { fail ApiError.Other("The server couldn't provide a seekable stream.") }
+    choice
+}
+
+/// Whether `url` is an HLS playlist.
+pub fn is_hls(url: str) -> bool {
+    let end = (try url.find("?")).ok() ?? url.len()
+    end >= 5 && url.get_view(end - 5, end) is .Some(ext) && ext.eq_ignore_ascii_case(".m3u8")
+}
+
+/// The query naming the tracks: the server reads them from there, not the body, and only along with
+/// the source they're in.
+priv fn picks(source_id: str, tracks: Tracks) -> str {
+    let q = "&mediaSourceId=${enc(source_id)}"
+    if tracks.audio is .Some(i) { q.push("&audioStreamIndex=$i") }
+    if tracks.subtitle is .Some(i) { q.push("&subtitleStreamIndex=$i") }
+    q
+}
+
+priv fn ask_playback(a: Account, id: str, quality: jf.Quality, profile: str, picks: str, direct: bool) -> jf.PlaybackInfo needs { http.Client } fails { ApiError } {
+    let user = user_of(a)?
+    let limits = "\"MaxStreamingBitrate\":${quality.max_bitrate()},\"EnableDirectPlay\":$direct,\"EnableDirectStream\":$direct"
+    // On a seek retry, no copying: keyframes have to be at the advertised segment boundaries, and a
+    // long GOP copied can put the picture seconds ahead of the HLS clock.
+    let how = "\"AllowVideoStreamCopy\":$direct,\"EnableTranscoding\":true,\"AutoOpenLiveStream\":true"
+    let body = "{\"UserId\":${std.json.encode(a.user)},\"DeviceProfile\":$profile,$limits,$how}"
+    post_for<jf.PlaybackInfo>(a, "/Items/${enc(id)}/PlaybackInfo?userId=$user$picks", body)?
+}
+
+/// The token for an address: those go to the player, which can't always send our headers (HLS
+/// segment requests in particular), so it rides in the query as Jellyfin's own clients have it.
+priv fn token_query(a: Account) -> str {
+    let token = enc(a.token)
+    "api_key=$token&ApiKey=$token"
+}
+
+/// `path` with `query` after whatever query it has.
+priv fn with_query(path: str, query: str) -> str {
+    let sep = if path.contains("?") { "&" } else { "?" }
+    "$path$sep$query"
+}
+
+/// The address to stream `item` from, using the source the server chose. `audio` is the track `info`
+/// was asked for, kept for progress reports; `formats` is what the player opens.
+pub fn stream_url(a: Account, item: jf.Item, info: jf.PlaybackInfo, quality: jf.Quality, audio: Option<i32>, formats: jf.Formats) -> StreamChoice fails { ApiError } {
+    let .Some(source) = info.media_sources.get_view(0) else { fail ApiError.Other("The server offered no playable source") }
+    let session = info.play_session_id.clone() ?? ""
+    if source.supports_direct_play || source.supports_direct_stream {
+        let container = source.container.clone() ?? "mp4"
+        let ext = formats.preferred_ext(container) ?? container.split(",")[0].clone()
+        let kind = if item.is_audio() { "Audio" } else { "Videos" }
+        let query = "static=true&mediaSourceId=${enc(source.id)}&deviceId=${enc(a.device_id)}&playSessionId=${enc(session)}"
+        let url = "${a.base}/$kind/${enc(item.id)}/stream.$ext?$query&${token_query(a)}"
+        return StreamChoice { url, media_source_id: source.id.clone(), play_session_id: session, method: "DirectPlay", audio }
+    }
+    let .Some(transcode) = source.transcoding_url else { fail ApiError.Other("This item can't be played on this device") }
+    let path = transcode.clone()
+    // The server sets the bitrate from MaxStreamingBitrate; the size cap rides along (the width is
+    // what Jellyfin sizes by, see jf's quality.blood).
+    if quality.cap() is .Some(cap) && quality.max_width() is .Some(width) {
+        if !path.ascii_lower_str().contains("maxwidth=") { path = with_query(path, "MaxWidth=$width&MaxHeight=${cap.height}") }
+    }
+    // The server's address usually carries the token already; a repeated `ApiKey` is refused.
+    let lower = path.ascii_lower_str()
+    if !lower.contains("apikey=") && !lower.contains("api_key=") { path = with_query(path, token_query(a)) }
+    StreamChoice { url: "${a.base}$path", media_source_id: source.id.clone(), play_session_id: session, method: "Transcode", audio }
+}
+
+/// Where an offline copy of `item` is downloaded from. A source this player opens is downloaded as
+/// the original file (every audio track with it) when `audio` is its default track or unset;
+/// anything else is converted by the server into a container this player opens, keeping only the
+/// audio track at stream index `audio`.
+pub fn download_url(a: Account, item: jf.Item, info: jf.PlaybackInfo, quality: jf.Quality, audio: Option<i32>, formats: jf.Formats) -> DownloadSource needs { std.sys.Random } fails { ApiError } {
+    let .Some(source) = info.media_sources.get_view(0) else { fail ApiError.Other("The server offered no source to download") }
+    let default_audio = audio is .None || audio == source.file_default_audio()
+    let keep_original = (quality == jf.Quality.Original && default_audio) || item.is_audio()
+    if keep_original && source.supports_direct_play && formats.preferred_ext(source.container.clone() ?? "") is .Some(ext) {
+        return DownloadSource { url: "${a.base}/Items/${enc(item.id)}/Download?${token_query(a)}", ext: ext.clone(), size: source.size }
+    }
+    let unplayable = "This can't be downloaded: it would need converting into a format this device plays, and it plays none the server makes"
+    if item.is_audio() {
+        let .Some(music) = formats.music_conversion() else { fail ApiError.Other(unplayable) }
+        let query = "static=false&mediaSourceId=${enc(source.id)}&audioCodec=${music.audio}&audioBitRate=320000&deviceId=${enc(a.device_id)}"
+        return DownloadSource { url: "${a.base}/Audio/${enc(item.id)}/stream.${music.container}?$query&${token_query(a)}", ext: music.container.clone() }
+    }
+    let .Some(to) = formats.conversion() else { fail ApiError.Other(unplayable) }
+    let session = std.Uuid.v4() catch { _ => fail ApiError.Other("The system gave no random numbers") }
+    let q = "static=false&container=${to.container}&mediaSourceId=${enc(source.id)}&audioCodec=${to.audio}"
+    q.push("&deviceId=${enc(a.device_id)}&playSessionId=${session.text().replace("-", "")}")
+    if audio is .Some(index) { q.push("&audioStreamIndex=$index") }
+    if quality.cap() is .Some(cap) && quality.max_width() is .Some(width) && quality.video_bitrate() is .Some(video) {
+        // A smaller copy: re-encoded within the cap, to H.264 where it's played.
+        q.push("&videoCodec=${to.video[0]}&videoBitRate=$video&audioBitRate=${jf.AUDIO_BITRATE}")
+        q.push("&maxAudioChannels=2&maxWidth=$width&maxHeight=${cap.height}")
+    } else {
+        // The original in a container this player opens: video in a codec it plays is copied as it is
+        // (a remux), and anything that must be re-encoded gets the original's budget. Without a
+        // bitrate, Jellyfin re-encodes at a tiny default (an HEVC film came out 416×234), so one is
+        // always sent.
+        q.push("&videoCodec=${enc(std.text.join(to.video, ","))}&videoBitRate=${jf.ORIGINAL_BITRATE}&audioBitRate=${ORIGINAL_AUDIO_BITRATE}")
+        q.push("&AllowVideoStreamCopy=true&AllowAudioStreamCopy=true")
+        // `{codec}-{option}` limits what may be copied of a codec. Only a range this player shows, as
+        // the profile says for direct play: otherwise it's re-encoded, which tone-maps HDR on a
+        // server set up to.
+        let ranges = enc(jf.PLAYABLE_RANGES.replace("|", ","))
+        for codec in to.video { q.push("&$codec-rangetype=$ranges") }
+        // Nor anything deeper than this player's decoders of the codec take.
+        for codec in formats.eight_bit_only {
+            if to.video.contains(codec) { q.push("&$codec-videobitdepth=8") }
+        }
+    }
+    DownloadSource { url: "${a.base}/Videos/${enc(item.id)}/stream.${to.container}?$q&${token_query(a)}", ext: to.container.clone() }
+}
+
+/// `track`'s text, and the format it came in. Styled scripts keep their positioning, styles and
+/// effects for the player to draw; older servers may only offer `WebVTT`.
+pub fn subtitle(a: Account, item: str, source: str, track: jf.SubTrack) -> (jf.SubFormat, str) needs { http.Client } fails { ApiError } {
+    let fallback = jf.SubFormat.Vtt
+    if track.format.is_styled() {
+        // Whatever goes wrong with the script, the converted text may still be there.
+        if (try subtitle_as(a, item, source, track.index, track.format)) is .Ok(script) && has_events(script) { return (track.format, script.clone()) }
+        fallback = jf.SubFormat.ConvertedAss
+    }
+    (fallback, subtitle_as(a, item, source, track.index, fallback)?)
+}
+
+/// Whether `script` is ASS or SSA with lines to show, not an error page or an empty shell.
+priv fn has_events(script: str) -> bool {
+    for line in script.lines() {
+        if line.trim_view().eq_ignore_ascii_case("[Events]") { return true }
+    }
+    false
+}
+
+priv fn subtitle_as(a: Account, item: str, source: str, index: i32, format: jf.SubFormat) -> str needs { http.Client } fails { ApiError } {
+    let path = "/Videos/${enc(item)}/${enc(source)}/Subtitles/$index/Stream.${format.extension()}"
+    let res = send(a, http.ClientRequest.get("${a.base}$path"), MAX_ANSWER)?
+    std.text.from_utf8_lossy(res.body)
+}
+
+/// The font attached to `source` at `index`, for its styled subtitles.
+pub fn subtitle_font(a: Account, item: str, source: str, index: i32) -> Vec<u8> needs { http.Client } fails { ApiError } {
+    let res = send(a, http.ClientRequest.get("${a.base}/Videos/${enc(item)}/${enc(source)}/Attachments/$index"), MAX_FONT)?
+    let http.ClientResponse { body, .. } = move res
+    body
+}
+
+// --- Reports ---------------------------------------------------------------------------------------
+
+pub fn report_start(a: Account, id: str, choice: StreamChoice, position: f64) needs { http.Client } fails { ApiError } {
+    let _ = post_json(a, "/Sessions/Playing", progress_body(id, choice, position, false))?
+}
+
+pub fn report_progress(a: Account, id: str, choice: StreamChoice, position: f64, paused: bool) needs { http.Client } fails { ApiError } {
+    let _ = post_json(a, "/Sessions/Playing/Progress", progress_body(id, choice, position, paused))?
+}
+
+pub fn report_stopped(a: Account, id: str, choice: StreamChoice, position: f64) needs { http.Client } fails { ApiError } {
+    let _ = post_json(a, "/Sessions/Playing/Stopped", progress_body(id, choice, position, false))?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Report {
+    item_id: str
+    media_source_id: str
+    play_session_id: str
+    position_ticks: i64
+    is_paused: bool
+    can_seek: bool
+    play_method: str
+    audio_stream_index: Option<i32>
+}
+
+priv fn progress_body(id: str, choice: StreamChoice, position: f64, paused: bool) -> str {
+    std.json.encode(Report {
+        item_id: id.clone()
+        media_source_id: choice.media_source_id.clone()
+        play_session_id: choice.play_session_id.clone()
+        position_ticks: ticks(position)
+        is_paused: paused
+        can_seek: true
+        play_method: choice.method.clone()
+        audio_stream_index: choice.audio
+    })
+}

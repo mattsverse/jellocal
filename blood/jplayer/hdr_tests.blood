@@ -1,0 +1,187 @@
+/// HDR kept as it was decoded: what the frames say of themselves, however they were decoded. The view
+/// itself needs a window, which tests have none of.
+namespace jplayer
+
+/// BT.2020's red, green and blue, D65, 1000 to 0.005 cd/m2; at most 1000 and on average 400.
+priv const LIGHT: str = "mastering-display-info=(string)34000:16000:13250:34500:7500:3000:15635:16450:10000000:50,content-light-level=(string)1000:400"
+
+/// Whether a player here can keep frames in HDR, for the system to show.
+priv fn keeps() -> bool { !(std.os.target() is .Linux) }
+
+/// Two seconds of 58% grey, in HDR by its caps, and so by its file's.
+priv fn make_hdr(path: str, curve: str, codec: str) -> bool needs { Native, std.sys.Stdio } { make_colour(path, "949494", curve, codec) }
+
+priv fn make_colour(path: str, colour: str, curve: str, codec: str) -> bool needs { Native, std.sys.Stdio } {
+    make("videotestsrc pattern=solid-color foreground-color=0xff$colour num-buffers=48 ! video/x-raw,format=BGRA,width=320,height=240,framerate=24/1 ! videoconvert ! video/x-raw,format=I420_10LE,colorimetry=bt2020 ! capssetter join=true caps=\"video/x-raw,colorimetry=$curve,$LIGHT\" ! $codec ! matroskamux", path)
+}
+
+priv fn near(a: u32, b: u32) -> bool { a + 1 >= b && a <= b + 1 }
+
+test "with full HDR on, frames stay in 10 bits and say what they are" {
+    provide { std.sys.Host, Native } {
+        let mac = std.os.target() is .MacOs
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for curve in ["bt2100-pq", "bt2100-hlg"] {
+            // Decoded in software, and by VideoToolbox.
+            for codec in ["avenc_ffv1", "videoconvert ! video/x-raw,format=P010_10LE ! vtenc_h265 ! video/x-h265,profile=main-10 ! h265parse"] {
+                let hardware = codec.contains("vtenc")
+                if hardware && !mac { continue }
+                let path = dir.join("hdr.mkv")?
+                if !make_hdr(path, curve, codec) { continue }
+                let p = Player.open(.File(path), Open { silent: true, hdr: true })
+                assert within(10, { => p.picture().is_some() })
+                let shown = p.picture() ?? Picture {}
+                assert shown.hdr && shown.ten_bit && shown.kept_hdr == keeps() && shown.in_place == hardware
+                let raw = RawHdrFrame {}
+                assert with_player(p, false, { l => Native.check_hdr_frame(Native.surface(l.at), mut raw) != 0 }) == keeps()
+                if mac {
+                    // 'x420': two planes, 10 bits, video range.
+                    assert raw.format == 0x78343230
+                    assert raw.primaries == 9 && raw.matrix == 9 && raw.transfer == (if curve == "bt2100-pq" { 16 } else { 18 })
+                    // Matroska keeps these as floats, which may round a step off.
+                    assert near(raw.red_x, 34000) && near(raw.green_x, 13250) && near(raw.blue_x, 7500) && near(raw.white_x, 15635)
+                    // GStreamer 1.28's matroskamux writes a fifth of the luminance it's given.
+                    let light = if raw.mastering_max > 5_000_000 { 1 } else { 5 }
+                    assert near(raw.mastering_max * light, 10_000_000) && near(raw.mastering_min * light, 50)
+                    assert raw.max_cll == 1000 && raw.max_fall == 400
+                }
+                if keeps() {
+                    // 0x94 of 0xff, in the 876 steps from 64: not cut to 8 bits and not tone-mapped.
+                    assert raw.y >= 570 && raw.y <= 575 && raw.cb >= 510 && raw.cb <= 514 && raw.cr >= 510 && raw.cr <= 514
+                    // Not for Blood UI, which would take them for BGRA.
+                    let bytes: Vec<u8> = []
+                    assert p.copy_frame(mut bytes) is .None
+                    match move p.hold_frame() {
+                        .Some(held) => { held.release(); assert false }
+                        .None => {}
+                    }
+                }
+                p.close()
+            }
+        }
+    }
+}
+
+test "with full HDR on, SDR is as it was" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("red.mkv")?
+        if !make("videotestsrc pattern=red num-buffers=24 ! video/x-raw,format=I420,width=320,height=240,framerate=24/1 ! matroskamux", path) { return }
+        let p = Player.open(.File(path), Open { silent: true, hdr: true })
+        assert within(10, { => p.picture().is_some() })
+        let bytes: Vec<u8> = []
+        let shown = p.copy_frame(mut bytes) ?? Picture {}
+        assert shown.width == 320 && !shown.hdr && !shown.kept_hdr
+        assert bytes[2] > 248 && bytes[0] < 6
+        p.close()
+    }
+}
+
+/// The option goes with a player that takes over for a seek.
+test "HDR opens and closes twenty times, through seeks too" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("hdr.mkv")?
+        if !make_hdr(path, "bt2100-pq", "avenc_ffv1") { return }
+        for i in 0..20 {
+            let p = Player.open(.File(path.clone()), Open { silent: true, hdr: true })
+            if i % 2 == 0 { assert within(10, { => p.picture().is_some() }) }
+            if i % 4 == 0 {
+                let next = p.reopen_for_seek(.File(path.clone()), 1.0, false)
+                p.close()
+                assert within(10, { => !next.waiting_for_frame() })
+                assert (next.picture() ?? Picture {}).kept_hdr == keeps()
+                next.close()
+            }
+            p.close()
+        }
+    }
+}
+
+test "without a window there's nowhere to show it" {
+    provide { std.sys.Host, Native } {
+        assert !display_is_hdr(0) && !display_is_hdr(12345)
+        let view = HdrView.new()
+        assert !view.show(12345, Player { handle: 0, options: Open {} }, Area { width: 320.0, height: 180.0 })
+        view.place(Area {})
+        view.hide()
+    }
+}
+
+test "a screen is an HDR one when Windows says so and it goes past SDR's white" {
+    assert headroom_of(Display { hdr: 1, max: 1000.0, white: 200.0 }) == 5.0
+    assert headroom_of(Display { hdr: 0, max: 1000.0, white: 200.0 }) == 1.0
+    // SDR's white set brighter than the screen goes, and nothing known.
+    assert headroom_of(Display { hdr: 1, max: 400.0, white: 480.0 }) == 1.0
+    assert headroom_of(Display { hdr: 1 }) == 1.0 && headroom_of(Display { hdr: 1, white: 200.0 }) == 1.0
+}
+
+test "light fits the screen: as it is up to a knee, always rising, the peak on the peak" {
+    for (content, most) in [(1000.0f64 / 203.0f64, 2.0f64), (4000.0f64 / 203.0f64, 5.0f64), (1000.0f64 / 203.0f64, 1.0f64)] {
+        assert (fitted(content, content, most) - most).abs() < 1e-6 && fitted(content * 2.0, content, most) <= most
+        assert (fitted(0.05, content, most) - 0.05).abs() < 0.02
+        let last: f64 = 0.0
+        for i in 0..200 {
+            let y = fitted(i.to_f64() * content / 200.0, content, most)
+            assert y >= last && y <= most
+            last = y
+        }
+    }
+    // A screen as bright as the video changes nothing.
+    assert fitted(4.0, 1000.0 / 203.0, 5.0) == 4.0 && fitted(9.0, 1000.0 / 203.0, 5.0) == 5.0
+    assert (pq_code(light_of(0.6, false).0) - 0.6).abs() < 1e-9
+}
+
+/// What a grey of that code comes out as, in cd/m2.
+priv fn nits_of(c: Curve, code: u64) -> f64 { c.light[code].to_f64() * c.gain[code].to_f64() * 80.0 }
+
+test "SDR's white in the video is as bright as the screen shows SDR's, and the rest follows" {
+    let look = Look { headroom: 5.0, white: 200.0 }
+    let pq = curve_for(look)
+    // 58% is 203 cd/m2. 75% is about 1000, the brightest most go.
+    assert (nits_of(pq, 594) - 200.0).abs() < 3.0
+    assert (nits_of(pq, 769) - 985.0).abs() < 15.0 && nits_of(pq, 1023) <= 1000.01 && nits_of(pq, 0) == 0.0
+    // A user who likes SDR brighter gets HDR brighter by as much.
+    assert (nits_of(curve_for(Look { headroom: 4.0, white: 300.0 }), 594) - 300.0).abs() < 4.0
+    // 75% is HLG's white.
+    assert (nits_of(curve_for(Look { hlg: true, ..look }), 767) - 200.0).abs() < 3.0
+    // Codes that use the full range aren't stretched.
+    assert pq.black == 64.0 && curve_for(Look { full: true, ..look }).black == 0.0
+}
+
+/// The scRGB of a pixel of `p`'s picture shown by `c`, read back from the swapchain a window would show, or
+/// without a desktop, which has none, from a texture like it.
+priv fn shown_at(p: Player, c: Curve, x: u32, y: u32) -> Scrgb needs { Native, std.sys.Stdio } {
+    let got = Scrgb { r: -9.0 }
+    let from = with_player(p, 0u32, { l => Native.check_hdr_light(Native.surface(l.at), c, x, y, mut got) })
+    if from == 1 && x == 0 { std.sys.Stdio.eprintln("no desktop: read from a texture, not a swapchain") }
+    got
+}
+
+test "on Windows, HDR reaches the screen's surface as bright and as colourful as it should" {
+    provide { std.sys.Host, Native } {
+        if !(std.os.target() is .Windows) { return }
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = curve_for(Look { headroom: 5.0, white: 200.0, peak: 1000 })
+        // By the codes the greys and reds have in 0..1023: black, 203 cd/m2, white.
+        for (colour, code, red) in [("000000", 0u64, false), ("949494", 594u64, false), ("ffffff", 1023u64, false), ("940000", 594u64, true)] {
+            let path = dir.join("$colour.mkv")?
+            if !make_colour(path, colour, "bt2100-pq", "avenc_ffv1") { return }
+            let p = Player.open(.File(path), Open { silent: true, hdr: true })
+            assert within(10, { => p.picture().is_some() })
+            for (x, y) in [(0u32, 0u32), (160, 120), (319, 239)] {
+                let got = shown_at(p, c, x, y)
+                let one = nits_of(c, code) / 80.0
+                // BT.2020's red is outside scRGB's own: less than no green and blue.
+                let want: [f64; 3] = if red { [1.660491 * one, -0.124550 * one, -0.018151 * one] } else { [one; 3] }
+                let near = 0.02 + one * 0.03
+                assert (got.r.to_f64() - want[0]).abs() < near && (got.g.to_f64() - want[1]).abs() < near && (got.b.to_f64() - want[2]).abs() < near
+            }
+            p.close()
+        }
+    }
+}

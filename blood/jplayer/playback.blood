@@ -1,0 +1,90 @@
+/// The seeks a pipeline owes, and what else follows from what it says, with no pipeline in sight:
+/// pipeline.blood makes the calls.
+namespace jplayer
+
+/// What the pipeline plays at and the seeks it owes. Every seek runs with its lock held
+/// ([[owed]]): the bus thread finishing the preroll and the UI asking for a seek or a rate each
+/// see, and act on, the other's whole change, so none is lost or applied out of order.
+@repr(C) @derive(Copy)
+priv struct Playback {
+    /// Seconds to seek to once prerolled (the resume position); negative for none.
+    start: f64 = -1.0
+    /// GStreamer takes the rate with each seek, and a seek without one goes back to 1x, so every seek
+    /// passes this one.
+    rate: f64 = 1.0
+    /// Where the last seek went: the position while it lands, when the pipeline can't say.
+    last_seek: f64 = 0.0
+    /// What the pipeline refused, for the app to retry as a segmented stream; negative for none.
+    refused_seek: f64 = -1.0
+    prerolled: u32 = 0
+    /// Whether the seek to `start` lands exactly (a scrub bar let go while loading) rather than on the
+    /// nearest keyframe.
+    exact: u32 = 0
+}
+
+/// Seeks to `seconds` with `seek(seconds, rate, exact)`, or once the pipeline has prerolled.
+priv fn seek_to(mut p: Playback, seconds: f64, exact: bool, seek: (f64, f64, bool) -> bool) {
+    if p.prerolled == 0 {
+        p.start = seconds
+        p.exact = if exact { 1 } else { 0 }
+        return
+    }
+    p.refused_seek = -1.0
+    if seek(seconds, p.rate, exact) { p.last_seek = seconds } else if exact { p.refused_seek = seconds }
+}
+
+/// Plays at `rate`, by an exact seek to where it is: no jump back to a keyframe. `whereabouts` says that,
+/// given where the last seek went, and `.None` when it can't seek now (ended, failed), which leaves the
+/// rate to the next seek, as before the preroll. False, keeping the old rate, on a refusal.
+priv fn play_at(mut p: Playback, rate: f64, whereabouts: f64 -> Option<f64>, seek: (f64, f64, bool) -> bool) -> bool {
+    let old = p.rate
+    p.rate = rate
+    if p.prerolled == 0 || old == rate { return true }
+    let .Some(at) = whereabouts(p.last_seek) else { return true }
+    if seek(at, rate, true) {
+        p.last_seek = at
+        return true
+    }
+    p.rate = old
+    false
+}
+
+/// The pipeline has prerolled: makes the seek it owes. True when it refused the rate asked for while
+/// loading; it plays at 1x instead.
+priv fn finish_preroll(mut p: Playback, seek: (f64, f64, bool) -> bool) -> bool {
+    let start = p.start
+    let rate_set = p.rate != 1.0
+    p.prerolled = 1
+    p.start = -1.0
+    if start < 0.0 && !rate_set { return false }
+    let at = std.num.max(start, 0.0)
+    let exact = p.exact != 0
+    let accepted = seek(at, p.rate, exact)
+    let refused_rate = !accepted && rate_set
+    if refused_rate {
+        p.rate = 1.0
+        if at > 0.0 { accepted = seek(at, 1.0, exact) }
+    }
+    if accepted { p.last_seek = at } else { p.refused_seek = start }
+    refused_rate
+}
+
+/// Where it is when the pipeline can't say: where the seek it owes, or made last, goes.
+priv fn expected(p: Playback) -> f64 { if p.prerolled == 0 && p.start >= 0.0 { p.start } else { p.last_seek } }
+
+/// Where [[Player.open]] resumes; negative for the beginning, which a second in is as good as.
+priv fn resume_from(start: f64) -> f64 { if start > 1.0 { start } else { -1.0 } }
+
+/// What the pipeline reaching GStreamer's state `now` makes the status, if anything. It passes PAUSED on
+/// its way through a preroll, and again after the end.
+priv fn status_reaching(now: i32, prerolled: bool, status: u32) -> Option<u32> {
+    if now == STATE_PLAYING { return .Some(PLAYING) }
+    if now == STATE_PAUSED && prerolled && status != ENDED { .Some(PAUSED) } else { .None }
+}
+
+/// What to add to GStreamer's own words when they come down to a plugin that isn't there.
+priv fn hint_for(detail: str) -> str {
+    if detail.contains("decoder") || detail.contains("codec") || detail.contains("plugin") {
+        " (a GStreamer plugin may be missing: install gst-plugins-good, -bad and gst-libav)"
+    } else { "" }
+}

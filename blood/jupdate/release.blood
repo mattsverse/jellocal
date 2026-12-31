@@ -1,0 +1,162 @@
+/// Jellocal's releases on GitHub, and which of them are newer than the running version.
+namespace jupdate
+
+/// How many releases to ask for: room for 30 stable ones alongside the nightlies kept by nightly.yml.
+pub const LISTED: u64 = 54
+
+/// How often a running app looks for a new release, in seconds.
+pub const CHECK_EVERY: u64 = 21_600
+
+/// Where GitHub lists the releases of `repository` (`owner/name`). Send
+/// `Accept: application/vnd.github+json`, and a `User-Agent`: GitHub refuses requests without one.
+pub fn releases_url(repository: str) -> str { "https://api.github.com/repos/$repository/releases?per_page=$LISTED" }
+
+/// A file attached to a release.
+@derive(std.Json, Eq)
+pub struct Asset {
+    pub name: str
+    @std.Json(rename: "browser_download_url") pub url: str
+}
+
+/// A release as GitHub's REST API lists it, with only what updating needs.
+@derive(std.Json)
+pub struct Listed {
+    pub tag_name: str
+    pub body: Option<str> = .None
+    pub html_url: str
+    pub draft: bool = false
+    pub prerelease: bool = false
+    pub assets: Vec<Asset> = []
+}
+
+/// A published release.
+@derive(Eq)
+pub struct Release {
+    pub version: Version
+    /// Its changelog, in Markdown.
+    pub notes: str
+    /// Its page on GitHub, where every download is.
+    pub page: str
+    pub assets: Vec<Asset>
+}
+
+/// What changed in one version, in Markdown.
+@derive(Eq)
+pub struct Change { pub version: Version, pub notes: str }
+
+/// A release newer than the running version, and what changed since that version.
+@derive(Eq)
+pub struct Available {
+    /// The version running now.
+    pub current: Version
+    /// The newest release, the one to update to.
+    pub latest: Release
+    /// Versions and changelogs, newest first, omitting nightlies a newer entry covers.
+    pub changes: Vec<Change>
+}
+
+/// The releases in GitHub's answer.
+pub fn parse_releases(json: [u8]) -> Vec<Listed> fails { std.json.Bad } { std.json.decode_bytes<Vec<Listed>>(json)? }
+
+/// The attached file called `name`.
+pub fn Release.asset(r: Release, name: str) -> Option<view Asset> {
+    let .Some(i) = r.assets.find_index({ a => a.name == name }) else { return .None }
+    r.assets.get_view(i)
+}
+
+/// GitHub folds the original list under the highlights. Link to it from the dialog.
+priv fn dialog_notes(r: Release) -> str {
+    let fold = "\n<details>"
+    let .Ok(at) = try r.notes.find(fold) else { return r.notes.clone() }
+    let summary = r.notes[..at]
+    let details = r.notes[at + fold.len()..].trim()
+    if details.starts_with("<summary>Full changelog</summary>") && details.ends_with("</details>") && !summary.trim().is_empty() {
+        return "${std.text.trim_end(summary)}\n\n[Full changelog](${r.page})"
+    }
+    r.notes.clone()
+}
+
+/// Every changelog since the running version, newest first, as one Markdown document.
+pub fn Available.changelog(a: Available) -> str {
+    let parts = a.changes.map { c =>
+        let notes = c.notes.trim()
+        // Stable releases and incremental nightlies have their own version headings.
+        if notes.is_empty() {
+            "## ${c.version}\n\nNo changes were noted."
+        } else if notes.starts_with("#") {
+            notes
+        } else {
+            "## ${c.version}\n\n$notes"
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// What to call a track in Settings.
+pub fn track_label(track: jf.Channel) -> str {
+    match track {
+        .Stable => "Stable"
+        .Nightly => "Nightly"
+    }
+}
+
+/// What, among `listed`, is newer than `current` on `track`: the newest release (or, on the nightly
+/// track, nightly build), and the changelogs of every one since `current`. `None` when nothing is
+/// newer.
+pub fn newer(listed: Vec<Listed>, current: Version, track: jf.Channel) -> Option<Available> {
+    let releases: Vec<Release> = []
+    for r in listed {
+        let .Some(version) = Version.from_tag(r.tag_name) else { continue }
+        // Nightlies are published as pre-releases; any other pre-release is skipped.
+        let wanted = if r.prerelease { track == jf.Channel.Nightly && version.is_nightly() } else { !version.is_nightly() }
+        if r.draft || !wanted || version <= current { continue }
+        releases.push(Release { version, notes: r.body.clone() ?? "", page: r.html_url.clone(), assets: r.assets.clone() })
+    }
+    releases.sort_by { a, b => b.version.cmp(a.version) }
+    releases.dedup_by { a, b => a.version == b.version }
+    if releases.is_empty() { return .None }
+    // New nightlies start with a version heading and cover just one build. The first legacy nightly or
+    // stable release already covers all nightlies before it.
+    let changes: Vec<Change> = []
+    let include_nightlies = true
+    for r in releases {
+        if r.version.is_nightly() {
+            if !include_nightlies { continue }
+            include_nightlies = first_line(r.notes) == "## ${r.version}"
+        } else {
+            include_nightlies = false
+        }
+        changes.push(Change { version: r.version, notes: dialog_notes(r) })
+    }
+    .Some(Available { current, latest: releases[0].clone(), changes })
+}
+
+priv fn first_line(s: str) -> str {
+    let .Ok(end) = try s.find("\n") else { return s.clone() }
+    if end > 0 && s.byte(end - 1) == '\r' { end -= 1 }
+    s[..end].clone()
+}
+
+/// Why checking for an update failed.
+@derive(Eq)
+pub enum Error {
+    Http { cause: str }
+    /// GitHub no longer has it, as it doesn't an older nightly once newer ones are out.
+    Gone
+    Json { cause: std.json.Bad }
+}
+
+/// The error for a request GitHub answered with `status`, if it is one.
+pub fn Error.of_status(status: u16) -> Option<Error> {
+    if status == 404 { return .Some(Error.Gone) }
+    if status >= 400 { .Some(Error.Http("http status: $status")) } else { .None }
+}
+
+/// What to show the user.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Http(cause) => "couldn't reach GitHub: $cause"
+        .Gone => "this update is no longer available; check for updates again"
+        .Json(cause) => "GitHub sent releases Jellocal can't read: ${cause.format()}"
+    }
+}

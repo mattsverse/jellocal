@@ -1,0 +1,107 @@
+/// The copies of the schema, and that the database is the one the Rust app and SQLite know.
+namespace jstore
+
+/// These run from the workspace folder, whose parent holds `migrations/`.
+test "the embedded migrations are the files in migrations/" {
+    provide { std.sys.Host } {
+        let files = std.sys.Fs.list("../migrations")?
+        assert files.len() == MIGRATIONS.len()
+        for i in 0..files.len() {
+            assert std.sys.Fs.read_text("../migrations/${files[i].name}")? == MIGRATIONS[i]
+        }
+    }
+}
+
+test "SQLite finds the schema its own migrations make, and nothing wrong" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let schema = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;"
+        {
+            let store = Store.open(paths)?
+            defer Store.close(move store)
+            let rec = movie("s", "a")
+            rec.position = 12.0
+            put(mut store, paths, rec)?
+            store.save_settings(jf.Settings { subtitles: .Off })?
+            // While it's open, with everything still in the log: which Windows lets no one else read.
+            if !(std.os.target() is .Windows) {
+                assert sqlite3(paths.database(), "PRAGMA integrity_check;")? == "ok"
+                assert sqlite3(paths.database(), "PRAGMA journal_mode; PRAGMA user_version;")? == "wal\n3"
+            }
+        }
+        let reference = dir.join("reference.db")?
+        let all = "${MIGRATIONS[0]}${MIGRATIONS[1]}${MIGRATIONS[2]}"
+        assert sqlite3(reference, all)? == ""
+        assert sqlite3(paths.database(), schema)? == sqlite3(reference, schema)?
+        assert sqlite3(paths.database(), "PRAGMA integrity_check; PRAGMA foreign_key_check;")? == "ok"
+        assert sqlite3(paths.database(), "SELECT file, position, typeof(position), quality, dir IS NULL FROM downloads;")? ==
+            "s_a.mp4|12.0|real|original|1"
+        assert sqlite3(paths.database(), "SELECT json_extract(settings, '$$.subtitles') FROM app_state;")? == "off"
+    }
+}
+
+test "a profile SQLite made opens, reads and takes changes" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = Paths { root: dir.join("profile")? }
+        let seed = std.sys.command(if std.os.target() is .Windows { "python" } else { "python3" })
+        std.sys.arg(mut seed, "../bench/seed_profile.py")
+        std.sys.arg(mut seed, paths.root)
+        let _ = std.sys.Process.run(seed)?
+        let server = std.text.repeat("be", 16)
+        {
+            let store = Store.open(paths)?
+            defer Store.close(move store)
+            assert store.device_id()? == "bench-device"
+            assert store.active_server()? == Option<str>.Some(server.clone())
+            let all = store.sessions()?
+            assert all == [jf.Session {
+                server_url: "http://127.0.0.1:18200",
+                server_id: server.clone(),
+                server_name: "Bench",
+                user_id: std.text.repeat("ad", 16),
+                user_name: "bench",
+                can_download: true,
+                token_fallback: .Some("bench-token"),
+            }]
+            store.save_settings(jf.Settings { autoplay: false })?
+        }
+        // And back: SQLite changes what Blood wrote, and Blood reads that.
+        assert sqlite3(paths.database(), "UPDATE app_state SET device_id = 'changed'; PRAGMA integrity_check;")? == "ok"
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        assert store.device_id()? == "changed" && !store.settings().autoplay
+    }
+}
+
+test "a database from the first version is brought up to date" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let old = "${MIGRATIONS[0]} PRAGMA user_version=1; INSERT INTO app_state (id, device_id) VALUES (1, 'old');"
+        assert sqlite3(paths.database(), old)? == ""
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        assert saved(mut store, "SELECT server_id FROM home_libraries")?.is_empty()
+        assert store.device_id()? == "old"
+        assert store.library_view("a", "b")? is .None && store.home_libraries(session("a", "ann")) is .None
+    }
+}
+
+test "a database from a later version is refused, unchanged" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        assert sqlite3(paths.database(), "CREATE TABLE later (a); PRAGMA user_version=9;")? == ""
+        let opened = try Store.open(paths)
+        let refused = if opened is .Err(e) { e == Error.TooNew { version: 9 } } else { false }
+        if move opened is .Ok(store) { Store.close(move store) }
+        assert refused
+        assert sqlite3(paths.database(), "PRAGMA user_version; SELECT name FROM sqlite_schema;")? == "9\nlater"
+    }
+}

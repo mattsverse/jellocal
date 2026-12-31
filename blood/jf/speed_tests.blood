@@ -1,0 +1,21 @@
+namespace jf
+
+test "speed labels read like other players'" {
+    let labels: Vec<str> = [speed_label(s) for s in SPEEDS]
+    let want: Vec<str> = ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×"]
+    assert labels == want
+}
+
+test "speed factors match the labels" {
+    assert speed_factor(150) == 1.5 && speed_factor(NORMAL_SPEED) == 1.0
+}
+
+test "speed steps stop at either end" {
+    assert faster(100) == 125 && slower(100) == 75
+    assert faster(200) == 200 && slower(50) == 50
+}
+
+test "odd saved speeds snap to a step" {
+    assert snap_speed(130) == 125 && snap_speed(140) == 150
+    assert snap_speed(0) == 50 && snap_speed(1000) == 200
+}

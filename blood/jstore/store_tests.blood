@@ -1,0 +1,255 @@
+namespace jstore
+
+test "a new store has an id, no accounts and default settings" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = Store.open(paths_in(dir))?
+        defer Store.close(move store)
+        assert store.is_on_disk()
+        assert store.device_id()?.len() == 36
+        assert store.sessions()?.is_empty() && store.active_server()? is .None
+        assert store.settings() == jf.Settings {}
+    }
+}
+
+test "reopening keeps the device id and settings" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let settings = jf.Settings { audio_speed: 150, subtitles: .Language("eng") }
+        let id: str = ""
+        {
+            let store = Store.open(paths)?
+            defer Store.close(move store)
+            id = store.device_id()?
+            store.save_settings(settings)?
+        }
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        assert store.device_id()? == id
+        assert store.settings() == settings
+    }
+}
+
+test "a library view is kept per server" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let shown = jf.ListView { sort: .DateAdded, descending: true, filters: jf.Filters { genres: ["Drama"] } }
+        {
+            let store = Store.open(paths)?
+            defer Store.close(move store)
+            store.save_session(session("one", "u"))?
+            store.save_session(session("two", "u"))?
+            assert store.library_view("one", "lib")? is .None
+            store.save_library_view("one", "lib", shown)?
+        }
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        assert store.library_view("one", "lib")? == Option<jf.ListView>.Some(shown.clone())
+        // The same id on another server is another library.
+        assert store.library_view("two", "lib")? is .None
+        shown.descending = false
+        store.save_library_view("one", "lib", shown)?
+        assert store.library_view("one", "lib")? == Option<jf.ListView>.Some(shown.clone())
+        let _ = store.db.exec("UPDATE library_views SET view = '{\"sort\":\"by_mood\"}'")?
+        assert store.library_view("one", "lib")? is .None
+    }
+}
+
+test "several servers stay signed in and one is active" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        assert !store.is_on_disk()
+        store.save_session(session("a", "ann"))?
+        store.save_session(session("b", "bob"))?
+        assert store.active_server()? == Option<str>.Some("b")
+        // The latest sign-in first.
+        assert store.sessions()? == [session("b", "bob"), session("a", "ann")]
+
+        store.set_active("a")?
+        assert store.active_server()? == Option<str>.Some("a")
+        assert store.sessions()?[0] == session("a", "ann")
+
+        store.set_can_download("a", false)?
+        assert !store.sessions()?[0].can_download
+
+        store.forget_session("a")?
+        // Signed out of the active one.
+        assert store.active_server()? is .None
+        assert store.sessions()? == [session("b", "bob")]
+        // The server is remembered for its downloads.
+        assert store.server_names()?.get("a")? == "a name"
+    }
+}
+
+test "a sign-in without a saved token keeps none" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        let s = session("a", "ann")
+        s.token_fallback = .None
+        store.save_session(s)?
+        assert store.sessions()? == [s.clone()]
+        // The account on a server is replaced, not added to.
+        store.save_session(session("a", "abe"))?
+        assert store.sessions()? == [session("a", "abe")]
+    }
+}
+
+test "values are bound, never read as SQL" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        let odd = session("a", "x'); DROP TABLE accounts; --")
+        store.save_session(odd)?
+        assert store.sessions()? == [odd.clone()]
+        store.forget_session("' OR 1=1 --")?
+        assert store.sessions()?.len() == 1
+    }
+}
+
+test "servers with the same name are told apart" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        let a = session("a", "ann")
+        let b = session("b", "bob")
+        let c = session("c", "cat")
+        a.server_name = "Jellyfin"
+        b.server_name = "Jellyfin"
+        c.server_name = ""
+        c.server_url = "https://c.example//"
+        store.save_session(a)?
+        store.save_session(b)?
+        store.save_session(c)?
+        store.save_session(session("d", "dan"))?
+        let names = store.server_names()?
+        // What differs comes first.
+        assert names.get("a")? == "a.example · Jellyfin"
+        assert names.get("b")? == "b.example · Jellyfin"
+        // No name: its address.
+        assert names.get("c")? == "c.example"
+        assert names.get("d")? == "d name"
+
+        // Reinstalled at the same address: a new id, the same name and address.
+        let again = session("e2e2e2e2", "eve")
+        again.server_name = "Jellyfin"
+        again.server_url = "https://a.example"
+        store.save_session(again)?
+        let names = store.server_names()?
+        assert names.get("a")? == "#a a.example · Jellyfin"
+        assert names.get("e2e2e2e2")? == "#e2e2e2 a.example · Jellyfin"
+    }
+}
+
+test "the Home selection is kept per account, as a set" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        let ann = session("a", "ann")
+        store.save_session(ann)?
+        assert store.home_libraries(ann) is .None
+        let first = store.update_home_libraries(ann, { move old =>
+            jf.HomeLibraries { selected: ["tv", "films", "tv"], show_all: old is .Some(_) }
+        })?
+        assert first == jf.HomeLibraries { selected: ["films", "tv"], show_all: false }
+        let second = store.update_home_libraries(ann, { move old =>
+            jf.HomeLibraries { show_all: true, ..old ?? jf.HomeLibraries {} }
+        })?
+        assert second == jf.HomeLibraries { selected: ["films", "tv"], show_all: true }
+        assert store.home_libraries(ann) == Option<jf.HomeLibraries>.Some(second.clone())
+        assert store.home_libraries(session("a", "abe")) is .None
+    }
+}
+
+test "a failed transaction changes nothing and leaves the store usable" {
+    provide { std.sys.Host } {
+        let store = Store.in_memory()?
+        defer Store.close(move store)
+        store.save_session(session("a", "ann"))?
+        // No account on that server, which `active_server` has to reference.
+        assert (try store.set_active("nowhere")) is .Err(_)
+        assert store.active_server()? == Option<str>.Some("a")
+        store.save_session(session("b", "bob"))?
+        assert store.sessions()?.len() == 2
+    }
+}
+
+test "two open stores see each other's changes" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one = Store.open(paths_in(dir))?
+        defer Store.close(move one)
+        if std.os.target() is .Windows {
+            // One at a time there, which has to be told from a database that's broken.
+            let other = try { Store.open(paths_in(dir))? }
+            match move other { .Ok(two) => { two.close(); assert false }, .Err(e) => assert e.is_in_use() }
+            return
+        }
+        let two = Store.open(paths_in(dir))?
+        defer Store.close(move two)
+        one.save_session(session("a", "ann"))?
+        assert two.sessions()? == [session("a", "ann")]
+        two.save_session(session("b", "bob"))?
+        assert one.active_server()? == Option<str>.Some("b")
+        assert one.device_id()? == two.device_id()?
+    }
+}
+
+test "only its owner can read the database, or its log" {
+    // Windows keeps a user's app data to that user already.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        // Made readable by everyone, as an older file could be.
+        write_atomic(paths.database(), "")?
+        let store = Store.open(paths)?
+        defer Store.close(move store)
+        store.save_session(session("a", "ann"))?
+        for suffix in ["", "-wal", "-shm"] {
+            let st = std.sys.Fs.stat("${paths.database()}$suffix")?
+            assert st.len > 0 && st.mode & 511 == 384
+        }
+    }
+}
+
+test "a file that isn't a database is refused and left alone" {
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = paths_in(dir)
+        let junk = std.text.repeat("not a database. ", 300)
+        write_atomic(paths.database(), junk)?
+        let opened = try Store.open(paths)
+        assert opened is .Err(_)
+        if move opened is .Ok(store) { Store.close(move store) }
+        assert std.sys.Fs.read_text(paths.database())? == junk
+    }
+}
+
+test "a store opens while another is writing" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = scratch()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one = Store.open(paths_in(dir))?
+        defer Store.close(move one)
+        let _ = one.db.exec("BEGIN IMMEDIATE; UPDATE app_state SET settings = '{\"autoplay\":false}'")?
+        {
+            let two = Store.open(paths_in(dir))?
+            defer Store.close(move two)
+            // What isn't committed doesn't show.
+            assert two.settings().autoplay
+        }
+        let _ = one.db.exec("COMMIT")?
+        assert !one.settings().autoplay
+    }
+}

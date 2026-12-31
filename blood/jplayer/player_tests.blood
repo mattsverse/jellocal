@@ -1,0 +1,414 @@
+/// Plays real media, made here with GStreamer (or `$JELLOCAL_TEST_FILM`, H.264 and AAC, for the ones
+/// using a film). Silently, at the pace speakers would take it.
+namespace jplayer
+
+priv const TEST_VIDEO: str = "videotestsrc pattern=ball ! video/x-raw,format=I420,framerate=24/1"
+
+priv fn pause_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Whether `done` came true within `seconds`.
+priv fn within(seconds: u64, done: () -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    while !done() {
+        if std.sys.Clock.now() > until { return false }
+        pause_ms(10)
+    }
+    true
+}
+
+/// Runs a gst-launch line to its end. False when it can't.
+priv fn run(line: str) -> bool needs { Native } {
+    if start_gstreamer() is .Some(_) { return false }
+    let error: u64 = 0
+    // Fails rather than leave out what isn't here.
+    let pipeline = Native.parse_launch(c_text(line), 0, 1, mut error)
+    if pipeline == 0 {
+        let _ = take_error(error)
+        return false
+    }
+    let done = false
+    if Native.set_state(pipeline, STATE_PLAYING) != STATE_CHANGE_FAILURE {
+        let bus = Native.get_bus(pipeline)
+        let end = Native.pop_filtered(bus, 30_000_000_000, MESSAGE_EOS | MESSAGE_ERROR)
+        if end != 0 {
+            let head = MessageHead {}
+            Native.message_head(end, mut head)
+            done = head.kind == MESSAGE_EOS
+            Native.unref_mini(end)
+        }
+        Native.unref(bus)
+    }
+    let _ = Native.set_state(pipeline, STATE_NULL)
+    Native.unref(pipeline)
+    done
+}
+
+/// Runs a gst-launch line into the file `path`. False when a plugin it needs isn't here, saying so. The line
+/// would take Windows' `\` for an escape.
+priv fn make(line: str, path: str) -> bool needs { Native, std.sys.Stdio } {
+    let made = run("$line ! filesink location=\"${path.replace("\\", "/")}\"")
+    if !made { std.sys.Stdio.eprintln("skipped: this GStreamer can't run: $line") }
+    made
+}
+
+priv fn open_test(path: str, start: f64) -> Player needs { Native } {
+    Player.open(.File(path.clone()), Open { start, silent: true })
+}
+
+/// 20 seconds of H.264 and AAC, or the film asked for.
+priv fn film(dir: std.r#test.TempDir) -> Option<str> needs { Native, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Env.var("JELLOCAL_TEST_FILM") is .Some(path) { return .Some(path) }
+    let path = dir.join("film.mp4")?
+    let made = make("mp4mux faststart=true name=m videotestsrc num-buffers=480 ! video/x-raw,format=I420,width=640,height=360,framerate=24/1 ! x264enc speed-preset=ultrafast key-int-max=48 ! h264parse ! m. audiotestsrc num-buffers=860 ! audio/x-raw,rate=44100 ! avenc_aac ! aacparse ! m. m.", path)
+    if made { .Some(path) } else { .None }
+}
+
+/// How far the media moves in two seconds.
+priv fn advance(p: Player) -> f64 needs { Native, std.sys.Clock } {
+    let (from, began) = (p.time(), std.sys.Clock.now())
+    pause_ms(2000)
+    (p.time() - from) * 2e9 / (std.sys.Clock.now() - began).to_f64()
+}
+
+test "a film plays from a file, seeks, changes speed and ends" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(path) = film(dir)? else { return }
+        let p = open_test(path, 0.0)
+        assert p.status() == Status.Loading || p.is_playing()
+        assert within(10, { => p.is_playing() && p.picture().is_some() })
+        let length = p.duration() ?? 0.0
+        assert length > 19.0
+        let moved = advance(p)
+        assert moved > 1.7 && moved < 2.3
+        let first = p.picture() ?? Picture {}
+        p.seek(12.0)
+        assert p.time() >= 11.9
+        assert within(5, { => !p.waiting_for_frame() && p.time() >= 12.0 })
+        assert p.time() < 13.0
+        assert (p.picture() ?? Picture {}).id > first.id
+        assert p.take_refused_seek() is .None
+        assert p.set_speed(200) && p.speed() == 200
+        assert within(5, { => p.is_playing() })
+        let fast = advance(p)
+        assert fast > 3.2 && fast < 4.8
+        p.set_volume(0.5)
+        p.set_muted(true)
+        assert p.muted()
+        p.seek(length - 0.5)
+        assert within(10, { => p.status() == Status.Ended })
+        assert !p.wants_playback()
+        // Playing again starts over.
+        p.play()
+        assert within(5, { => p.is_playing() && p.time() < 5.0 })
+        p.close()
+        assert p.status() is .Failed(_)
+        assert p.picture() is .None
+    }
+}
+
+test "a film resumes where asked, without showing its beginning" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(path) = film(dir)? else { return }
+        let p = open_test(path, 9.0)
+        assert p.time() == 9.0
+        assert within(10, { => p.is_playing() && p.picture().is_some() })
+        // On the keyframe at or before it.
+        assert p.time() >= 6.9 && p.time() < 11.0
+        // Another stream of it holds this one's picture until its own first frame, exactly there.
+        assert p.pause_for_seek()
+        assert within(5, { => p.status() == Status.Paused })
+        pause_ms(50)
+        let held = p.picture() ?? Picture {}
+        p.set_muted(true)
+        let next = p.reopen_for_seek(.File(path), 15.0, false)
+        p.close()
+        assert next.time() == 15.0 && next.muted()
+        assert next.picture() == Option<Picture>.Some(held) && next.waiting_for_frame()
+        assert within(10, { => !next.waiting_for_frame() && next.status() == Status.Paused })
+        assert (next.picture() ?? Picture {}).id > held.id
+        assert (next.time() - 15.0).abs() < 0.05
+        next.close()
+    }
+}
+
+test "a frame can be held for the GPU or copied" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("red.mkv")?
+        // An odd size, so rows are padded.
+        if !make("videotestsrc pattern=red num-buffers=24 ! video/x-raw,format=I420,width=321,height=241,framerate=24/1 ! matroskamux", path) { return }
+        let p = open_test(path, 0.0)
+        assert within(10, { => p.picture().is_some() })
+        let bytes: Vec<u8> = []
+        let shown = p.copy_frame(mut bytes) ?? Picture {}
+        assert shown.width == 321 && shown.height == 241 && !shown.in_place && !shown.ten_bit && !shown.hdr
+        assert bytes.len() == 321 * 241 * 4
+        for at in [0u64, 321 * 4 * 120 + 160 * 4, bytes.len() - 4] {
+            assert bytes[at] < 6 && bytes[at + 1] < 6 && bytes[at + 2] > 248 && bytes[at + 3] == 255
+        }
+        match move p.hold_frame() {
+            .Some(held) => {
+                assert std.os.target() is .MacOs
+                assert held.object != 0 && held.picture.width == 321
+                held.release()
+            }
+            .None => { assert !(std.os.target() is .MacOs) }
+        }
+        p.close()
+    }
+}
+
+/// On Windows it has a drive letter and `\`, too.
+test "a path is opened whatever its characters" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("Amélie 100% #1 映画.mkv")?
+        if !make("videotestsrc num-buffers=24 ! video/x-raw,format=I420,width=64,height=64,framerate=24/1 ! matroskamux", path) { return }
+        assert std.sys.Fs.exists(path)?
+        let p = open_test(path, 0.0)
+        assert within(10, { => p.picture().is_some() })
+        p.close()
+    }
+}
+
+test "hardware-decoded frames stay off the CPU" {
+    provide { std.sys.Host, Native } {
+        if !(std.os.target() is .MacOs) { return }
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("h264.mkv")?
+        if !make("videotestsrc num-buffers=24 ! video/x-raw,width=320,height=240,framerate=24/1 ! x264enc ! h264parse ! matroskamux", path) { return }
+        let p = open_test(path, 0.0)
+        assert within(10, { => p.picture().is_some() })
+        assert (p.picture() ?? Picture {}).in_place
+        p.close()
+    }
+}
+
+/// White at PQ's 10,000 nits and HLG's peak is white in SDR; 58% grey in PQ is about SDR's own white,
+/// far from the grey it would be with no tone mapping.
+test "HDR is decoded in 10 bits and brought down to SDR" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for curve in ["bt2100-pq", "bt2100-hlg"] {
+            for codec in ["avenc_ffv1", "vtenc_h265 ! video/x-h265,profile=main-10 ! h265parse"] {
+                if codec.starts_with("vt") && !(std.os.target() is .MacOs) { continue }
+                let path = dir.join("hdr.mkv")?
+                // The caps name the colours after the conversion, so the greys keep their codes.
+                if !make("videotestsrc pattern=solid-color foreground-color=0xff949494 num-buffers=24 ! video/x-raw,format=BGRA,width=320,height=240,framerate=24/1 ! videoconvert ! video/x-raw,format=I420_10LE,colorimetry=bt2020 ! capssetter join=true caps=\"video/x-raw,colorimetry=$curve\" ! videoconvert ! $codec ! matroskamux", path) { continue }
+                let p = open_test(path, 0.0)
+                assert within(10, { => p.picture().is_some() })
+                let bytes: Vec<u8> = []
+                let shown = p.copy_frame(mut bytes) ?? Picture {}
+                assert shown.hdr && shown.ten_bit
+                assert shown.in_place == codec.starts_with("vt")
+                let grey = bytes[320 * 120 * 4 + 160 * 4]
+                if curve == "bt2100-pq" { assert grey > 190 && grey < 250 } else { assert grey > 85 && grey < 185 }
+                p.close()
+            }
+        }
+    }
+}
+
+test "seeking while paused shows the new frame" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("paused.mkv")?
+        if !make("videotestsrc num-buffers=120 ! video/x-raw,format=I420,width=64,height=64,framerate=30/1 ! matroskamux", path) { return }
+        let p = open_test(path, 0.0)
+        assert within(10, { => p.picture().is_some() })
+        p.pause()
+        assert within(10, { => p.status() == Status.Paused })
+        pause_ms(100)
+        let before = (p.picture() ?? Picture {}).id
+        p.seek(2.0)
+        assert within(10, { => (p.picture() ?? Picture {}).id > before })
+        assert within(2, { => (p.time() - 2.0).abs() < 0.05 })
+        assert p.status() == Status.Paused
+        p.toggle()
+        assert within(5, { => p.is_playing() })
+        p.close()
+    }
+}
+
+test "speed holds through seeks" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("tone.wav")?
+        if !make("audiotestsrc num-buffers=1720 ! audio/x-raw,rate=44100 ! audioconvert ! wavenc", path) { return }
+        let p = Player.open(.File(path), Open { audio_only: true, silent: true })
+        assert p.is_audio()
+        // Asked for while it loads.
+        assert p.set_speed(200)
+        assert within(10, { => p.is_playing() })
+        let fast = advance(p)
+        assert fast > 3.4 && fast < 4.6
+        // A speed changed before a seek lands carries on from where it went.
+        p.seek(10.0)
+        assert p.set_speed(50)
+        pause_ms(300)
+        let at = p.time()
+        assert at >= 10.0 && at < 11.0
+        let slow = advance(p)
+        assert slow > 0.7 && slow < 1.3
+        // Two in quick succession, the second before the first lands.
+        let before = p.time()
+        assert p.set_speed(125)
+        let landing = p.time()
+        assert landing >= before - 0.01 && landing < before + 0.5
+        assert p.set_speed(150)
+        pause_ms(300)
+        assert p.time() >= before - 0.01 && p.time() < before + 1.0
+        assert p.speed() == 150
+        p.close()
+    }
+}
+
+priv fn current_audio(p: Player) -> i32 needs { Native } { with_player(p, -1, { l => int_of(l.pipe.playbin, c"current-audio") }) }
+
+test "switches audio tracks within the file" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("voices.mka")?
+        let voice = "audiotestsrc num-buffers=430 ! audio/x-raw,rate=44100 ! audioconvert ! flacenc ! m."
+        if !make("matroskamux name=m $voice $voice $voice m.", path) { return }
+        let p = Player.open(.File(path), Open { audio_only: true, silent: true })
+        p.select_audio(2)
+        assert within(10, { => p.is_playing() })
+        assert current_audio(p) == 2
+        p.select_audio(1)
+        assert within(5, { => current_audio(p) == 1 })
+        // One it hasn't is ignored.
+        p.select_audio(9)
+        pause_ms(200)
+        assert current_audio(p) == 1
+        p.close()
+    }
+}
+
+test "what can't be opened says why" {
+    provide { std.sys.Host, Native } {
+        let missing = Player.open(.File("/nowhere/at all.mkv"), Open { silent: true })
+        assert within(10, { => missing.status() is .Failed(_) })
+        if missing.status() is .Failed(why) { assert why != "Couldn't open this media" }
+        assert !missing.wants_playback() && missing.duration() is .None
+        // Paused for a seek, it isn't reopened.
+        assert missing.pause_for_seek()
+        assert missing.status() is .Failed(_)
+        missing.close()
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("junk.mkv")?
+        std.sys.write_text(path, "not a film at all, only words")?
+        let junk = open_test(path, 0.0)
+        assert within(10, { => junk.status() is .Failed(_) })
+        junk.close()
+    }
+}
+
+/// A Python line serving `$0`'s folder on a free port, whose number it prints first.
+priv fn serve(code: str, path: str) -> (std.sys.IoChild, str) needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command(if std.os.target() is .Windows { "python" } else { "python3" })
+    cmd.args = ["-B", "-u", "-c", code.clone(), path.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    errdefer std.sys.IoChild.abort(move child)
+    let said = std.bytes.Bytes.new()
+    while !(said.to_str()?.contains("\n")) { if child.read_stdout_within(mut said, 10_000_000_000)? == 0 { break } }
+    let port = said.to_str()?.trim()
+    (child, "http://127.0.0.1:$port")
+}
+
+priv const NO_RANGES: str = """
+    import http.server as h, functools, os, sys
+    d, f = os.path.split(sys.argv[1])
+    s = h.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(h.SimpleHTTPRequestHandler, directory=d))
+    print(s.server_port)
+    s.serve_forever()
+    """
+
+/// The benchmark's server, with only a film.
+priv const RANGES: str = """
+    import sys
+    sys.path.insert(0, '../bench')
+    import mock_server as m
+    s = m.ThreadingHTTPServer(('127.0.0.1', 0), m.Handler)
+    s.film = open(sys.argv[1], 'rb').read()
+    print(s.server_port)
+    s.serve_forever()
+    """
+
+test "a film plays and seeks over HTTP with ranges" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(path) = film(dir)? else { return }
+        let (server, url) = serve(RANGES, path)?
+        defer std.sys.IoChild.abort(move server)
+        let p = Player.open(.Url("$url/Videos/film/stream"), Open { silent: true })
+        assert within(10, { => p.is_playing() && p.picture().is_some() })
+        p.seek(14.0)
+        assert within(10, { => !p.waiting_for_frame() && p.is_playing() && p.time() >= 14.0 })
+        assert p.time() < 15.5
+        assert p.take_refused_seek() is .None
+        p.close()
+    }
+}
+
+/// Refused at once, or accepted and then failed by the server: the app hears of it the same way.
+test "without HTTP ranges, a seek is refused" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("stream.mkv")?
+        if !make("videotestsrc num-buffers=300 ! video/x-raw,format=I420,width=128,height=128,framerate=30/1 ! matroskamux", path) { return }
+        let (server, url) = serve(NO_RANGES, path)?
+        defer std.sys.IoChild.abort(move server)
+        let p = Player.open(.Url("$url/stream.mkv"), Open { silent: true })
+        assert within(10, { => p.is_playing() && p.picture().is_some() })
+        p.seek(6.0)
+        let refused: Option<f64> = .None
+        assert within(3, { => { refused = p.take_refused_seek(); refused.is_some() } })
+        assert refused == Option<f64>.Some(6.0)
+        assert p.take_refused_seek() is .None
+        p.close()
+    }
+}
+
+test "twenty players open and close, some while still loading" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.with_prefix("jplayer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Some(path) = film(dir)? else { return }
+        for i in 0..20 {
+            let p = open_test(path, 5.0)
+            if i % 2 == 0 { assert within(10, { => p.picture().is_some() }) }
+            p.close()
+        }
+    }
+}
+
+test "wakes are coalesced, and one after a drain is kept" {
+    provide { std.sys.Host, Native } {
+        assert (wake_fd() >= 0) == !(std.os.target() is .Windows) && wake_fd() == wake_fd()
+        drain_wake()
+        assert !is_woken()
+        for _ in 0..100_000 { wake() }
+        // A full pipe would have blocked, or dropped the last.
+        assert is_woken()
+        drain_wake()
+        wake()
+        assert is_woken()
+        drain_wake()
+        assert !is_woken()
+    }
+}

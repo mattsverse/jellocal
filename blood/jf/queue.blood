@@ -1,0 +1,85 @@
+/// What plays next: the episode after this one (across seasons) or the album's next track, and when
+/// the "Up next" card shows and counts down.
+///
+/// The order comes from the server when it can be reached, else from the downloads. Either way,
+/// only items that can play right now are offered: with no server, only downloaded ones.
+namespace jf
+
+/// How long the "Up next" card counts down before the next item starts, in seconds of playback
+/// (pausing pauses it).
+pub const COUNTDOWN_SECS: f64 = 20.0
+
+/// When the "Up next" card shows and when the next item starts, in seconds of playback.
+@derive(Copy, Eq, Show)
+pub struct UpNext { pub show_at: f64, pub advance_at: f64 }
+
+/// The card shows when the credits start, if the server marked them, else `COUNTDOWN_SECS` before
+/// the end; the next item starts once the countdown runs out, or at the end. `.None` until the
+/// duration is known.
+pub fn up_next(duration: f64, outro: Option<f64>) -> Option<UpNext> {
+    if !duration.is_finite() || duration <= 0.0 { return .None }
+    let show_at = (duration - COUNTDOWN_SECS).max(0.0)
+    if outro is .Some(o) && o > 0.0 && o < duration { show_at = o }
+    .Some(UpNext { show_at, advance_at: (show_at + COUNTDOWN_SECS).min(duration) })
+}
+
+/// Where the credits start, when the server (or the download) has them marked.
+pub fn credits_start(segments: [Segment]) -> Option<f64> {
+    let first: Option<f64> = .None
+    for s in segments {
+        if s.segment_kind() != SegmentKind.Outro { continue }
+        let at = s.start_seconds()
+        first = .Some(if first is .Some(f) { f.min(at) } else { at })
+    }
+    first
+}
+
+/// The places in a list of the items to play before and after one.
+@derive(Copy, Eq, Show)
+pub struct Neighbours { pub previous: Option<u64> = .None, pub next: Option<u64> = .None }
+
+/// The playable items either side of `id` in `list`, skipping what can't play.
+pub fn neighbours(list: [Item], id: str, can_play: (Item) -> bool) -> Neighbours {
+    let out = Neighbours {}
+    let .Some(at) = list.find_index({ i => i.id == id }) else { return out }
+    for i in 0..at {
+        if can_play(list[i]) { out.previous = .Some(i) }
+    }
+    for i in at + 1..list.len() {
+        if can_play(list[i]) {
+            out.next = .Some(i)
+            break
+        }
+    }
+    out
+}
+
+/// Whether two items name the same thing: by id, or by name when either has no id, as downloads
+/// from before album ids were kept.
+priv fn same_parent(a_id: Option<str>, b_id: Option<str>, a_name: Option<str>, b_name: Option<str>) -> bool {
+    if a_id is .Some(a) && b_id is .Some(b) { return a == b }
+    a_name is .Some(_) && a_name == b_name
+}
+
+/// The downloads from `server_id` in the same series or album as `item`, in the order they play,
+/// with `item` among them (downloaded or not, so what's either side of it can be found). Just
+/// `item` for anything else.
+pub fn downloaded_sequence(downloads: [DownloadRecord], server_id: str, item: Item) -> Vec<Item> {
+    let list: Vec<Item> = []
+    for r in downloads {
+        if r.server_id != server_id || r.item.kind != item.kind { continue }
+        let related = match item.kind {
+            "Episode" => same_parent(r.item.series_id, item.series_id, r.item.series_name, item.series_name)
+            "Audio" => same_parent(r.item.album_id, item.album_id, r.item.album, item.album)
+            _ => false
+        }
+        if related { list.push(r.item.clone()) }
+    }
+    if !list.any({ i => i.id == item.id }) { list.push(item.clone()) }
+    list.sort_by { a, b =>
+        let by_season = (a.parent_index_number ?? 0).cmp(b.parent_index_number ?? 0)
+        let by_number = (a.index_number ?? 0).cmp(b.index_number ?? 0)
+        by_season.then(by_number).then_with({ => std.text.cmp(a.name.lower(), b.name.lower()) })
+    }
+    list
+}

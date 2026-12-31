@@ -1,0 +1,69 @@
+namespace jsystem
+
+priv fn ms(n: u64) -> u64 { n * 1_000_000 }
+
+test "buttons are keys" {
+    let pad = Pad {}
+    assert pad_input(mut pad, .Press(.South), 0) == .Some(.Return)
+    assert pad_input(mut pad, .Press(.East), 0) == .Some(.Escape)
+    assert pad_input(mut pad, .Press(.Start), 0) == .Some(.Space)
+    assert pad_input(mut pad, .Press(.North), 0) == .Some(.Search)
+    assert pad_input(mut pad, .Press(.LeftBumper), 0) == .Some(.ShiftLeft)
+    assert pad_input(mut pad, .Press(.RightBumper), 0) == .Some(.ShiftRight)
+    assert pad_input(mut pad, .Press(.West), 0) == .Some(.Menu)
+    assert pad_input(mut pad, .Press(.Select), 0) == .Some(.Menu)
+    assert pad_input(mut pad, .Release(.South), ms(100)) == .None
+}
+
+test "a held direction repeats until let go" {
+    let pad = Pad {}
+    assert pad_input(mut pad, .Press(.Down), 0) == .Some(.Down)
+    assert pad_tick(mut pad, ms(200)) == .None
+    assert pad.held is .Some(held) && held.at == REPEAT_DELAY
+    assert pad_tick(mut pad, ms(400)) == .Some(.Down)
+    assert pad_tick(mut pad, ms(450)) == .None
+    assert pad_tick(mut pad, ms(500)) == .Some(.Down)
+    assert pad_input(mut pad, .Release(.Down), ms(550)) == .None
+    assert pad_tick(mut pad, ms(2000)) == .None
+    assert pad.held is .None
+}
+
+test "a new direction takes over" {
+    let pad = Pad {}
+    assert pad_input(mut pad, .Press(.Down), 0) == .Some(.Down)
+    assert pad_input(mut pad, .Press(.Right), ms(100)) == .Some(.Right)
+    // Letting go of the old one changes nothing.
+    assert pad_input(mut pad, .Release(.Down), ms(200)) == .None
+    assert pad_tick(mut pad, ms(500)) == .Some(.Right)
+}
+
+test "letting go of the newer direction goes back to the one still held" {
+    let pad = Pad {}
+    assert pad_input(mut pad, .Press(.Down), 0) == .Some(.Down)
+    assert pad_input(mut pad, .Press(.Right), ms(100)) == .Some(.Right)
+    assert pad_input(mut pad, .Release(.Right), ms(200)) == .Some(.Down)
+    assert pad_tick(mut pad, ms(700)) == .Some(.Down)
+    assert pad_input(mut pad, .Release(.Down), ms(800)) == .None
+    assert pad.held is .None
+}
+
+test "the stick points past a threshold and holds steady" {
+    let pad = Pad {}
+    assert pad_input(mut pad, .Stick(.X, 0.3), 0) == .None
+    assert pad_input(mut pad, .Stick(.X, 0.8), ms(100)) == .Some(.Right)
+    // Easing off a little, or drifting up a little, keeps it.
+    assert pad_input(mut pad, .Stick(.X, 0.5), ms(200)) == .None
+    assert pad_input(mut pad, .Stick(.Y, 0.45), ms(250)) == .None
+    assert pad.held is .Some(held) && held.dir == .Right
+    assert pad_input(mut pad, .Stick(.X, 0.2), ms(300)) == .None
+    assert pad.held is .None
+    // Up is positive.
+    assert pad_input(mut pad, .Stick(.Y, 0.9), ms(400)) == .Some(.Up)
+}
+
+test "a controller going away lets go" {
+    let pad = Pad {}
+    assert pad_input(mut pad, .Press(.Up), 0) == .Some(.Up)
+    assert pad_input(mut pad, .Gone, ms(100)) == .None
+    assert pad_tick(mut pad, ms(1000)) == .None
+}

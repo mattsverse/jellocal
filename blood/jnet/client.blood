@@ -1,0 +1,382 @@
+/// The Jellyfin client. Every call blocks, so only workers (work.blood) make them.
+namespace jnet
+
+pub const VERSION: str = "0.8.0"
+
+/// How the app names itself to servers, Jellyfin's and GitHub's (whose API refuses requests without).
+priv const USER_AGENT: str = "Jellocal/${VERSION}"
+
+/// An account on a server: what a request needs. Cloned into each job.
+pub struct Account {
+    pub base: str = ""
+    pub user: str = ""
+    pub token: str = ""
+    pub device_id: str = ""
+    pub device_name: str = ""
+}
+
+@derive(Eq)
+pub enum ApiError {
+    /// The server couldn't be reached at all. Offline mode keys off this.
+    Unreachable(str)
+    /// The token was rejected; the user has to sign in again.
+    Unauthorized
+    Forbidden
+    Status(u16)
+    Other(str)
+}
+
+pub fn ApiError.message(e: ApiError) -> str {
+    match e {
+        .Unreachable(why) => "Server unreachable: $why"
+        .Unauthorized => "Your session has expired. Sign in again."
+        .Forbidden => "The server doesn't allow this for your account."
+        .Status(code) => "The server answered HTTP $code"
+        .Other(why) => why.clone()
+    }
+}
+
+/// What a card shows of an item, asked for with each listing. Jellyfin fills in an episode's inherited
+/// (series) backdrop only when logos are asked for too.
+const CARD_FIELDS: str = "&fields=Overview,PrimaryImageAspectRatio&enableImageTypes=Primary,Backdrop,Logo&imageTypeLimit=1"
+const MAX_ANSWER: u64 = 10_485_760
+/// Every item of a big library, when that's what's asked for.
+const MAX_LIBRARY: u64 = 268_435_456
+const MAX_IMAGE: u64 = 8_388_608
+
+/// For an answer that's read whole: soon enough to call the server unreachable while someone waits.
+const ANSWER_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+/// For files, which may take hours: no limit on the whole, only on hearing nothing.
+const FILE_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 0, idle_ms: 120_000 }
+
+pub fn enc(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// This computer's name, as Jellyfin's device list shows it: `$HOSTNAME`, `$COMPUTERNAME`, or what
+/// `hostname` says. `lookup` reads an environment variable, as for `jstore.Paths.from_env`. It may run
+/// a command, so ask once, off the UI thread.
+pub fn device_name(lookup: str -> Option<str>) -> str needs { std.sys.Process } {
+    for name in ["HOSTNAME", "COMPUTERNAME"] {
+        if lookup(name) is .Some(v) && !v.is_empty() { return v.clone() }
+    }
+    let said = ""
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(std.sys.command("hostname"))
+    if ran is .Some(out) { said = out.stdout.trim_view().to_owned() }
+    if said.is_empty() { "Desktop" } else { said }
+}
+
+/// The `Authorization: MediaBrowser ...` header Jellyfin tells clients and devices apart by.
+pub fn Account.header(a: Account) -> str {
+    let name = a.device_name.replace("\"", "'")
+    let device = a.device_id.replace("\"", "'")
+    let token = if a.token.is_empty() { "" } else { ", Token=\"${a.token}\"" }
+    "MediaBrowser Client=\"Jellocal\", Device=\"$name\", DeviceId=\"$device\", Version=\"${VERSION}\"$token"
+}
+
+priv fn api_error(e: http.ClientError) -> ApiError {
+    match e {
+        .Response { status, kind, .. } => match kind {
+            .BodyTooLarge { .. } => ApiError.Other("The server's answer is too big")
+            // How http.Client.Reactor reports a connection lost partway through an answer.
+            .Malformed { detail } if detail.contains("unexpected EOF") => ApiError.Unreachable("the connection was lost")
+            .Malformed { detail } => ApiError.Other("Unexpected answer from the server: $detail")
+            _ => status_error(status)
+        }
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { detail } => ApiError.Other("Not a usable address: $detail")
+            .Connect { detail } => ApiError.Unreachable(detail.clone())
+            .Dns { host, detail } => ApiError.Unreachable("$host: $detail")
+            .Tls { detail, .. } => ApiError.Unreachable(detail.clone())
+            .Timeout { .. } => ApiError.Unreachable("it took too long to answer")
+            .Transport { detail } => ApiError.Unreachable(detail.clone())
+            .BodyRead { detail } => ApiError.Unreachable(detail.clone())
+            _ => ApiError.Other("The request couldn't be sent")
+        }
+    }
+}
+
+priv fn status_error(status: u16) -> ApiError {
+    match status {
+        401 => ApiError.Unauthorized
+        403 => ApiError.Forbidden
+        other => ApiError.Status(other)
+    }
+}
+
+/// `req` with what every request to a Jellyfin server carries.
+priv fn signed(a: Account, move req: http.ClientRequest) -> http.ClientRequest fails { ApiError } {
+    with_headers(move req, [("Authorization", a.header())])?
+}
+
+priv fn with_headers(move req: http.ClientRequest, headers: [(str, str)]) -> http.ClientRequest fails { ApiError } {
+    let out = move req
+    for h in headers {
+        out = out.with_header(h.0, h.1) catch { _ => fail ApiError.Other("The request can't carry this ${h.0}") }
+    }
+    out
+}
+
+/// Sends `req` and reads its whole answer, of up to `max` bytes. Redirects are followed: a server
+/// behind a proxy may send one address on to another.
+priv fn exchange(move req: http.ClientRequest, max: u64, timeout: http.ClientTimeout) -> http.ClientResponse needs { http.Client } fails { ApiError } {
+    let full = with_headers(move req, [("User-Agent", USER_AGENT)])?.with_max_response_bytes(max).with_timeout(timeout)
+    let got = provide { http.Client.Redirects(http.RedirectConfig {}) } { try http.Client.execute(full) }
+    match move got {
+        .Ok(res) => if res.is_ok() { res } else { fail status_error(res.status) }
+        .Err(e) => fail api_error(e)
+    }
+}
+
+priv fn send(a: Account, move req: http.ClientRequest, max: u64, timeout: http.ClientTimeout = ANSWER_TIMEOUT) -> http.ClientResponse needs { http.Client } fails { ApiError } {
+    exchange(signed(a, move req)?, max, timeout)?
+}
+
+/// Jellyfin answers in `PascalCase`, but some endpoints (and newer servers) use camelCase, so every
+/// key's first letter is made a capital before decoding. Done in place: most answers need nothing,
+/// and a listing is big enough for a second copy to be felt.
+priv fn pascalize(mut json: Vec<u8>) {
+    let n = json.len()
+    let i: u64 = 0
+    while i < n {
+        if json[i] != '"' { i += 1; continue }
+        let first = i + 1
+        i = first
+        while i < n && json[i] != '"' { i += if json[i] == '\\' { 2 } else { 1 } }
+        i += 1
+        let after = i
+        while after < n && (json[after] is ' ' | '\n' | '\r' | '\t') { after += 1 }
+        // A string is a key when a colon follows it.
+        if after < n && json[after] == ':' && json[first] >= 'a' && json[first] <= 'z' { json[first] -= 32 }
+    }
+}
+
+priv fn decode<T: std.Json>(move res: http.ClientResponse) -> T fails { ApiError } {
+    pascalize(mut res.body)
+    res.json<T>() catch { e => fail ApiError.Other("Unexpected answer from the server: ${e.describe()}") }
+}
+
+priv fn get_up_to<T: std.Json>(a: Account, path: str, max: u64) -> T needs { http.Client } fails { ApiError } {
+    let req = with_headers(http.ClientRequest.get("${a.base}$path"), [("Accept", "application/json")])?
+    decode<T>(send(a, move req, max)?)?
+}
+
+pub fn get_json<T: std.Json>(a: Account, path: str) -> T needs { http.Client } fails { ApiError } {
+    get_up_to<T>(a, path, MAX_ANSWER)?
+}
+
+pub fn post_json(a: Account, path: str, body: str) -> http.ClientResponse needs { http.Client } fails { ApiError } {
+    send(a, http.ClientRequest.post("${a.base}$path").with_json_body(body), MAX_ANSWER)?
+}
+
+/// [`post_json`] where the answer matters.
+priv fn post_for<T: std.Json>(a: Account, path: str, body: str) -> T needs { http.Client } fails { ApiError } {
+    decode<T>(post_json(a, path, body)?)?
+}
+
+/// Whose items to ask for. Nobody's signed in without one, and Jellyfin would answer for no one.
+priv fn user_of(a: Account) -> str fails { ApiError } {
+    if a.user.is_empty() { fail ApiError.Unauthorized }
+    enc(a.user)
+}
+
+// --- Signing in ------------------------------------------------------------------------------------
+
+/// What a user typed, as a base URL: `http://` when no scheme is given, without trailing slashes or
+/// a pasted `/web/...`. `.None` when nothing was typed.
+pub fn normalize_server_url(input: str) -> Option<str> {
+    let typed = input.trim_view()
+    if typed.is_empty() { return .None }
+    let url = if typed.contains("://") { "$typed" } else { "http://$typed" }
+    let end = url.len()
+    if (try url.find("/web")) is .Ok(at) {
+        let after: view str = url[at + 4..]
+        if after.is_empty() || after.starts_with("/") || after.starts_with("#") || after.starts_with("?") { end = at }
+    }
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    .Some(url[..end].clone())
+}
+
+pub fn public_info(a: Account) -> jf.SystemInfo needs { http.Client } fails { ApiError } {
+    get_json<jf.SystemInfo>(a, "/System/Info/Public")?
+}
+
+pub fn quick_connect_enabled(a: Account) -> bool needs { http.Client } fails { ApiError } {
+    get_json<bool>(a, "/QuickConnect/Enabled")?
+}
+
+/// Asks for a code to approve on a device that's already signed in.
+pub fn quick_connect_initiate(a: Account) -> jf.QuickConnect needs { http.Client } fails { ApiError } {
+    decode<jf.QuickConnect>(send(a, http.ClientRequest.post("${a.base}/QuickConnect/Initiate"), MAX_ANSWER)?)?
+}
+
+/// Whether the code of `secret` has been approved yet.
+pub fn quick_connect_state(a: Account, secret: str) -> jf.QuickConnect needs { http.Client } fails { ApiError } {
+    get_json<jf.QuickConnect>(a, "/QuickConnect/Connect?secret=${enc(secret)}")?
+}
+
+pub fn authenticate_with_quick_connect(a: Account, secret: str) -> jf.SignedIn needs { http.Client } fails { ApiError } {
+    post_for<jf.SignedIn>(a, "/Users/AuthenticateWithQuickConnect", "{\"Secret\":${std.json.encode(secret)}}")?
+}
+
+pub fn current_user(a: Account) -> jf.User needs { http.Client } fails { ApiError } {
+    get_json<jf.User>(a, "/Users/Me")?
+}
+
+pub fn logout(a: Account) needs { http.Client } fails { ApiError } {
+    let _ = send(a, http.ClientRequest.post("${a.base}/Sessions/Logout"), MAX_ANSWER)?
+}
+
+// --- Browsing --------------------------------------------------------------------------------------
+
+/// The user's top-level libraries.
+pub fn views(a: Account) -> Vec<jf.Item> needs { http.Client } fails { ApiError } {
+    get_json<jf.Items>(a, "/UserViews?userId=${user_of(a)?}")?.items
+}
+
+/// Films, episodes and videos started and not finished, the most recently played first ("Continue
+/// watching"). Music has its own place in Jellyfin's clients, so it's left out.
+pub fn resume(a: Account, limit: u64) -> Vec<jf.Item> needs { http.Client } fails { ApiError } {
+    get_json<jf.Items>(a, "/UserItems/Resume?userId=${user_of(a)?}&limit=$limit&mediaTypes=Video&enableTotalRecordCount=false${CARD_FIELDS}")?.items
+}
+
+/// One page of a listing. `query` says what's listed and how (see `listing_query`).
+pub fn listing(a: Account, query: str, start: u64, limit: u64) -> jf.Items needs { http.Client } fails { ApiError } {
+    get_json<jf.Items>(a, "/Items?userId=${user_of(a)?}$query&startIndex=$start&limit=$limit${CARD_FIELDS}")?
+}
+
+/// What an item's page shows (cast, genres, studios, taglines, its files) and what playing it needs
+/// (chapters).
+pub fn details(a: Account, id: str) -> jf.Item needs { http.Client } fails { ApiError } {
+    get_json<jf.Item>(a, "/Items/${enc(id)}?userId=${user_of(a)?}&fields=Overview,MediaSources,Chapters,Genres,Studios,People,Taglines")?
+}
+
+/// Titles like `id` ("More like this").
+pub fn similar(a: Account, id: str, limit: u64) -> Vec<jf.Item> needs { http.Client } fails { ApiError } {
+    get_json<jf.Items>(a, "/Items/${enc(id)}/Similar?userId=${user_of(a)?}&limit=$limit&fields=PrimaryImageAspectRatio")?.items
+}
+
+/// Only the ids, so a whole library's worth of the rest is never held.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct IdOnly { id: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct Ids { items: Vec<IdOnly> = [] }
+
+/// The ids of everything `query` lists (as [`listing`] takes it), in a random order the server draws
+/// once, so a random listing pages through one order instead of drawing afresh (and repeating
+/// itself) for each page.
+pub fn shuffled_ids(a: Account, query: str) -> Vec<str> needs { http.Client } fails { ApiError } {
+    let all = get_up_to<Ids>(a, "/Items?userId=${user_of(a)?}$query&enableImages=false&enableUserData=false", MAX_LIBRARY)?
+    [i.id.clone() for i in all.items]
+}
+
+/// `ids`' items for cards, in the order given; one that's gone since is left out.
+pub fn items_in_order(a: Account, ids: [str]) -> Vec<jf.Item> needs { http.Client } fails { ApiError } {
+    if ids.len() == 0 { return [] }
+    let items = get_json<jf.Items>(a, "/Items?userId=${user_of(a)?}&ids=${enc(joined(ids))}${CARD_FIELDS}")?.items
+    let place: Map<str, u64> = Map.new()
+    for i in 0..ids.len() {
+        if !place.contains(ids[i]) { place.insert(ids[i].clone(), i) }
+    }
+    items.sort_by { x, y => (place.get_cloned(x.id) ?? 0).cmp(place.get_cloned(y.id) ?? 0) }
+    items
+}
+
+priv fn joined(ids: [str]) -> str {
+    let out = ""
+    for i in 0..ids.len() {
+        if i > 0 { out.push(",") }
+        out.push(ids[i])
+    }
+    out
+}
+
+/// The genres, years and parental ratings of what `library` lists, to filter it by.
+pub fn filter_options(a: Account, library: jf.Item) -> jf.FilterOptions needs { http.Client } fails { ApiError } {
+    let kinds = ""
+    if jf.Library.of(library) is .Some(l) && l.item_type() is .Some(kind) { kinds = "&includeItemTypes=$kind" }
+    get_json<jf.FilterOptions>(a, "/Items/Filters?userId=${user_of(a)?}&parentId=${enc(library.id)}$kinds")?
+}
+
+/// Titles across every library whose name matches `term`: films, shows, episodes, albums, artists,
+/// songs and collections.
+pub fn search(a: Account, term: str, limit: u64) -> Vec<jf.Item> needs { http.Client } fails { ApiError } {
+    let kinds = "Movie,Series,Episode,MusicAlbum,MusicArtist,Audio,BoxSet"
+    get_json<jf.Items>(a, "/Items?userId=${user_of(a)?}&searchTerm=${enc(term)}&recursive=true&includeItemTypes=$kinds&limit=$limit${CARD_FIELDS}")?.items
+}
+
+/// What plays before and after `item`, in order: every episode of its series across seasons (only
+/// those with a file), or every track of its album. Empty for anything else.
+pub fn sequence(a: Account, item: jf.Item) -> Vec<jf.Item> needs { http.Client } fails { ApiError } {
+    let user = user_of(a)?
+    if item.kind == "Episode" && item.series_id is .Some(series) {
+        return get_json<jf.Items>(a, "/Shows/${enc(series)}/Episodes?userId=$user${CARD_FIELDS}&isMissing=false")?.items
+    }
+    if item.kind == "Audio" && item.album_id is .Some(album) {
+        let sort = "ParentIndexNumber,IndexNumber,SortName"
+        return get_json<jf.Items>(a, "/Items?userId=$user${CARD_FIELDS}&parentId=${enc(album)}&includeItemTypes=Audio&sortBy=$sort")?.items
+    }
+    []
+}
+
+// --- What's been watched ---------------------------------------------------------------------------
+
+/// The user's data (position, played, last played) for `ids`, in one request.
+pub fn user_data(a: Account, ids: [str]) -> Vec<jf.Item> needs { http.Client } fails { ApiError } {
+    if ids.len() == 0 { return [] }
+    get_json<jf.Items>(a, "/Items?userId=${user_of(a)?}&ids=${enc(joined(ids))}&fields=UserData")?.items
+}
+
+/// Written with its nulls: a null date is what leaves the server's alone.
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct UserDataUpdate { playback_position_ticks: i64, played: bool, last_played_date: Option<str> }
+
+/// Sets where the user is in `id`, whether it's played, and when that happened (Unix seconds), so a
+/// position recorded offline keeps the time it was watched, not when it synced. `.None` leaves when
+/// it was last played alone.
+pub fn set_user_data(a: Account, id: str, position_secs: f64, played: bool, at_unix: Option<u64>) needs { http.Client } fails { ApiError } {
+    let when: Option<str> = if at_unix is .Some(secs) { .Some(jf.rfc3339(secs)) } else { .None }
+    let body = std.json.encode(UserDataUpdate { playback_position_ticks: ticks(position_secs), played, last_played_date: when })
+    let _ = post_json(a, "/UserItems/${enc(id)}/UserData?userId=${user_of(a)?}", body)?
+}
+
+priv fn ticks(secs: f64) -> i64 { (secs.max(0.0) * jf.TICKS_PER_SECOND).to_i64() }
+
+/// The intros, credits, recaps and the like marked in `id`. Servers before Jellyfin 10.10 have no
+/// media segments and answer 404, which is the same as having none.
+pub fn media_segments(a: Account, id: str) -> Vec<jf.Segment> needs { http.Client } fails { ApiError } {
+    match (try get_json<jf.Segments>(a, "/MediaSegments/${enc(id)}")) {
+        .Ok(res) => res.items.clone()
+        .Err(.Status(404)) => []
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// `id`'s chapters and media segments, for the player and to keep with a download. Each is fetched
+/// on its own: one that fails (logged) is `.None`, and doesn't cost the other.
+pub fn markers(a: Account, id: str) -> jf.Markers needs { http.Client, std.sys.Stdio } {
+    let chapters = try { details(a, id)?.chapters }
+    let segments = try { media_segments(a, id)? }
+    if chapters is .Err(e) { note("fetching chapters failed: ${e.message()}") }
+    if segments is .Err(e) { note("fetching media segments failed: ${e.message()}") }
+    jf.Markers { chapters: (move chapters).ok(), segments: (move segments).ok() }
+}
+
+/// For what goes wrong without costing the user anything they'd notice at once.
+priv fn note(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("jellocal: $what") }
+
+// --- Pictures --------------------------------------------------------------------------------------
+
+/// The picture at `path` on the server (see [`Art.path`]).
+pub fn image_bytes(a: Account, path: str) -> Vec<u8> needs { http.Client } fails { ApiError } {
+    let res = send(a, http.ClientRequest.get("${a.base}$path"), MAX_IMAGE, FILE_TIMEOUT)?
+    let http.ClientResponse { body, .. } = move res
+    if body.is_empty() { fail ApiError.Other("empty image") }
+    body
+}

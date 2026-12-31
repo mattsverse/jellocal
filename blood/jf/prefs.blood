@@ -1,0 +1,145 @@
+/// What's saved: settings, how libraries are listed, and downloads. The JSON is the Rust app's, so
+/// both open the same database. Rules over these types are in the files named after them.
+namespace jf
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Quality {
+    @std.Json(rename: "original") Original
+    @std.Json(rename: "1080p-20") Hd1080High
+    @std.Json(rename: "1080p-10") Hd1080
+    @std.Json(rename: "720p-4") Hd720
+    @std.Json(rename: "480p-1.5") Sd480
+    @std.Json(rename: "360p-0.7") Sd360
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum SegmentAction { ShowButton, Skip, Nothing }
+
+@derive(std.Json, Copy, Eq)
+pub struct SkipSettings {
+    pub intro: SegmentAction = SegmentAction.ShowButton
+    pub recap: SegmentAction = SegmentAction.ShowButton
+    pub outro: SegmentAction = SegmentAction.ShowButton
+    pub preview: SegmentAction = SegmentAction.ShowButton
+    pub commercial: SegmentAction = SegmentAction.ShowButton
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Sort { Name, DateAdded, ReleaseDate, Year, CommunityRating, CriticRating, Runtime, DatePlayed, Random }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Watched { Unplayed, Played, Resumable }
+
+/// The lists are kept sorted with no repeats, as Rust's `BTreeSet`s are.
+@derive(std.Json, Eq)
+pub struct Filters {
+    @std.Json(omit_empty) pub status: Option<Watched> = .None
+    pub favorites: bool = false
+    @std.Json(omit_empty) pub genres: Vec<str> = []
+    @std.Json(omit_empty) pub years: Vec<i32> = []
+    @std.Json(omit_empty) pub ratings: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct ListView {
+    pub sort: Sort = Sort.Name
+    pub descending: bool = false
+    pub filters: Filters = Filters {}
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum SubFormat { Vtt, ConvertedAss, Ass, Ssa }
+
+/// A subtitle track an item offers.
+@derive(std.Json, Eq)
+pub struct SubTrack {
+    pub index: i32 = 0
+    pub label: str = ""
+    @std.Json(omit_empty) pub language: Option<str> = .None
+    pub forced: bool = false
+    pub default: bool = false
+    pub text: bool = false
+    pub format: SubFormat = SubFormat.Vtt
+    @std.Json(omit_empty) pub file: Option<str> = .None
+}
+
+/// Which subtitles a new item starts with: `"auto"`, `"off"` or `{"language":"eng"}`.
+@derive(Eq)
+pub enum SubPreference { Auto, Off, Language(str) }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum Channel { Stable, Nightly }
+
+/// Written by hand in settings.blood: `subtitles` has serde's external tagging.
+@derive(Eq)
+pub struct Settings {
+    pub update_channel: Option<Channel> = .None
+    pub stream_quality: Quality = Quality.Original
+    pub download_quality: Quality = Quality.Original
+    pub download_dir: Option<str> = .None
+    /// A percentage: one of `SPEEDS`.
+    pub audio_speed: u16 = 100
+    pub audio_language: Option<str> = .None
+    pub subtitles: SubPreference = SubPreference.Auto
+    pub skip: SkipSettings = SkipSettings {}
+    pub autoplay: bool = true
+    pub hdr_video: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct HomeLibraries { pub selected: Vec<str> = [], pub show_all: bool = false }
+
+@derive(Eq)
+pub struct Session {
+    pub server_url: str = ""
+    pub server_id: str = ""
+    pub server_name: str = ""
+    pub user_id: str = ""
+    pub user_name: str = ""
+    pub can_download: bool = false
+    pub token_fallback: Option<str> = .None
+}
+
+@derive(Eq, Hash)
+pub struct DownloadKey { pub server_id: str = "", pub item_id: str = "" }
+
+@derive(Eq)
+pub struct DownloadRecord {
+    pub item: Item = Item {}
+    pub server_id: str = ""
+    pub file: str = ""
+    pub size: u64 = 0
+    pub image: Option<str> = .None
+    pub position: f64 = 0.0
+    pub completed_at: u64 = 0
+    pub quality: Quality = Quality.Original
+    pub dir: Option<str> = .None
+    pub played: bool = false
+    pub position_at: u64 = 0
+    pub pending_sync: bool = false
+    pub audio: Option<i32> = .None
+    pub subtitles: Vec<SubTrack> = []
+    pub segments: Vec<Segment> = []
+}
+
+@derive(Eq)
+pub struct PendingDownload {
+    pub server_id: str = ""
+    pub item: Item = Item {}
+    pub quality: Quality = Quality.Original
+    pub dir: str = ""
+    pub audio: Option<i32> = .None
+    pub language: Option<str> = .None
+}
+
+test "saved shapes match the Rust app's" {
+    assert std.json.encode(Quality.Hd720) == "\"720p-4\""
+    let v = std.json.decode<ListView>("{\"sort\":\"date_added\",\"filters\":{\"status\":\"resumable\"}}")?
+    assert v.sort == Sort.DateAdded && v.filters.status == Option<Watched>.Some(.Resumable) && !v.descending
+    assert std.json.decode<SkipSettings>("{\"intro\":\"skip\"}")?.intro == SegmentAction.Skip
+}

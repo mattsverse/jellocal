@@ -1,0 +1,79 @@
+/// The settings as JSON, in the shape the Rust app's serde writes.
+namespace jstore
+
+/// `jf.Settings` as it's written: the fields in serde's order, a missing one at its default.
+@derive(std.Json)
+priv struct SavedSettings {
+    update_channel: Option<jf.Channel> = .None
+    stream_quality: jf.Quality = jf.Quality.Original
+    download_quality: jf.Quality = jf.Quality.Original
+    @std.Json(omit_empty) download_dir: Option<str> = .None
+    audio_speed: u16 = 100
+    @std.Json(omit_empty) audio_language: Option<str> = .None
+    @std.Json(raw) subtitles: str = "\"auto\""
+    skip: jf.SkipSettings = jf.SkipSettings {}
+    autoplay: bool = true
+    hdr_video: bool = false
+}
+
+/// How serde tags the one subtitle preference that holds something.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SavedLanguage { language: str }
+
+/// The speed an item starts at: the one audio last played at, and normal for video. Speeding through
+/// audiobooks and podcasts is a habit worth keeping; a video sped up for one lecture shouldn't carry
+/// over to the next film.
+pub fn starting_speed(settings: jf.Settings, audio: bool) -> u16 {
+    if audio { settings.audio_speed } else { jf.NORMAL_SPEED }
+}
+
+/// `settings` as the JSON kept in `app_state.settings`.
+pub fn encode_settings(settings: jf.Settings) -> str {
+    let subtitles = match settings.subtitles {
+        .Auto => "\"auto\""
+        .Off => "\"off\""
+        .Language(code) => std.json.encode(SavedLanguage { language: code.clone() })
+    }
+    std.json.encode(SavedSettings {
+        update_channel: settings.update_channel,
+        stream_quality: settings.stream_quality,
+        download_quality: settings.download_quality,
+        download_dir: settings.download_dir.clone(),
+        audio_speed: jf.snap_speed(settings.audio_speed),
+        audio_language: settings.audio_language.clone(),
+        subtitles,
+        skip: settings.skip,
+        autoplay: settings.autoplay,
+        hdr_video: settings.hdr_video,
+    })
+}
+
+/// The settings `json` holds. Keys it lacks are at their defaults and ones this version doesn't
+/// know are skipped; a value of the wrong shape fails.
+pub fn decode_settings(json: str) -> jf.Settings fails { std.json.Bad } {
+    let saved = std.json.decode<SavedSettings>(json)?
+    let subtitles = decode_subtitles(saved.subtitles)?
+    jf.Settings {
+        update_channel: saved.update_channel,
+        stream_quality: saved.stream_quality,
+        download_quality: saved.download_quality,
+        download_dir: saved.download_dir.clone(),
+        audio_speed: jf.snap_speed(saved.audio_speed),
+        audio_language: saved.audio_language.clone(),
+        subtitles,
+        skip: saved.skip,
+        autoplay: saved.autoplay,
+        hdr_video: saved.hdr_video,
+    }
+}
+
+priv fn decode_subtitles(json: str) -> jf.SubPreference fails { std.json.Bad } {
+    if json.trim().starts_with("{") {
+        return jf.SubPreference.Language(std.json.decode<SavedLanguage>(json)?.language.clone())
+    }
+    let name = std.json.decode<str>(json)?
+    if name == "auto" { return jf.SubPreference.Auto }
+    if name == "off" { return jf.SubPreference.Off }
+    fail std.json.Bad { at: 0, field: .Some("subtitles"), expected: "auto, off or a language", found: .Str }
+}

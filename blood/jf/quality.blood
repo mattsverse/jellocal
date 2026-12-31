@@ -1,0 +1,66 @@
+/// Streaming and download quality: the original file, or a cap the server transcodes down to.
+///
+/// A cap is a bitrate and a height. Streaming passes the bitrate to `PlaybackInfo` as the most the
+/// client takes, so the server direct-plays a source under it and transcodes anything over it, and
+/// the size caps the transcode's resolution. A capped download is always converted at that bitrate
+/// and size.
+///
+/// Jellyfin sizes a transcode by its maximum *width* and ignores a maximum height on its own
+/// (checked against Jellyfin 12.4: `maxHeight=360` alone still gave 960×540, `maxWidth=640` gave
+/// 640×360), so both are sent, the width being the height's 16:9 width.
+namespace jf
+
+/// The most the client asks for when playing the original: high enough that the server never
+/// transcodes for bitrate alone.
+pub const ORIGINAL_BITRATE: u32 = 120_000_000
+/// The audio bitrate capped streams and downloads are converted at.
+pub const AUDIO_BITRATE: u32 = 192_000
+
+/// Every quality, best first, as the menus list them.
+pub const QUALITIES: [Quality; 6] = [
+    Quality.Original, Quality.Hd1080High, Quality.Hd1080, Quality.Hd720, Quality.Sd480, Quality.Sd360,
+]
+
+/// The most a quality allows: total bits per second, and the tallest picture.
+@derive(Copy, Eq, Show)
+pub struct QualityCap { pub bitrate: u32, pub height: u32 }
+
+/// `.None` for the original.
+pub fn Quality.cap(q: Quality) -> Option<QualityCap> {
+    match q {
+        .Original => .None
+        .Hd1080High => .Some(QualityCap { bitrate: 20_000_000, height: 1080 })
+        .Hd1080 => .Some(QualityCap { bitrate: 10_000_000, height: 1080 })
+        .Hd720 => .Some(QualityCap { bitrate: 4_000_000, height: 720 })
+        .Sd480 => .Some(QualityCap { bitrate: 1_500_000, height: 480 })
+        .Sd360 => .Some(QualityCap { bitrate: 720_000, height: 360 })
+    }
+}
+
+/// The widest picture: the cap's height at 16:9, rounded up to an even number of pixels.
+pub fn Quality.max_width(q: Quality) -> Option<u32> {
+    let .Some(cap) = q.cap() else { return .None }
+    let width = (cap.height * 16 + 8) / 9
+    .Some(width + width % 2)
+}
+
+/// The most the client takes when streaming at this quality.
+pub fn Quality.max_bitrate(q: Quality) -> u32 {
+    if q.cap() is .Some(cap) { cap.bitrate } else { ORIGINAL_BITRATE }
+}
+
+/// The bitrate to ask the video encoder for: the cap less room for stereo AAC.
+pub fn Quality.video_bitrate(q: Quality) -> Option<u32> {
+    if q.cap() is .Some(cap) { .Some(cap.bitrate - AUDIO_BITRATE) } else { .None }
+}
+
+pub fn Quality.label(q: Quality) -> str {
+    match q {
+        .Original => "Original"
+        .Hd1080High => "1080p · 20 Mbps"
+        .Hd1080 => "1080p · 10 Mbps"
+        .Hd720 => "720p · 4 Mbps"
+        .Sd480 => "480p · 1.5 Mbps"
+        .Sd360 => "360p · 720 kbps"
+    }
+}

@@ -1,0 +1,35 @@
+/// Playback through GStreamer and libass (../../src/player), called from Blood. native/ is the little C
+/// that Blood needs beside them.
+/// The app adds `Dep { name: "jplayer", allow_ffi: true }` and wires `provide { jplayer.Native }`.
+Package {
+    name: "jplayer"
+    deps: [Dep { name: "jf", source: .Path { path: "../jf" } }]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: .Some { value: Ffi {
+        symbols: ["jl_*", "jb_*", "g_*", "gst_*", "ass_*"]
+        common: Link {
+            c_sources: ["native/shared.c", "native/frame.c", "native/macros.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c17", "-Wall", "-Wextra"]
+            libs: ["gstapp-1.0", "gstvideo-1.0", "gstreamer-1.0", "gobject-2.0", "glib-2.0", "ass"]
+        }
+        macos: Link {
+            c_sources: ["native/hdr.m"]
+            c_flags: ["-fobjc-arc", "-I/opt/homebrew/include", "-I/opt/homebrew/include/gstreamer-1.0", "-I/opt/homebrew/include/glib-2.0", "-I/opt/homebrew/lib/glib-2.0/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+            frameworks: ["AppKit", "AVFoundation", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "QuartzCore", "VideoToolbox"]
+        }
+        linux: Link {
+            c_flags: ["-I/usr/include/gstreamer-1.0", "-I/usr/include/glib-2.0", "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include", "-I/usr/local/include"]
+            libs: ["m", "pthread"]
+            ld_flags: ["-L/usr/lib/x86_64-linux-gnu", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+        // GStreamer's MSVC build goes where it's told, so it's found through the environment. With ROOT its
+        // folder, INCLUDE needs ROOT/include, ROOT/include/gstreamer-1.0, ROOT/include/glib-2.0 and
+        // ROOT/lib/glib-2.0/include, LIB needs ROOT/lib, and PATH ROOT/bin.
+        windows: Link {
+            c_sources: ["native/hdr_win.c"]
+            libs: ["d3d11", "dxgi", "dcomp", "d3dcompiler", "user32"]
+        }
+    } }
+}

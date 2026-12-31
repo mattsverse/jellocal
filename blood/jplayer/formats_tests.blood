@@ -1,0 +1,39 @@
+namespace jplayer
+
+test "only what a plugin takes is listed" {
+    let f = detect({ c => c.starts_with("video/x-matroska") }, { c => c == "video/x-h264" || c.starts_with("audio/x-opus") }, false)
+    assert f.containers == ["mkv"]
+    assert f.video == ["h264"]
+    assert f.audio[0] == "opus"
+    assert f.audio.contains("pcm_s16le")
+    assert !f.audio.contains("aac")
+    assert f.eight_bit_only == ["h264"]
+    assert !f.hls
+}
+
+test "HLS needs hlsdemux and MPEG-TS" {
+    assert !detect({ _ => false }, { _ => true }, true).hls
+    assert !detect({ c => c == "video/mpegts" }, { _ => true }, false).hls
+    assert detect({ c => c == "video/mpegts" }, { _ => true }, true).hls
+}
+
+test "a decoder taking 10-bit lifts the 8-bit limit" {
+    let f = detect({ _ => true }, { c => c.starts_with("video/x-h264") }, false)
+    assert f.video.contains("h264")
+    assert f.eight_bit_only.is_empty()
+}
+
+test "nothing installed lists nothing but PCM" {
+    let f = detect({ _ => false }, { _ => false }, false)
+    assert f.containers.is_empty() && f.video.is_empty()
+    for a in f.audio { assert a.starts_with("pcm_") }
+}
+
+/// Reads the real registry; the base and good plugins are what this package can't do without.
+test "the registry lists the good plugins" {
+    provide { Native } {
+        let f = installed()
+        assert f.containers.contains("mkv") && f.containers.contains("wav")
+        assert f.audio.contains("flac")
+    }
+}

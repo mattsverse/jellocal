@@ -1,0 +1,47 @@
+/// Playback speed: the steps the player offers, from half speed to double. A speed is a percentage,
+/// so settings and comparisons stay exact.
+namespace jf
+
+/// The steps, slowest first.
+pub const SPEEDS: [u16; 7] = [50, 75, 100, 125, 150, 175, 200]
+pub const NORMAL_SPEED: u16 = 100
+
+/// The step nearest `percent` (the slower one on a tie), for a saved value that isn't a step (an
+/// edited settings file).
+pub fn snap_speed(percent: u16) -> u16 {
+    let best = SPEEDS[0]
+    for s in SPEEDS {
+        if speed_gap(s, percent) < speed_gap(best, percent) { best = s }
+    }
+    best
+}
+
+priv fn speed_gap(a: u16, b: u16) -> u16 { if a > b { a - b } else { b - a } }
+
+/// How many times faster than normal: 1.5 for 1.5×.
+pub fn speed_factor(percent: u16) -> f64 { percent.to_f64() / 100.0 }
+
+/// "1×", "0.75×", "1.5×".
+pub fn speed_label(percent: u16) -> str {
+    let (whole, hundredths) = (percent / 100, percent % 100)
+    if hundredths == 0 { return "$whole×" }
+    if hundredths % 10 == 0 { return "$whole.${hundredths / 10}×" }
+    "$whole.${two_digits(hundredths.to_u64())}×"
+}
+
+/// The next step up, or this one at the top.
+pub fn faster(percent: u16) -> u16 {
+    for s in SPEEDS {
+        if s > percent { return s }
+    }
+    percent
+}
+
+/// The next step down, or this one at the bottom.
+pub fn slower(percent: u16) -> u16 {
+    let below = percent
+    for s in SPEEDS {
+        if s < percent { below = s }
+    }
+    below
+}

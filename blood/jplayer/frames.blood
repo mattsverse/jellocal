@@ -1,0 +1,244 @@
+/// A decoded frame's way to the screen: which of the three it takes, what its colours are, and HDR brought
+/// down to SDR. native/frame.c maps the pixels and calls VideoToolbox. All on the streaming thread, not the
+/// UI's.
+///
+/// Blood UI samples 8-bit BGRA. A VideoToolbox frame stays on the GPU, which draws it into a BGRA
+/// CVPixelBuffer that Blood UI then samples in place; anything else is converted by the CPU. Blood UI has
+/// no HDR path, so PQ and HLG are brought down to SDR: by VideoToolbox, or by [[tone_pair]], since
+/// GStreamer's own converter has no tone mapping (its PQ white would come out at 2% grey). On macOS and
+/// Windows a player may keep them as they are instead, for hdr.blood to show around Blood UI.
+namespace jplayer
+
+/// How bright a stream was made to be, in cd/m2 and 0.0001 cd/m2; 0 for what it doesn't say.
+@repr(C) @derive(Copy)
+priv struct Light { max_cll: u32 = 0, mastering_max: u32 = 0 }
+
+/// What a stream's caps say of it. The colours are GstVideoColorimetry's.
+@repr(C) @derive(Copy)
+priv struct Stream {
+    width: u32 = 0, height: u32 = 0
+    /// Bits to a sample.
+    depth: u32 = 0
+    /// Whether it's P010; NV12 otherwise.
+    p010: u32 = 0
+    range: u32 = 0, matrix: u32 = 0, transfer: u32 = 0, primaries: u32 = 0
+    light: Light = Light {}
+    /// Ours: whether it's PQ or HLG, and whether [[tables_for]] it have been handed over.
+    hdr: u32 = 0
+    tabled: u32 = 0
+}
+
+priv const FULL_RANGE: u32 = 1
+priv const VIDEO_RANGE: u32 = 2
+priv const MATRIX_BT709: u32 = 3
+priv const MATRIX_BT601: u32 = 4
+priv const TRANSFER_BT709: u32 = 5
+priv const TRANSFER_PQ: u32 = 14
+priv const TRANSFER_HLG: u32 = 15
+priv const PRIMARIES_BT709: u32 = 1
+
+/// Fills in what the caps leave unsaid (`vtdec` gives no range), as GStreamer does for a stream that says
+/// nothing: SD video is BT.601, the rest BT.709.
+priv fn settled(s: Stream) -> Stream {
+    Stream {
+        range: if s.range == 0 { VIDEO_RANGE } else { s.range }
+        matrix: if s.matrix != 0 { s.matrix } else if s.height > 576 { MATRIX_BT709 } else { MATRIX_BT601 }
+        transfer: if s.transfer == 0 { TRANSFER_BT709 } else { s.transfer }
+        primaries: if s.primaries == 0 { PRIMARIES_BT709 } else { s.primaries }
+        hdr: if s.transfer == TRANSFER_PQ || s.transfer == TRANSFER_HLG { 1 } else { 0 }
+        ..s
+    }
+}
+
+/// How bright an HDR stream's brightest pixel is meant to be: its content light level if it says, else its
+/// mastering display's peak, else 0.
+priv fn peak_nits(light: Light) -> f64 {
+    if light.max_cll != 0 { light.max_cll.to_f64() } else { light.mastering_max.to_f64() / 10_000.0 }
+}
+
+/// Turns a sample into a picture, by the best way it can go. 0 when it can't.
+priv fn picture_from(converter: u64, sample: u64, keep_hdr: bool, mut raw: RawFrame) -> u64 needs { Native } {
+    let s = Stream {}
+    let known = Native.stream(converter, sample, mut s)
+    if known == 0 { return 0 }
+    if known == 2 {
+        s = settled(s)
+        Native.settle(converter, s)
+    }
+    if s.width < 1 || s.height < 1 || s.width > 16_384 || s.height > 16_384 { return 0 }
+    raw.width = s.width
+    raw.height = s.height
+    raw.flags = (if s.hdr != 0 { HDR } else { 0 }) | (if s.depth > 8 { TEN_BIT } else { 0 })
+    if keep_hdr && s.hdr != 0 && s.p010 != 0 {
+        let in_place: u32 = 0
+        let kept = Native.keep(converter, sample, mut in_place)
+        if kept != 0 {
+            raw.flags |= KEPT_HDR | (if in_place != 0 { IN_PLACE } else { 0 }) | (if s.transfer == TRANSFER_HLG { HLG } else { 0 })
+                | (if s.range == FULL_RANGE { FULL_CODES } else { 0 })
+            raw.peak = std.num.min(peak_nits(s.light), 10_000.0).to_u32()
+            return kept
+        }
+    }
+    let drawn = Native.on_gpu(converter, sample)
+    if drawn != 0 {
+        raw.flags |= IN_PLACE
+        return drawn
+    }
+    if s.hdr != 0 && s.tabled == 0 {
+        let tables = tables_for(s.transfer == TRANSFER_HLG, peak_nits(s.light))
+        if s.p010 != 0 { Native.set_tables_p010(converter, tables, Native.tone_p010()) } else { Native.set_tables_nv12(converter, tables, Native.tone_nv12()) }
+        s.tabled = 1
+        Native.settle(converter, s)
+    }
+    Native.on_cpu(converter, sample)
+}
+
+// ---- Tone mapping ----
+
+/// What SDR white is in HDR (ITU-R BT.2408).
+priv const WHITE_NITS: f64 = 203.0
+/// Steps of SDR light from black to white.
+priv const LIGHT_STEPS: i32 = 4096
+
+/// By 10-bit R'G'B' code: its light, 1 being SDR white, and what a pixel whose brightest channel has that
+/// code is scaled by. By step of SDR light: its sRGB code.
+@repr(C)
+priv struct Tables { light: [f32; 1024], gain: [f32; 1024], coded: [u8; 4100] }
+
+/// Leaves shadows and midtones as they are and rolls the rest off towards `peak`, which lands on white.
+priv fn roll_off(x: f64, peak: f64) -> f64 {
+    let knee: f64 = 0.5
+    if x <= knee || peak <= 1.0 { return x }
+    let a = -knee * knee * (peak - 1.0) / (knee * knee - 2.0 * knee + peak)
+    let b = (knee * knee - 2.0 * knee * peak + peak) / (peak - 1.0)
+    (b * b + 2.0 * b * knee + knee * knee) / (b - a) * (x + a) / (x + b)
+}
+
+/// The light of a PQ or HLG code from 0 to 1, and what of it is shown.
+priv fn light_of(e: f64, hlg: bool) -> (f64, f64) {
+    if hlg {
+        let light = if e <= 0.5 { e * e / 3.0 } else { (std.f64.exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }
+        // The system gamma of a 1000 cd/m2 display, taken on the brightest channel.
+        return (light, 1000.0 * std.f64.pow(light, 1.2) / WHITE_NITS)
+    }
+    let v = std.f64.pow(e, 1.0 / 78.84375)
+    let light = 10_000.0 * std.f64.pow(std.num.max(v - 0.8359375, 0.0) / (18.8515625 - 18.6875 * v), 1.0 / 0.1593017578125) / WHITE_NITS
+    (light, light)
+}
+
+/// For a stream as bright as `peak` cd/m2, or, not saying, as most are.
+priv fn tables_for(hlg: bool, peak: f64) -> Tables {
+    let t = Tables { light: [0.0; 1024], gain: [0.0; 1024], coded: [0; 4100] }
+    let white = (if peak <= 0.0 { 1000.0 } else { std.num.min(peak, 10_000.0) }) / WHITE_NITS
+    for i in 0u64..1024 {
+        let (light, shown) = light_of(i.to_f64() / 1023.0, hlg)
+        t.light[i] = light.to_f32()
+        t.gain[i] = if light > 0.0 { (roll_off(shown, white) / light).to_f32() } else { 0.0 }
+    }
+    for i in 0u64..4097 {
+        let l = i.to_f64() / LIGHT_STEPS.to_f64()
+        t.coded[i] = (255.0 * (if l <= 0.0031308 { 12.92 * l } else { 1.055 * std.f64.pow(l, 1.0 / 2.4) - 0.055 }) + 0.5).to_u8()
+    }
+    t
+}
+
+/// Which rows of a frame to map, and how its planes lie: strides are in samples.
+@repr(C) @derive(Copy)
+priv struct Rows { width: u32, from: u32, to: u32, full: u32, luma_stride: u32, chroma_stride: u32, out_stride: u32, pad: u32 = 0 }
+
+@inline(always) priv fn clamped(v: i32, most: i32) -> u64 { (if v < 0 { 0 } else if v > most { most } else { v }).to_u64() }
+@inline(always) priv fn step_of(light: f32) -> u64 { clamped((light * 4096.0 + 0.5).to_i32(), LIGHT_STEPS) }
+
+/// One pixel of BT.2020 YCbCr, from 10-bit codes less their zeroes, as sRGB BGRA.
+///
+/// This is what the CPU spends its time on for HDR it decodes itself. The tables are fixed arrays and each
+/// index is clamped to them, so no bounds check is left; it's faster than the C it replaced.
+@inline(always) @overflow(wrap)
+priv fn tone(t: Tables, l: f32, u: f32, v: f32) -> u32 {
+    let r = clamped((l + 1.4746 * v + 0.5).to_i32(), 1023)
+    let g = clamped((l - 0.16455313 * u - 0.57135313 * v + 0.5).to_i32(), 1023)
+    let b = clamped((l + 1.8814 * u + 0.5).to_i32(), 1023)
+    let gain = t.gain[std.num.max(std.num.max(r, g), b)]
+    let (red, green, blue) = (t.light[r] * gain, t.light[g] * gain, t.light[b] * gain)
+    // BT.2020 primaries to BT.709's.
+    let r8 = t.coded[step_of(1.660491 * red - 0.587641 * green - 0.072850 * blue)].to_u32()
+    let g8 = t.coded[step_of(-0.124550 * red + 1.132900 * green - 0.008349 * blue)].to_u32()
+    let b8 = t.coded[step_of(-0.018151 * red - 0.100579 * green + 1.118730 * blue)].to_u32()
+    0xff000000 | r8 << 16 | g8 << 8 | b8
+}
+
+/// What takes 10-bit codes to 0..1023: black's code, and the scales of luma and chroma.
+@derive(Copy)
+priv struct Range { black: i32, luma: f32, chroma: f32 }
+priv fn range_of(full: u32) -> Range {
+    if full != 0 { Range { black: 0, luma: 1.0, chroma: 1.0 } } else { Range { black: 64, luma: 1023.0 / 876.0, chroma: 1023.0 / 896.0 } }
+}
+
+/// The two pixels that share a chroma sample. `x` is the first's column.
+@inline(always) @overflow(wrap)
+priv fn tone_pair(t: Tables, k: Range, first: i32, second: i32, cb: i32, cr: i32) -> (u32, u32) {
+    let u = (cb - 512).to_f32() * k.chroma
+    let v = (cr - 512).to_f32() * k.chroma
+    (tone(t, (first - k.black).to_f32() * k.luma, u, v), tone(t, (second - k.black).to_f32() * k.luma, u, v))
+}
+
+@overflow(wrap)
+priv fn tone_row_p010(t: Tables, k: Range, luma: [u16], chroma: [u16], mut out: [u32]) {
+    let even = std.num.min(std.num.min(luma.len(), chroma.len()), out.len()) & ~1u64
+    let x: u64 = 0
+    while x + 1 < even {
+        let (a, b) = tone_pair(t, k, (luma[x] >> 6).to_i32(), (luma[x + 1] >> 6).to_i32(), (chroma[x] >> 6).to_i32(), (chroma[x + 1] >> 6).to_i32())
+        out[x] = a
+        out[x + 1] = b
+        x += 2
+    }
+    if x < out.len() {
+        let last = (luma[x] >> 6).to_i32()
+        out[x] = tone_pair(t, k, last, last, (chroma[x] >> 6).to_i32(), (chroma[x + 1] >> 6).to_i32()).0
+    }
+}
+
+@overflow(wrap)
+priv fn tone_row_nv12(t: Tables, k: Range, luma: [u8], chroma: [u8], mut out: [u32]) {
+    let even = std.num.min(std.num.min(luma.len(), chroma.len()), out.len()) & ~1u64
+    let x: u64 = 0
+    while x + 1 < even {
+        let (a, b) = tone_pair(t, k, luma[x].to_i32() << 2, luma[x + 1].to_i32() << 2, chroma[x].to_i32() << 2, chroma[x + 1].to_i32() << 2)
+        out[x] = a
+        out[x + 1] = b
+        x += 2
+    }
+    if x < out.len() {
+        let last = luma[x].to_i32() << 2
+        out[x] = tone_pair(t, k, last, last, chroma[x].to_i32() << 2, chroma[x + 1].to_i32() << 2).0
+    }
+}
+
+/// Where row `y` starts and ends in a plane, `samples` wide.
+@inline(always) priv fn span(y: u32, stride: u32, samples: u32) -> (u64, u64) {
+    let from = y.to_u64() * stride.to_u64()
+    (from, from + samples.to_u64())
+}
+
+/// native/frame.c calls these from a few threads at once, each with its own rows and `out` for them alone.
+@c_fn("jb_tone_p010")
+priv fn tone_p010(t: Tables, luma: [u16], chroma: [u16], mut out: [u32], rows: Rows) {
+    let k = range_of(rows.full)
+    for y in rows.from..rows.to {
+        let l = span(y, rows.luma_stride, rows.width)
+        let c = span(y / 2, rows.chroma_stride, (rows.width + 1) & ~1u32)
+        let o = span(y - rows.from, rows.out_stride, rows.width)
+        tone_row_p010(t, k, luma[l.0..l.1], chroma[c.0..c.1], mut out[o.0..o.1])
+    }
+}
+
+@c_fn("jb_tone_nv12")
+priv fn tone_nv12(t: Tables, luma: [u8], chroma: [u8], mut out: [u32], rows: Rows) {
+    let k = range_of(rows.full)
+    for y in rows.from..rows.to {
+        let l = span(y, rows.luma_stride, rows.width)
+        let c = span(y / 2, rows.chroma_stride, (rows.width + 1) & ~1u32)
+        let o = span(y - rows.from, rows.out_stride, rows.width)
+        tone_row_nv12(t, k, luma[l.0..l.1], chroma[c.0..c.1], mut out[o.0..o.1])
+    }
+}

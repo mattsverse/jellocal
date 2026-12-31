@@ -1,0 +1,247 @@
+/// Drives the app without a window: a scene measured with fixed-width text, keys as typed, and the
+/// server's answers given by hand.
+namespace jellocal
+
+struct Rig { s: App, sc: ui.Scene<Msg>, sh: ui.FakeShell = ui.FakeShell {} }
+
+fn film(n: u64) -> jf.Item { jf.Item { id: "f$n", name: "Film $n", kind: "Movie", media_type: .Some("Video"), server_id: "srv", run_time_ticks: .Some(60_000_000_000) } }
+fn films(from: u64, to: u64) -> Vec<jf.Item> { [film(n) for n in from..to] }
+fn shelf_of(id: str, kind: str) -> jf.Item { jf.Item { id: id.clone(), name: id.clone(), kind: "CollectionFolder", collection_type: .Some(kind.clone()), is_folder: true, server_id: "srv" } }
+fn account(id: str) -> jf.Session { jf.Session { server_url: "http://$id", server_id: id.clone(), server_name: id.clone(), user_id: "u", user_name: "u", can_download: true } }
+
+/// Signed in, with two libraries and seven films under Continue watching.
+fn Rig.new() -> Rig needs { std.sys.Fs, jplayer.Native } {
+    let g = Rig { s: App { paths: jstore.Paths { root: "/nowhere/jellocal" }, now_ms: 1_700_000_000_000 }, sc: ui.Scene.open<Msg>(512, 1100.0, 720.0) }
+    g.s.sessions = [account("srv")]
+    g.s.use_account(account("srv"), "token")
+    g.say(Done.Libraries(.Ok([shelf_of("movies", "movies"), shelf_of("shows", "tvshows")])))
+    g.say(Done.Resume(.Ok(films(0, 7))))
+    g.settle()
+    g
+}
+
+/// An answer to the account in use.
+fn Rig.say(mut g: Rig, move done: Done) { g.s.land(Answer { generation: g.s.generation, done: move done }) }
+
+/// Draws until nothing is left to follow, as the main loop does.
+fn Rig.settle(mut g: Rig) needs { std.sys.Fs, jplayer.Native } {
+    for _i in 0..12 {
+        g.sc.invalidate()
+        let _ = g.sc.step_with(g.s, mut g.sh, ui.OutlineText {}, draw)
+        let was = (g.s.focus.shown, g.s.focus.typing, g.s.menu_at is .Some(_))
+        follow(mut g.s, mut g.sc)
+        if g.s.focus.wanted is .Some(id) { g.feed(ui.Input.Focus { id }) }
+        else if g.s.focus.way is .None && was == (g.s.focus.shown, g.s.focus.typing, g.s.menu_at is .Some(_)) { return }
+    }
+}
+
+fn Rig.feed(mut g: Rig, ev: ui.Input) needs { std.sys.Fs, jplayer.Native } {
+    g.sc.input_with(mut g.s, ev, draw) { mut s, move m, move cmds => s.typed.push(move m); cmds }
+    let typed = std.mem.take(mut g.s.typed)
+    for m in move typed { g.s.on(move m); g.s.turn_player() }
+}
+
+fn Rig.key(mut g: Rig, k: ui.KeyIn) needs { std.sys.Fs, jplayer.Native } { g.feed(ui.Input.Key { key: k }); g.settle() }
+fn Rig.keys(mut g: Rig, k: ui.KeyIn, n: u64) needs { std.sys.Fs, jplayer.Native } { for _i in 0..n { g.key(k) } }
+
+/// Opens the films library, with `n` of its films listed.
+fn Rig.library(mut g: Rig, n: u64) -> Ref needs { std.sys.Fs, jplayer.Native } {
+    let at = g.s.by_id.get_cloned("movies") ?? Ref {}
+    g.s.on(Msg.Open(at))
+    let load = if g.s.folders.get_view(at) is .Some(f) { f.load } else { 0 }
+    g.say(Done.Listing { id: "movies", at: 0, load, answer: .Ok(jf.Items { items: films(0, n), total_record_count: n }), order: [] })
+    g.settle()
+    at
+}
+
+/// The film whose card has focus.
+fn Rig.focused(g: Rig) -> str {
+    let d = g.sc.slab.v.decl
+    let .Some(node) = d.find(g.sc.focused()) else { return "" }
+    let i = node.to_u64()
+    let words = std.text.from_utf8_lossy(d.bytes.view_of()[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()])
+    if words.starts_with("Resume ") { "${words[7..words.len()]}" } else if words.starts_with("Film") { words } else { "" }
+}
+
+test "the arrows go down a long library, scrolling it, and back brings the card and the place back" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let _ = g.library(200)
+        g.key(.Down)
+        for _i in 0..40 { if g.focused().is_empty() { g.key(.Down) } }
+        let first = g.focused()
+        assert first == "Film 0"
+        g.keys(.Down, 9)
+        assert g.focused() == "Film ${9 * g.s.columns}"
+        assert g.s.list.offset() > 0
+        let top = g.s.list.offset()
+        g.key(.Right)
+        assert g.focused() == "Film ${9 * g.s.columns + 1}"
+        g.key(.Enter)
+        assert g.s.page() is .Detail(_)
+        g.key(.Escape)
+        assert g.s.page() is .Folder(_)
+        assert g.s.list.offset() == top
+        assert g.focused() == "Film ${9 * g.s.columns + 1}"
+        g.keys(.Up, 9)
+        assert g.focused() == "Film 1"
+        assert g.s.list.offset() < top
+    }
+}
+
+test "a row wider than the window goes along as focus passes its end" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.key(.Down)
+        assert g.focused() == "Film 0"
+        // Seen, not only had: a ring is drawn round it.
+        assert g.sc.slab.v.decl.find(g.sc.slab.v.decl.id[g.sc.slab.v.decl.parent[(g.sc.slab.v.decl.find(g.sc.focused()) ?? 0).to_u64()].to_u64()].child("ring")) is .Some(_)
+        g.keys(.Right, 6)
+        assert g.focused() == "Film 6"
+        // The row's end is an end.
+        g.key(.Right)
+        assert g.focused() == "Film 6"
+        g.keys(.Left, 6)
+        assert g.focused() == "Film 0"
+    }
+}
+
+fn swipe(mut s: App, row: str, dx: f32) needs { std.sys.Fs, jplayer.Native } { s.on(Msg.Swipe { row: row.clone(), dx, card: 100.0, last: 5 }) }
+
+test "a trackpad takes a row along by as many cards as it moves over" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let row = "home/resume"
+        for _i in 0..9 { swipe(mut g.s, row, 10.0) }
+        assert g.s.slid.get_cloned(row) is .None
+        swipe(mut g.s, row, 10.0)
+        assert g.s.slid.get_cloned(row) == .Some(1)
+        // What was left over goes on; turning round starts over.
+        swipe(mut g.s, row, 250.0)
+        assert g.s.slid.get_cloned(row) == .Some(3)
+        swipe(mut g.s, row, 50.0)
+        assert g.s.slid.get_cloned(row) == .Some(4)
+        swipe(mut g.s, row, 90.0)
+        swipe(mut g.s, row, -90.0)
+        assert g.s.slid.get_cloned(row) == .Some(4)
+        swipe(mut g.s, row, -10.0)
+        assert g.s.slid.get_cloned(row) == .Some(3)
+        // Past its end is its end, so going back shows at once.
+        swipe(mut g.s, row, 900.0)
+        assert g.s.slid.get_cloned(row) == .Some(5)
+        swipe(mut g.s, row, -100.0)
+        assert g.s.slid.get_cloned(row) == .Some(4)
+        // What a trackpad left over isn't a wheel's.
+        swipe(mut g.s, row, -90.0)
+        g.s.on(Msg.Swipe { row: row.clone(), dx: -20.0, card: 20.0, last: 5 })
+        assert g.s.slid.get_cloned(row) == .Some(3)
+    }
+}
+
+test "a card that leaves Continue watching gives its focus to one beside it" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.key(.Down)
+        g.key(.Right)
+        let at = g.s.by_id.get_cloned("f1") ?? Ref {}
+        g.s.on(Msg.Mark { at, played: true })
+        g.settle()
+        assert g.focused().starts_with("Film")
+        assert g.focused() != "Film 1"
+        assert g.s.items[at.at()].played()
+    }
+}
+
+test "typing keeps a field's own keys, and elsewhere Backspace goes back" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.on(Msg.Go(Page.Search))
+        g.settle()
+        // Ready to type in as it opens.
+        assert g.s.focus.typing
+        g.s.on(Msg.Typed("abc"))
+        g.settle()
+        g.key(.Backspace)
+        assert g.s.page() == Page.Search
+        g.s.on(Msg.Go(Page.Settings))
+        g.settle()
+        g.key(.Down)
+        assert !g.s.focus.typing
+        g.key(.Backspace)
+        assert g.s.page() == Page.Search
+    }
+}
+
+test "under a dialog the arrows stay in it" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        g.s.on(Msg.AskSignOut(0))
+        g.settle()
+        g.key(.Down)
+        g.keys(.Right, 3)
+        let d = g.sc.slab.v.decl
+        let .Some(node) = d.find(g.sc.focused()) else { assert false; return }
+        let .Some(page) = d.find(ui.key("window").child("root")) else { assert false; return }
+        assert node.to_u64() >= d.end[page.to_u64()].to_u64()
+        // And it's in the middle of the window.
+        assert g.s.focus.at.y > 200.0 && g.s.focus.at.y < 520.0
+        g.key(.Escape)
+        assert g.s.confirm_sign_out is .None
+    }
+}
+
+test "a series has a page of its own, with its seasons on it" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let at = g.s.keep(jf.Item { id: "s", name: "Series", kind: "Series", is_folder: true, server_id: "srv", overview: .Some("About it") })
+        g.s.on(Msg.Open(at))
+        let load = if g.s.folders.get_view(at) is .Some(f) { f.load } else { 0 }
+        g.say(Done.Listing { id: "s", at: 0, load, answer: .Ok(jf.Items { items: [jf.Item { id: "s1", name: "Season 1", kind: "Season", is_folder: true, server_id: "srv" }], total_record_count: 1 }), order: [] })
+        g.settle()
+        let all = std.text.from_utf8_lossy(g.sc.slab.v.decl.bytes)
+        assert all.contains("About it") && all.contains("Seasons") && all.contains("Season 1")
+    }
+}
+
+test "every page draws in light and dark" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        for dark in [true, false] {
+            g.s.dark = dark
+            for p in [Page.Home, Page.Downloads, Page.Settings, Page.Search] { g.s.on(Msg.Go(p)); g.settle(); assert g.sc.node_count() > 10 }
+        }
+    }
+}
+
+test "a menu opens by its button, takes the arrows, and scrolls a list longer than the window" {
+    provide { std.sys.Host, jplayer.Native } {
+        let g = Rig.new()
+        let at = g.library(3)
+        g.s.options.insert(at, jf.FilterOptions { genres: ["Genre $n" for n in 0..90u64] })
+        g.key(.Down)
+        // The first control on the page is the Sort button.
+        g.key(.Enter)
+        assert g.s.menu == Menu.Sort(at)
+        assert (g.s.menu_at is .Some(r)) && r.y >= TITLEBAR && r.y < TITLEBAR + TOOLBAR
+        g.keys(.Down, 2)
+        // Its first row is right under the button.
+        let by = g.s.menu_at ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let top: f32 = 1.0e6
+        let d = g.sc.slab.v.decl
+        let .Some(page) = d.find(ui.key("window").child("root")) else { assert false; return }
+        for i in d.end[page.to_u64()].to_u64()..d.len() { if (d.kind[i] is .Button) && g.sc.rect_of(d.id[i]) is .Some(r) { top = top.min(r.y) } }
+        assert top >= by.y + by.h && top < by.y + by.h + 30.0
+        g.key(.Enter)
+        assert g.s.menu == Menu.None
+        assert g.s.view_of(at).sort == jf.Sort.DateAdded
+        g.s.on(Msg.Open_(Menu.Genres(at)))
+        g.settle()
+        g.keys(.Down, 60)
+        assert g.s.menu_state.highlighted == Option<u32>.Some(59)
+        let words = std.text.from_utf8_lossy(g.sc.slab.v.decl.bytes)
+        assert words.contains("Genre 59") && !words.contains("Genre 1Genre")
+        assert g.s.menu_top + g.s.menu_fit() == 60
+        g.key(.Escape)
+        assert g.s.menu == Menu.None && g.s.page() == Page.Folder(at)
+    }
+}

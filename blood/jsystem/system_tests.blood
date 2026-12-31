@@ -1,0 +1,68 @@
+/// Through the real queue. One test, as there's one queue and tests run side by side.
+namespace jsystem
+
+priv fn next_key(mut s: System, now: u64) -> Option<PadKey> needs { Native } {
+    if poll_at(mut s, now) is .Some(.Pad(key)) { .Some(key) } else { .None }
+}
+
+test "events come out in order, and only a window in front hears a controller" {
+    provide { Native } {
+        let s = System {}
+        Native.push(MEDIA, 2, 0.0)
+        Native.push(APPEARANCE, 0, 1.0)
+        Native.push(PRESS, 4, 0.0)
+        Native.push(RELEASE, 4, 0.0)
+        assert poll_at(mut s, 0) == .Some(.Media(.Toggle))
+        assert poll_at(mut s, 0) == .Some(.Dark(true))
+        assert poll_at(mut s, 0) == .Some(.Pad(.Return))
+        assert poll_at(mut s, 0) == .None
+
+        // A direction repeats, unless letting go was already waiting.
+        Native.push(AXIS, 1, -0.9)
+        assert next_key(mut s, 0) == .Some(.Down) && s.next_repeat() == .Some(REPEAT_DELAY)
+        assert next_key(mut s, REPEAT_DELAY) == .Some(.Down)
+        assert next_key(mut s, REPEAT_DELAY) == .None
+        Native.push(AXIS, 1, 0.0)
+        assert next_key(mut s, 10 * REPEAT_DELAY) == .None && s.next_repeat() == .None
+
+        // Behind another window, presses are dropped but what's held is still followed.
+        s.set_focused(false)
+        Native.push(PRESS, 4, 0.0)
+        Native.push(PRESS, 0, 0.0)
+        Native.push(MEDIA, 3, 0.0)
+        assert poll_at(mut s, 0) == .Some(.Media(.Next))
+        assert poll_at(mut s, 10 * REPEAT_DELAY) == .None && s.next_repeat() == .None
+        Native.push(RELEASE, 0, 0.0)
+        assert poll_at(mut s, 0) == .None
+        s.set_focused(true)
+        assert poll_at(mut s, 10 * REPEAT_DELAY) == .None
+
+        // More than the queue holds forgets them, and what was held with them.
+        Native.push(PRESS, 3, 0.0)
+        assert next_key(mut s, 0) == .Some(.Right)
+        for _ in 0..257 { Native.push(RELEASE, 4, 0.0) }
+        assert poll_at(mut s, 0) == .None && s.next_repeat() == .None
+
+        // The picker's answer comes with its text, one event's at a time. Only Linux gives a URI.
+        let linux = std.os.target() is .Linux
+        let picked = if linux { "file:///usr" } else { "/Films é" }
+        let path = if linux { "/usr" } else { "/Films é" }
+        Native.push_text(FOLDER, PICKED, picked)
+        Native.push_text(NOT_OPENED, 0, "https://example.org/é")
+        Native.push_text(FOLDER, CANCELLED, "")
+        Native.push_text(FOLDER, 2, "")
+        if linux { Native.push_text(FOLDER, PICKED, "https://example.org/") }
+        s.picking = true
+        assert poll_at(mut s, 0) == .Some(.FolderPicked(path.clone())) && !s.picking
+        assert poll_at(mut s, 0) == .Some(.NotOpened("https://example.org/é"))
+        assert poll_at(mut s, 0) == .Some(.FolderCancelled)
+        assert poll_at(mut s, 0) == .Some(.FolderFailed)
+        if linux { assert poll_at(mut s, 0) == .Some(.FolderFailed) }
+
+        // And isn't forgotten with the rest when the queue is full.
+        Native.push_text(FOLDER, PICKED, picked)
+        for _ in 0..600 { Native.push(RELEASE, 4, 0.0) }
+        assert poll_at(mut s, 0) == .Some(.FolderPicked(path))
+        assert poll_at(mut s, 0) == .None
+    }
+}

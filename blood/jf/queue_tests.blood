@@ -1,0 +1,80 @@
+namespace jf
+
+priv fn episode_of(id: str, series: str, season: i32, n: i32) -> Item {
+    Item {
+        id: id.clone(), name: "Episode $n", kind: "Episode"
+        series_id: .Some(series.clone()), series_name: .Some("Show $series")
+        parent_index_number: .Some(season), index_number: .Some(n)
+    }
+}
+
+priv fn track_of(id: str, album_id: Option<str>, album: str, n: i32) -> Item {
+    Item { id: id.clone(), name: "Track $n", kind: "Audio", album_id: album_id.clone(), album: .Some(album.clone()), index_number: .Some(n) }
+}
+
+priv fn downloads_of(items: Vec<Item>) -> Vec<DownloadRecord> { [DownloadRecord { item: i.clone(), server_id: "s" } for i in items] }
+
+/// The items' ids, joined.
+priv fn ids_of(items: Vec<Item>) -> str {
+    let ids: Vec<str> = [i.id.clone() for i in items]
+    std.text.join(ids, " ")
+}
+
+test "the card shows at the credits or before the end" {
+    // Unmarked: the countdown runs to the end.
+    assert up_next(1800.0, .None) == Option<UpNext>.Some(UpNext { show_at: 1780.0, advance_at: 1800.0 })
+    // Marked credits: the countdown starts with them and skips the rest.
+    assert up_next(1800.0, .Some(1700.0)) == Option<UpNext>.Some(UpNext { show_at: 1700.0, advance_at: 1720.0 })
+    // Short credits: never past the end.
+    assert up_next(1800.0, .Some(1795.0)) == Option<UpNext>.Some(UpNext { show_at: 1795.0, advance_at: 1800.0 })
+    assert up_next(10.0, .None) == Option<UpNext>.Some(UpNext { show_at: 0.0, advance_at: 10.0 })
+    // An outro past the end is ignored.
+    assert up_next(1800.0, .Some(2000.0)) == Option<UpNext>.Some(UpNext { show_at: 1780.0, advance_at: 1800.0 })
+    assert up_next(0.0, .None) is .None && up_next(std.f64.NAN, .None) is .None
+}
+
+test "the credits start at the first outro" {
+    assert credits_start([]) is .None
+    let s: Vec<Segment> = [Segment { kind: "Intro", start_ticks: 100_000_000 }]
+    assert credits_start(s) is .None
+    s.push(Segment { kind: "Outro", start_ticks: 17_500_000_000 })
+    s.push(Segment { kind: "Outro", start_ticks: 17_000_000_000 })
+    assert credits_start(s) == Option<f64>.Some(1700.0)
+}
+
+test "neighbours skip what cannot play" {
+    let list: Vec<Item> = [episode_of("a", "s", 1, 1), episode_of("b", "s", 1, 2), episode_of("c", "s", 2, 1), episode_of("d", "s", 2, 2)]
+    // Across the season boundary.
+    assert neighbours(list, "b", { _ => true }) == Neighbours { previous: .Some(0), next: .Some(2) }
+    assert neighbours(list, "d", { _ => true }) == Neighbours { previous: .Some(2) }
+    assert neighbours(list, "a", { i => i.id == "d" }) == Neighbours { next: .Some(3) }
+    assert neighbours(list, "zzz", { _ => true }) == Neighbours {}
+}
+
+test "downloaded episodes follow their series in order" {
+    let d = downloads_of([
+        episode_of("s2e1", "x", 2, 1), episode_of("s1e2", "x", 1, 2), episode_of("s1e1", "x", 1, 1),
+        episode_of("other", "y", 1, 1), track_of("t1", .Some("al"), "Album", 1),
+    ])
+    assert ids_of(downloaded_sequence(d, "s", episode_of("s1e2", "x", 1, 2))) == "s1e1 s1e2 s2e1"
+    // A streamed episode is placed among the downloads, so those either side of it play next.
+    let streamed = downloaded_sequence(d, "s", episode_of("s1e3", "x", 1, 3))
+    assert ids_of(streamed) == "s1e1 s1e2 s1e3 s2e1"
+    assert neighbours(streamed, "s1e3", { i => i.id != "s1e3" }) == Neighbours { previous: .Some(1), next: .Some(3) }
+}
+
+test "downloaded tracks follow their album, and older ones match by name" {
+    let d = downloads_of([
+        track_of("t2", .Some("al"), "Album", 2), track_of("t1", .None, "Album", 1), track_of("t3", .Some("al"), "Album", 3),
+        track_of("o1", .Some("other"), "Other", 1), track_of("o2", .Some("other2"), "Album", 1),
+    ])
+    // An album id that differs is another album with the same name.
+    assert ids_of(downloaded_sequence(d, "s", track_of("t2", .Some("al"), "Album", 2))) == "t1 t2 t3"
+    assert ids_of(downloaded_sequence(d, "s", Item { id: "m", kind: "Movie" })) == "m"
+}
+
+test "another server's downloads are not up next" {
+    let d = downloads_of([episode_of("e1", "x", 1, 1), episode_of("e3", "x", 1, 3)])
+    d.push(DownloadRecord { item: episode_of("e2", "x", 1, 2), server_id: "t" })
+    assert ids_of(downloaded_sequence(d, "s", episode_of("e1", "x", 1, 1))) == "e1 e3"
+}

@@ -1,0 +1,31 @@
+namespace jupdate
+
+priv fn v(s: str) -> Version {
+    let .Some(version) = Version.parse(s) else { return Version {} }
+    version
+}
+
+test "versions parse and print" {
+    assert v("1.22.333") == Version { major: 1, minor: 22, patch: 333 }
+    assert "${v("0.10.0")}" == "0.10.0"
+    assert v("0.10.1-nightly.202611180300").nightly == Option<u64>.Some(202_611_180_300)
+    assert "${v("0.10.1-nightly.202611180300")}" == "0.10.1-nightly.202611180300"
+    for bad in ["", "1", "1.2", "1.2.3.4", "1.02.3", "1.2.x", "+1.2.3", "1.2.3-rc.1", "1.2.3-nightly.", "1.2.3-nightly.01",
+        "1.2.3-nightly.1.2", "1.2-nightly.1", "1.2.99999999999999999999"] {
+        assert Version.parse(bad) is .None
+    }
+}
+
+test "versions order numerically" {
+    // Minor compares as a number, major wins, and patch breaks ties.
+    assert v("0.10.0") > v("0.9.9") && v("1.0.0") > v("0.99.99") && v("0.1.1") > v("0.1.0")
+    // A nightly leads up to the next release, comes before it, and goes by its number.
+    assert v("0.1.1-nightly.2") > v("0.1.0") && v("0.1.1-nightly.2") < v("0.1.1")
+    assert v("0.1.1-nightly.10") > v("0.1.1-nightly.9")
+}
+
+test "tags need the v and a stable version" {
+    assert Version.from_tag("v0.2.0") == Option<Version>.Some(v("0.2.0"))
+    assert Version.from_tag("0.2.0") is .None && Version.from_tag("v0.2.0-rc.1") is .None && Version.from_tag("") is .None
+    assert Version.from_tag("v0.2.1-nightly.7") == Option<Version>.Some(v("0.2.1-nightly.7"))
+}

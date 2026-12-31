@@ -1,0 +1,91 @@
+/// Downloads, as the state sees them. The work is jnet's, on workers of its own (main.blood).
+namespace jellocal
+
+pub fn App.key_of(s: App, item: jf.Item) -> jf.DownloadKey {
+    jf.DownloadKey { server_id: if item.server_id.is_empty() { s.server_id() } else { item.server_id.clone() }, item_id: item.id.clone() }
+}
+
+pub fn job_id(key: jf.DownloadKey) -> str { "${key.server_id}/${key.item_id}" }
+
+pub fn App.start_download(mut s: App, at: Ref) {
+    let item = s.items[at.at()].clone()
+    let key = s.key_of(item)
+    if !s.is_here(item) { s.toast = .Some("Switch to ${s.server_name(item.server_id)} to download this."); return }
+    if !s.is_online() { s.toast = .Some("Connect to the server to download."); return }
+    if s.downloads.get(key) is .Some(_) { return }
+    // A cancelled one is still stopping: its worker takes its partial file with it.
+    if s.stopping.contains(job_id(key)) { s.toast = .Some("The cancelled download is still stopping. Try again in a moment."); return }
+    if s.jobs.get_view(job_id(key)) is .Some(j) && j.is_running() { return }
+    // A retry picks up the saved request, so it keeps its quality and its `.part`.
+    let p = if s.downloads.get_pending(key) is .Some(x) { x.to_owned() } else {
+        jf.PendingDownload {
+            server_id: key.server_id.clone(), item: item.clone(), quality: s.settings.download_quality
+            dir: s.paths.downloads_dir(s.settings), language: s.settings.audio_language.clone()
+            audio: s.audio_for(at)
+        }
+    }
+    s.saves.push(Save.Pending(p.clone()))
+    s.downloads.put_pending(p.clone())
+    s.fetch(move p)
+}
+
+/// The audio track a download of `at` keeps: the one picked beside its button, else the preferred
+/// language's, else the server's default.
+pub fn App.audio_for(s: App, at: Ref) -> Option<i32> {
+    let .Some(x) = s.items[at.at()].media_sources.get_view(0) else { return .None }
+    if s.download_audio.get_cloned(at) is .Some(i) { for t in x.audio_tracks() { if t.index == i { return .Some(i) } } }
+    x.pick_audio(s.settings.audio_language)
+}
+
+/// Queues `p` for the download workers.
+pub fn App.fetch(mut s: App, move p: jf.PendingDownload) {
+    let id = "${p.server_id}/${p.item.id}"
+    s.jobs.insert(id, jnet.DownloadJob { item: p.item.clone(), quality: p.quality })
+    s.fetches.push(jnet.DownloadRequest { paths: s.paths.clone(), dir: p.dir.clone(), server_id: p.server_id.clone(), item: p.item.clone(), quality: p.quality, audio: p.audio, language: p.language.clone(), formats: s.formats.clone() })
+}
+
+/// The server in use's downloads that were going when the app last quit.
+pub fn App.resume_downloads(mut s: App) {
+    let again: Vec<jf.PendingDownload> = []
+    for p in s.downloads.pending { if p.server_id == s.server_id() && !s.jobs.contains("${p.server_id}/${p.item.id}") && !s.stopping.contains("${p.server_id}/${p.item.id}") { again.push(p.clone()) } }
+    for p in move again { s.fetch(move p) }
+}
+
+pub fn App.cancel_download(mut s: App, at: Ref) {
+    let key = s.key_of(s.items[at.at()])
+    let id = job_id(key)
+    if s.jobs.remove(id) is .Some(j) && j.is_running() { s.cancels.push(id.clone()); let _ = s.stopping.insert(id) }
+    else if s.downloads.get_pending(key) is .Some(p) {
+        // A failed one's worker is done: its partial file can go now.
+        let left: Vec<jf.PendingDownload> = []
+        for x in s.downloads.pending { if job_id(jstore.pending_key(x)) != id { left.push(x.clone()) } }
+        s.outbox.push(Job.CleanPartials { dirs: [p.dir.clone()], pending: move left })
+    }
+    s.downloads.drop_pending(key)
+    s.saves.push(Save.DropPending(key))
+}
+
+pub fn App.download_ended(mut s: App, id: str, move how: jnet.Downloaded) {
+    if s.stopping.remove(id) { return }
+    match move how {
+        .Finished(rec) => {
+            if s.jobs.remove(id) is .None { return }
+            s.toast = .Some("“${rec.item.name}” is available offline")
+            s.downloads.drop_pending(jf.DownloadKey { server_id: rec.server_id.clone(), item_id: rec.item.id.clone() })
+            s.saves.push(Save.Finished(rec.clone()))
+            s.downloads.put(move rec)
+            s.keep_saved()
+        }
+        .Failed(why) => { let _ = s.jobs.modify(id) { mut j => j.error = .Some(why.clone()) } }
+        .Cancelled => { let _ = s.jobs.remove(id) }
+    }
+}
+
+/// Half-written files no unfinished download will go on with, in every folder downloads were kept in.
+pub fn App.clean_partials(mut s: App) {
+    let dirs: Vec<str> = [s.paths.media_dir()]
+    for d in [s.paths.downloads_dir(s.settings)] { if !dirs.contains(d) { dirs.push(d.clone()) } }
+    for r in s.downloads.items { let d = jstore.record_dir(r, s.paths); if !dirs.contains(d) { dirs.push(d) } }
+    for p in s.downloads.pending { if !dirs.contains(p.dir) { dirs.push(p.dir.clone()) } }
+    s.outbox.push(Job.CleanPartials { dirs: move dirs, pending: s.downloads.pending.clone() })
+}

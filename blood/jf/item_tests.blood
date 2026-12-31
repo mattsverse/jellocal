@@ -1,0 +1,111 @@
+namespace jf
+
+test "an episode reads and formats its title" {
+    let i = std.json.decode<Item>(r#"{"Id":"abc","Name":"Pilot","Type":"Episode","IsFolder":false,
+        "IndexNumber":1,"ParentIndexNumber":2,"SeriesName":"Show","RunTimeTicks":18000000000,
+        "ImageTags":{"Primary":"tag1"},"UserData":{"PlaybackPositionTicks":600000000,"Played":false}}"#)?
+    assert i.is_playable() && !i.is_audio() && !i.played()
+    assert i.display_title() == "S2E1 · Pilot"
+    assert i.subtitle() == Option<str>.Some("Show")
+    assert i.runtime_seconds() == Option<f64>.Some(1800.0)
+    assert i.resume_seconds() == Option<f64>.Some(60.0)
+    assert i.primary_image_tag() is .Some(tag) && tag == "tag1"
+}
+
+test "titles number tracks, and episodes without a season" {
+    assert Item { kind: "Audio", name: "Song", index_number: .Some(3) }.display_title() == "3. Song"
+    assert Item { kind: "Episode", name: "Pilot", index_number: .Some(4) }.display_title() == "E4 · Pilot"
+    assert Item { kind: "Movie", name: "Heat", index_number: .Some(4) }.display_title() == "Heat"
+    assert Item { kind: "Movie", production_year: .Some(1995) }.subtitle() == Option<str>.Some("1995")
+}
+
+test "chapters and segments read, and a newer server's kind is unknown" {
+    let i = std.json.decode<Item>(r#"{"Id":"e","Type":"Episode","Chapters":[
+        {"StartPositionTicks":0,"Name":"Opening","ImageTag":"x"},{"StartPositionTicks":900000000}]}"#)?
+    assert i.chapters.len() == 2 && i.chapters[0].name == Option<str>.Some("Opening")
+    assert i.chapters[1].start_seconds() == 90.0
+    let s = std.json.decode<Segments>(r#"{"Items":[
+        {"Id":"1","ItemId":"e","Type":"Intro","StartTicks":10000000,"EndTicks":900000000},
+        {"Id":"2","ItemId":"e","Type":"SomethingNew","StartTicks":0,"EndTicks":1}],"TotalRecordCount":2}"#)?
+    assert s.items[0].segment_kind() == SegmentKind.Intro && s.items[0].end_seconds() == 90.0
+    assert s.items[1].segment_kind() == SegmentKind.Unknown
+    assert Segment { start_ticks: -5 }.start_seconds() == 0.0
+}
+
+test "an item without details saves without them" {
+    let json = std.json.encode(Item {})
+    for field in ["Chapters", "People", "Genres", "Studios", "Taglines", "BackdropImageTags"] {
+        assert !json.contains("\"$field\"")
+    }
+}
+
+test "a download's details survive its record" {
+    let i = std.json.decode<Item>(r#"{"Id":"m","Type":"Movie","Genres":["Drama"],"OfficialRating":"PG",
+        "CriticRating":91,"BackdropImageTags":["b1","b2"],"People":[{"Id":"p","Name":"Ann","Type":"Director"}]}"#)?
+    let saved = std.json.decode<Item>(std.json.encode(i))?
+    assert saved == i
+    // Its own backdrop first.
+    assert saved.backdrop() is .Some(b) && b.0 == "m" && b.1 == "b1"
+    let directors: Vec<str> = ["Ann"]
+    assert saved.credited("Director") == directors
+}
+
+test "an episode borrows its series' backdrop" {
+    let e = Item { id: "e", parent_backdrop_item_id: .Some("s"), parent_backdrop_image_tags: ["t"] }
+    assert e.backdrop() is .Some(b) && b.0 == "s" && b.1 == "t"
+    assert Item { id: "e", parent_backdrop_item_id: .Some("s") }.backdrop() is .None
+}
+
+test "folders do not play" {
+    let i = std.json.decode<Item>(r#"{"Id":"x","Name":"Shows","Type":"CollectionFolder","IsFolder":true,"CollectionType":"tvshows"}"#)?
+    assert !i.is_playable() && i.collection_type == Option<str>.Some("tvshows")
+}
+
+test "the first tagline that says something shows" {
+    assert Item { taglines: ["  ", " A Los Angeles crime saga "] }.tagline() is .Some(t) && t == "A Los Angeles crime saga"
+    assert Item {}.tagline() is .None
+}
+
+test "series run from start to end" {
+    let s = Item { kind: "Series", production_year: .Some(2008), end_date: .Some("2013-09-29T00:00:00.0000000Z"), status: .Some("Ended") }
+    assert s.years() == Option<str>.Some("2008–2013")
+    s.status = .Some("Continuing")
+    assert s.years() == Option<str>.Some("2008–present")
+    s.status = .None
+    s.end_date = .None
+    assert s.years() == Option<str>.Some("2008")
+}
+
+test "people are credited with their part or job" {
+    assert Person { kind: "Actor", role: .Some(" Vincent Hanna ") }.credit() == Option<str>.Some("Vincent Hanna")
+    assert Person { kind: "Director" }.credit() == Option<str>.Some("Director")
+    assert Person { kind: "GuestStar" }.credit() == Option<str>.Some("Guest star")
+    // An actor with no part named says nothing.
+    assert Person { kind: "Actor", role: .Some("  ") }.credit() is .None
+}
+
+test "a record keeps no subtitles, token or server path" {
+    let s = Source {
+        id: "ms"
+        transcoding_url: .Some("/videos/1?api_key=secret")
+        media_streams: [
+            Stream { index: 2, kind: "Subtitle" },
+            Stream { index: 1, kind: "Audio", path: .Some("/srv/a.mka") },
+            Stream { index: 0, kind: "Video", path: .Some("/srv/v.mkv") },
+        ]
+    }
+    let kept = s.for_record()
+    assert kept.media_streams.len() == 2 && kept.id == "ms"
+    let json = std.json.encode(kept)
+    assert !json.contains("secret") && !json.contains("/srv")
+    assert s.without_subtitles().transcoding_url is .Some(_)
+    assert s.video_stream() is .Some(v) && v.index == 0
+}
+
+test "only fonts are asked for, and not too many" {
+    let s = Source { media_attachments: [Attachment { index: 4, codec: .Some("ttf") }, Attachment { index: 5, codec: .Some("png") }, Attachment { index: 6 }] }
+    let want: Vec<i32> = [4]
+    assert s.font_indices() == want
+    for i in 0i32..100 { s.media_attachments.push(Attachment { index: i, codec: .Some("otf") }) }
+    assert s.font_indices().len() == 64
+}

@@ -1,0 +1,182 @@
+/// The menus. Each is a list of choices made from the state, so drawing one and acting on a pick can't
+/// disagree about what an entry does.
+namespace jellocal
+
+@derive(Copy, Eq)
+pub enum Menu {
+    None
+    Servers
+    Sort(Ref)
+    Filter(Ref)
+    Genres(Ref)
+    Years(Ref)
+    Ratings(Ref)
+    /// A library's card on Home.
+    Library(Ref)
+    /// A film's, episode's or song's card on Home; `resume` for one under Continue watching.
+    Card { at: Ref, resume: bool }
+    StreamQuality
+    DownloadQuality
+    DownloadAudio(Ref)
+    Player
+    Audio
+    Subtitles
+    Speed
+    Chapters
+}
+
+pub struct Choice {
+    pub label: str = ""
+    pub note: str = ""
+    pub on: bool = false
+    pub danger: bool = false
+    pub disabled: bool = false
+    /// `.None` for a separator.
+    pub act: Option<Msg> = .None
+}
+
+priv fn item(label: str, on: bool, move act: Msg) -> Choice { Choice { label: "$label", on, act: .Some(move act) } }
+
+pub const QUALITIES: [jf.Quality; 6] = [.Original, .Hd1080High, .Hd1080, .Hd720, .Sd480, .Sd360]
+pub const SPEEDS: [u16; 7] = [50, 75, 100, 125, 150, 175, 200]
+
+/// What the open menu offers.
+pub fn App.choices(s: App) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    match s.menu {
+        .None => {}
+        .Servers => {
+            for i in 0..s.sessions.len() {
+                let x = s.sessions[i]
+                out.push(Choice { note: x.user_name.clone(), ..item(s.server_name(x.server_id), x.server_id == s.server_id(), Msg.Switch(i.to_u32())) })
+            }
+            out.push(Choice {})
+            out.push(item("Add server…", false, Msg.AddServer))
+            out.push(item("Manage servers…", false, Msg.Go(Page.Settings)))
+        }
+        .Sort(at) => {
+            let .Some(library) = jf.Library.of(s.items[at.at()]) else { return out }
+            let v = s.view_of(at)
+            for sort in library.sorts() { out.push(item(sort.label(), v.sort == sort, Msg.SortBy { at, sort })) }
+            if v.sort.directions() is .Some(d) {
+                out.push(Choice {})
+                out.push(item(d.0, !v.descending, Msg.Order { at, descending: false }))
+                out.push(item(d.1, v.descending, Msg.Order { at, descending: true }))
+            }
+        }
+        .Filter(at) => {
+            let .Some(library) = jf.Library.of(s.items[at.at()]) else { return out }
+            let f = s.view_of(at).filters
+            let statuses = library.statuses()
+            if !statuses.is_empty() {
+                out.push(item("All", f.status is .None, Msg.Status { at, status: .None }))
+                for w in statuses { out.push(item(w.label(), f.status == Option<jf.Watched>.Some(w), Msg.Status { at, status: .Some(w) })) }
+                out.push(Choice {})
+            }
+            out.push(item("Favourites", f.favorites, Msg.Favourites(at)))
+            if library.has_lists() {
+                if s.options.contains(at) {
+                    out.push(Choice { note: picked(f.genres), ..item("Genres", false, Msg.Open_(Menu.Genres(at))) })
+                    out.push(Choice { note: picked_years(f.years), ..item("Years", false, Msg.Open_(Menu.Years(at))) })
+                    if library.has_ratings() { out.push(Choice { note: picked(f.ratings), ..item("Parental rating", false, Msg.Open_(Menu.Ratings(at))) }) }
+                } else {
+                    out.push(Choice { disabled: true, ..item("Loading genres and years…", false, Msg.Woke) })
+                }
+            }
+            if !f.is_empty() { out.push(Choice {}); out.push(item("Clear filters", false, Msg.ClearFilters(at))) }
+        }
+        .Genres(at) => if s.options.get_view(at) is .Some(o) {
+            let f = s.view_of(at).filters
+            for i in 0..o.genres.len() { out.push(item(o.genres[i], f.genres.contains(o.genres[i]), Msg.Genre { at, i: i.to_u32() })) }
+        }
+        .Years(at) => if s.options.get_view(at) is .Some(o) {
+            let f = s.view_of(at).filters
+            // Newest first.
+            for k in 0..o.years.len() {
+                let i = o.years.len() - 1 - k
+                out.push(item("${o.years[i]}", f.years.contains(o.years[i]), Msg.Year { at, year: o.years[i] }))
+            }
+        }
+        .Ratings(at) => if s.options.get_view(at) is .Some(o) {
+            let f = s.view_of(at).filters
+            for i in 0..o.official_ratings.len() { out.push(item("${o.official_ratings[i]}", f.ratings.contains(o.official_ratings[i]), Msg.Rating { at, i: i.to_u32() })) }
+        }
+        .Library(at) => {
+            let hidden = s.is_hidden(at)
+            out.push(item(if hidden { "Show on Home" } else { "Hide from Home" }, false, Msg.ShowLibrary { at, on: hidden }))
+        }
+        .Card { at, resume } => s.card_choices(at, resume, mut out)
+        .StreamQuality => for q in QUALITIES { out.push(item(q.label(), s.settings.stream_quality == q, Msg.StreamAt(q))) }
+        .DownloadQuality => for q in QUALITIES { out.push(item(q.label(), s.settings.download_quality == q, Msg.DownloadAt(q))) }
+        .Player => if s.playing is .Some(p) {
+            let tracks = p.source.audio_tracks()
+            if p.has_audio_choice() {
+                let now = "Default"
+                for t in tracks { if Option<i32>.Some(t.index) == p.audio { now = t.label.clone() } }
+                out.push(Choice { note: short(now), ..item("Audio", false, Msg.Open_(Menu.Audio)) })
+            }
+            if !p.subs.is_empty() && !p.player.is_audio() {
+                let now = "Off"
+                for c in jf.subtitle_menu(p.subs) { if c.index == p.sub { now = c.label.clone() } }
+                out.push(Choice { note: short(now), ..item("Subtitles", false, Msg.Open_(Menu.Subtitles)) })
+            }
+            out.push(Choice { note: jf.speed_label(p.player_speed), ..item("Speed", false, Msg.Open_(Menu.Speed)) })
+            if !p.local { out.push(Choice { note: s.settings.stream_quality.label(), ..item("Quality", false, Msg.Open_(Menu.StreamQuality)) }) }
+        }
+        .Audio => if s.playing is .Some(p) { for t in p.source.audio_tracks() { out.push(item(t.label, p.audio == Option<i32>.Some(t.index), Msg.AudioAt(t.index))) } }
+        .Subtitles => if s.playing is .Some(p) { for c in jf.subtitle_menu(p.subs) { out.push(item(c.label, p.sub == c.index, Msg.SubAt(c.index))) } }
+        .Speed => if s.playing is .Some(p) { for x in jf.SPEEDS { out.push(item(jf.speed_label(x), p.player_speed == x, Msg.SpeedAt(x))) } }
+        .Chapters => if s.playing is .Some(p) {
+            let list = jf.chapters(s.items[p.item.at()].chapters, .Some(p.duration))
+            let now = jf.current_chapter(list, p.time)
+            for i in 0..list.len() { out.push(Choice { note: jf.format_time(list[i].start), ..item(list[i].title, now == Option<u64>.Some(i), Msg.Seek(list[i].start.to_f32())) }) }
+        }
+        .DownloadAudio(at) => if s.items[at.at()].media_sources.get_view(0) is .Some(x) {
+            for t in x.audio_tracks() { out.push(item(t.label, s.audio_for(at) == Option<i32>.Some(t.index), Msg.PickDownloadAudio { at, index: t.index })) }
+        }
+    }
+    out
+}
+
+/// The start of a track's label, its language say, for the row that opens the whole list.
+priv fn short(label: str) -> str { if (try label.find(" · ")) is .Ok(at) { "${label[0..at]}" } else { label.clone() } }
+
+priv fn App.card_choices(s: App, at: Ref, resume: bool, mut out: Vec<Choice>) {
+    let it = s.items[at.at()]
+    let rec = s.record_of(it)
+    let from = if resume && s.is_online() { it.resume_seconds() } else { jf.resume_position(it, rec) }
+    if s.can_ask(it) || s.on_disk.contains(at) {
+        if from is .Some(p) {
+            out.push(item("Resume from ${jf.format_time(p)}", false, Msg.Play { at, from: .None }))
+            out.push(item("Play from start", false, Msg.Play { at, from: .Some(0) }))
+        } else { out.push(item("Play", false, Msg.Play { at, from: .None })) }
+        out.push(Choice {})
+    }
+    out.push(item("Go to details", false, Msg.Open(at)))
+    if it.kind == "Episode" && (it.series_id is .Some(_)) && s.can_ask(it) { out.push(item("Go to series", false, Msg.OpenSeries(at))) }
+    if s.can_ask(it) || (rec is .Some(_)) {
+        let seen = s.is_watched(it)
+        let (yes, no) = if it.is_audio() { ("Mark as unplayed", "Mark as played") } else { ("Mark as unwatched", "Mark as watched") }
+        out.push(Choice {})
+        out.push(item(if seen { yes } else { no }, false, Msg.Mark { at, played: !seen }))
+        if resume { out.push(Choice { note: "Clears your place on every device", ..item("Remove from Continue watching", false, Msg.Mark { at, played: seen }) }) }
+    }
+    // What its page offers for its download.
+    if rec is .Some(_) { out.push(Choice {}); out.push(Choice { danger: true, ..item("Remove download", false, Msg.RemoveDownload(at)) }); return }
+    if s.jobs.get_view(job_id(s.key_of(it))) is .Some(j) {
+        out.push(Choice {})
+        if j.is_running() { out.push(item("Cancel download", false, Msg.CancelDownload(at))); return }
+        if s.is_here(it) { out.push(item("Retry download", false, Msg.Download(at))) }
+        out.push(item("Remove failed download", false, Msg.CancelDownload(at)))
+        return
+    }
+    if s.can_ask(it) && it.is_playable() && (s.session is .Some(x)) && x.can_download { out.push(Choice {}); out.push(item("Download", false, Msg.Download(at))) }
+}
+
+/// A filter list's value beside its name: "Any", the one picked, or how many.
+priv fn picked(list: Vec<str>) -> str {
+    match list.len() { 0 => "Any", 1 => list[0].clone(), n => "$n picked" }
+}
+priv fn picked_years(list: Vec<i32>) -> str {
+    match list.len() { 0 => "Any", 1 => "${list[0]}", n => "$n picked" }
+}

@@ -1,0 +1,138 @@
+/// What the system offers besides a window. Its threads and callbacks stay in native/, push what
+/// they hear into one queue and wake the UI with the function the app gave `js_set_wake`; the UI
+/// thread then takes it from [[System.poll]].
+namespace jsystem
+
+/// The C shim. Call it from the UI thread.
+pub extern service Native {
+    priv fn start() = "js_start";
+    priv fn next(mut event: RawEvent) -> u32 = "js_next";
+    priv fn now() -> u64 = "js_now";
+    priv fn is_dark() -> u32 = "js_is_dark";
+    priv fn keep_awake(on: u32) = "js_keep_awake";
+    priv fn now_playing(title: [u8], subtitle: [u8], duration: f64, position: f64, rate: f64, playing: u32) = "js_now_playing";
+    priv fn clear_now_playing() = "js_clear_now_playing";
+    priv fn push(kind: u32, code: u32, value: f64) = "js_push";
+    priv fn push_text(kind: u32, code: u32, text: [u8]) = "js_push_text";
+    priv fn text(mut out: [u8]) -> u64 = "js_text";
+    priv fn pick_folder(title: [u8], folder: [u8]) = "js_pick_folder";
+    priv fn open_link(url: [u8]) = "js_open_link";
+    priv fn open_folder(path: [u8]) -> u32 = "js_open_folder";
+    priv fn is_folder(path: [u8]) -> u32 = "js_is_folder";
+}
+
+@repr(C) @derive(Copy)
+priv struct RawEvent { kind: u32 = 0, code: u32 = 0, value: f64 = 0.0 }
+
+// js_event.kind, and the order of its codes (native/system.h).
+priv const APPEARANCE: u32 = 1
+priv const MEDIA: u32 = 2
+priv const PRESS: u32 = 3
+priv const RELEASE: u32 = 4
+priv const AXIS: u32 = 5
+priv const GONE: u32 = 6
+priv const FOLDER: u32 = 7
+priv const NOT_OPENED: u32 = 8
+// FOLDER's codes; any other is a failure.
+priv const PICKED: u32 = 0
+priv const CANCELLED: u32 = 1
+priv const MEDIA_KEYS: [MediaKey; 5] = [.Play, .Pause, .Toggle, .Next, .Previous]
+priv const BUTTONS: [Button; 12] = [
+    .Up, .Down, .Left, .Right, .South, .East, .West, .North, .Start, .Select, .LeftBumper, .RightBumper,
+]
+
+/// From the keyboard, headphones, or the system's own player controls.
+@derive(Copy, Eq, Show)
+pub enum MediaKey { Play, Pause, Toggle, Next, Previous }
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The system went dark (`true`) or light.
+    Dark(bool)
+    Media(MediaKey)
+    /// A controller's, as if typed.
+    Pad(PadKey)
+    /// [[System.pick_folder]]'s answer: the folder's path.
+    FolderPicked(str)
+    FolderCancelled
+    /// The picker couldn't be shown, or what was picked isn't a folder that can be used.
+    FolderFailed
+    /// Nothing could open this link or folder, from [[open_link]] or [[open_folder]].
+    NotOpened(str)
+}
+
+/// Listens to the system, for as long as the app runs. Keep one.
+pub struct System {
+    priv pad: Pad = Pad {}
+    /// Whether the window is in front: a controller drives the app only then, not while it's
+    /// playing a game in another.
+    priv focused: bool = true
+    /// Whether the folder picker is open.
+    priv picking: bool = false
+}
+
+/// Starts listening.
+pub fn System.open() -> System needs { Native } {
+    Native.start()
+    System {}
+}
+
+/// Notes the window coming to the front (`true`) or going behind another.
+pub fn System.set_focused(mut s: System, focused: bool) { s.focused = focused }
+
+/// The next thing that happened, if any. After a wake, and at [[System.next_repeat]], call it until
+/// it says `.None`.
+pub fn System.poll(mut s: System) -> Option<Event> needs { Native } { poll_at(mut s, Native.now()) }
+
+priv fn poll_at(mut s: System, now: u64) -> Option<Event> needs { Native } {
+    let raw = RawEvent {}
+    // Before any repeat: letting go may be waiting in there.
+    while Native.next(mut raw) != 0 {
+        if raw.kind == APPEARANCE { return .Some(.Dark(raw.value != 0.0)) }
+        if raw.kind == MEDIA { return .Some(.Media(MEDIA_KEYS[raw.code.to_u64()])) }
+        if raw.kind == FOLDER {
+            s.picking = false
+            return .Some(folder_event(raw))
+        }
+        if raw.kind == NOT_OPENED { return .Some(.NotOpened(text_of(raw))) }
+        if input_of(raw) is .Some(input) && pad_input(mut s.pad, input, now) is .Some(key) && s.focused {
+            return .Some(.Pad(key))
+        }
+    }
+    if !s.focused { return .None }
+    if pad_tick(mut s.pad, now) is .Some(key) { .Some(.Pad(key)) } else { .None }
+}
+
+priv fn input_of(raw: RawEvent) -> Option<Input> {
+    match raw.kind {
+        PRESS => .Some(.Press(BUTTONS[raw.code.to_u64()]))
+        RELEASE => .Some(.Release(BUTTONS[raw.code.to_u64()]))
+        AXIS => .Some(.Stick(if raw.code == 0 { .X } else { .Y }, raw.value))
+        GONE => .Some(.Gone)
+        _ => .None
+    }
+}
+
+/// When a direction held on a controller repeats next, for `ui.app.Shell.at`: monotonic nanoseconds,
+/// on the clock Blood UI's deadlines use. `.None` when nothing is held, or the window is behind.
+pub fn System.next_repeat(s: System) -> Option<u64> {
+    if s.focused && s.pad.held is .Some(held) { .Some(held.at) } else { .None }
+}
+
+/// Whether the system is set to dark. [[Event.Dark]] tells when that changes. Dark on Linux when
+/// the desktop doesn't say; the first call there may wait a tenth of a second for it to.
+pub fn is_dark() -> bool needs { Native } { Native.is_dark() != 0 }
+
+/// Keeps the display on, or lets it sleep again. Repeating the last call does nothing.
+pub fn keep_awake(on: bool) needs { Native } { Native.keep_awake(if on { 1 } else { 0 }) }
+
+/// Shows what's playing in the system's controls, whose buttons and the media keys then arrive as
+/// [[Event.Media]]. `subtitle` may be empty and `duration` 0 for unknown. The system counts the
+/// position on by itself at `rate`: call this again when something starts, pauses, seeks or changes
+/// speed, not every frame.
+pub fn now_playing(title: str, subtitle: str, duration: f64, position: f64, playing: bool, rate: f64 = 1.0) needs { Native } {
+    Native.now_playing(title, subtitle, duration, position, rate, if playing { 1 } else { 0 })
+}
+
+/// Nothing is playing any more: the system's controls and media keys go back to other apps.
+pub fn clear_now_playing() needs { Native } { Native.clear_now_playing() }

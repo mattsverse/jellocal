@@ -1,0 +1,29 @@
+namespace jellocal
+
+priv fn picture_of(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h { for x in 0..w { pixels.push((x & 255).to_u8()); pixels.push((y & 255).to_u8()); pixels.push(90); pixels.push(255) } }
+    image.Image { w, h, pixels }
+}
+
+test "a picture is scaled to cover its frame, up or down, and cut around its middle" {
+    for size in [(60u32, 34u32), (28u32, 41u32), (20u32, 30u32), (43u32, 43u32), (40u32, 60u32)] {
+        let source = picture_of(40, 60)
+        let why = ""
+        let got = try { image.resize(source, size.0, size.1)? }
+        if got is .Err(e) { why = "$e" }
+        assert why == ""
+        let .Some(p) = cover(source, size.0, size.1) else { assert false; return }
+        assert p.w == size.0 && p.h == size.1
+        assert p.rgba.len() == size.0.to_u64() * size.1.to_u64() * 4
+    }
+}
+
+test "a JPEG is decoded at a size the decoder does, big enough for its frame" {
+    assert eighths(400, 600, 320, 480) == 8
+    assert eighths(400, 600, 200, 300) == 4
+    assert eighths(400, 600, 220, 330) == 8
+    assert eighths(1920, 1080, 480, 270) == 2
+    assert eighths(1920, 1080, 100, 100) == 1
+    assert eighths(320, 480, 480, 270) == 8
+}

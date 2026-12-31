@@ -1,0 +1,200 @@
+/// How a library's items are sorted and filtered. The choice is sent as `/Items` query parameters,
+/// so the server sorts and filters and paging works as before.
+namespace jf
+
+/// What a library holds, which decides the sorts and filters it offers. `Other` is home videos,
+/// music videos, books, collections, playlists and mixed content.
+@derive(Copy, Eq, Show)
+pub enum Library { Movies, Shows, Music, Other }
+
+/// The kind of library `folder` is the top of; `.None` for any other folder. Series, seasons,
+/// albums and playlists keep their fixed order, and other folders their names'.
+pub fn Library.of(folder: Item) -> Option<Library> {
+    match folder.collection_type {
+        .Some("movies") => .Some(.Movies)
+        .Some("tvshows") => .Some(.Shows)
+        .Some("music") => .Some(.Music)
+        // Channels and recordings aren't listed through `/Items`.
+        .Some("livetv") => .None
+        .Some(_) => .Some(.Other)
+        // A library of mixed content has no collection type.
+        .None => if folder.kind == "CollectionFolder" { .Some(.Other) } else { .None }
+    }
+}
+
+/// The sorts offered, in the order the menu lists them.
+pub fn Library.sorts(l: Library) -> Vec<Sort> {
+    match l {
+        .Movies => [.Name, .DateAdded, .ReleaseDate, .Year, .CommunityRating, .CriticRating, .Runtime, .DatePlayed, .Random]
+        .Shows => [.Name, .DateAdded, .ReleaseDate, .Year, .CommunityRating, .DatePlayed, .Random]
+        // An album's own date played isn't touched by playing its tracks.
+        .Music => [.Name, .DateAdded, .ReleaseDate, .Year, .CommunityRating, .Runtime, .Random]
+        .Other => [.Name, .DateAdded, .ReleaseDate, .Year, .Runtime, .DatePlayed, .Random]
+    }
+}
+
+/// The watched states it can be narrowed to; none for music, whose albums are rarely "played" as a
+/// whole. A series has nothing to resume itself, only its episodes.
+pub fn Library.statuses(l: Library) -> Vec<Watched> {
+    match l {
+        .Movies | .Other => [.Unplayed, .Played, .Resumable]
+        .Shows => [.Unplayed, .Played]
+        .Music => []
+    }
+}
+
+/// Whether it can be narrowed to genres and years (and ratings, where it has them). Only libraries
+/// listed recursively: `/Items/Filters` looks inside subfolders, so in a library listed a folder
+/// at a time it would offer values the listing can't match.
+pub fn Library.has_lists(l: Library) -> bool { l.item_type().is_some() }
+
+/// Whether it can be narrowed to parental ratings (PG-13, TV-MA...), which only films and shows
+/// have.
+pub fn Library.has_ratings(l: Library) -> bool { l is .Movies | .Shows }
+
+/// The item type it lists, for libraries listed recursively.
+pub fn Library.item_type(l: Library) -> Option<str> {
+    match l {
+        .Movies => .Some("Movie")
+        .Shows => .Some("Series")
+        .Music => .Some("MusicAlbum")
+        .Other => .None
+    }
+}
+
+pub fn Sort.label(s: Sort) -> str {
+    match s {
+        .Name => "Name"
+        .DateAdded => "Date added"
+        .ReleaseDate => "Release date"
+        .Year => "Year"
+        .CommunityRating => "Community rating"
+        .CriticRating => "Critic rating"
+        .Runtime => "Runtime"
+        .DatePlayed => "Date played"
+        .Random => "Random"
+    }
+}
+
+/// Jellyfin's `sortBy` in `library`, with the name after it so equal values keep a steady order
+/// between pages. A series is played through its episodes, which its own date played doesn't
+/// follow.
+priv fn sort_by_param(s: Sort, library: Library) -> str {
+    match s {
+        .Name => "SortName"
+        .DateAdded => "DateCreated,SortName"
+        .ReleaseDate => "PremiereDate,ProductionYear,SortName"
+        .Year => "ProductionYear,PremiereDate,SortName"
+        .CommunityRating => "CommunityRating,SortName"
+        .CriticRating => "CriticRating,SortName"
+        .Runtime => "Runtime,SortName"
+        .DatePlayed => if library == Library.Shows { "SeriesDatePlayed,SortName" } else { "DatePlayed,SortName" }
+        .Random => "Random"
+    }
+}
+
+/// The direction a sort starts in when picked: names A to Z, and the newest, highest rated,
+/// longest and most recently played first.
+pub fn Sort.starts_descending(s: Sort) -> bool { !(s is .Name | .Random) }
+
+/// What (ascending, descending) mean for this sort, for the menu; `.None` for random, which has no
+/// direction.
+pub fn Sort.directions(s: Sort) -> Option<(str, str)> {
+    match s {
+        .Name => .Some(("A to Z", "Z to A"))
+        .DateAdded | .ReleaseDate | .Year | .DatePlayed => .Some(("Oldest first", "Newest first"))
+        .CommunityRating | .CriticRating => .Some(("Lowest first", "Highest first"))
+        .Runtime => .Some(("Shortest first", "Longest first"))
+        .Random => .None
+    }
+}
+
+pub fn Watched.label(w: Watched) -> str {
+    match w {
+        .Unplayed => "Unplayed"
+        .Played => "Played"
+        .Resumable => "In progress"
+    }
+}
+
+/// How many filters are on: the status and favourites count one each, and each genre, year and
+/// rating picked.
+pub fn Filters.count(f: Filters) -> u64 {
+    let flags = (if f.status is .Some(_) { 1u64 } else { 0u64 }) + (if f.favorites { 1u64 } else { 0u64 })
+    flags + f.genres.len() + f.years.len() + f.ratings.len()
+}
+
+pub fn Filters.is_empty(f: Filters) -> bool { f.count() == 0 }
+
+/// Picks `x` in one of a filter's lists, or drops it if it's picked, keeping the list sorted.
+pub fn toggle_choice<T: std.Ord>(mut list: Vec<T>, move x: T) {
+    let before = list.len()
+    list.retain { y => !(y.cmp(x) is .Equal) }
+    if list.len() == before {
+        list.push(x)
+        list.sort()
+    }
+}
+
+/// This view as `library` offers it: a sort or filter it doesn't have is dropped.
+pub fn ListView.fitted(v: ListView, library: Library) -> ListView {
+    let out = v.clone()
+    if !library.sorts().contains(out.sort) {
+        out.sort = .Name
+        out.descending = false
+    }
+    if out.filters.status is .Some(s) && !library.statuses().contains(s) { out.filters.status = .None }
+    if !library.has_lists() {
+        out.filters.genres = []
+        out.filters.years = []
+    }
+    if !library.has_ratings() { out.filters.ratings = [] }
+    out
+}
+
+/// Picks `sort`, in the direction it starts in. Picking the one already in use keeps its
+/// direction.
+pub fn ListView.choose_sort(mut v: ListView, sort: Sort) {
+    if v.sort == sort { return }
+    v.sort = sort
+    v.descending = sort.starts_descending()
+}
+
+/// Whether what it lists, or their order, changes as things are played: a watched-state filter, or
+/// the date played.
+pub fn ListView.follows_playback(v: ListView) -> bool { v.filters.status.is_some() || v.sort == Sort.DatePlayed }
+
+/// The `/Items` query parameters, as (name, value) not yet escaped, that sort and filter `library`
+/// this way.
+pub fn ListView.params(v: ListView, library: Library) -> Vec<(str, str)> {
+    let q: Vec<(str, str)> = [("sortBy", sort_by_param(v.sort, library))]
+    if v.sort != Sort.Random { q.push(("sortOrder", if v.descending { "Descending" } else { "Ascending" })) }
+    let flags: Vec<str> = []
+    if v.filters.status is .Some(s) {
+        flags.push(match s {
+            .Unplayed => "IsUnplayed"
+            .Played => "IsPlayed"
+            .Resumable => "IsResumable"
+        })
+    }
+    if v.filters.favorites { flags.push("IsFavorite") }
+    if !flags.is_empty() { q.push(("filters", std.text.join(flags, ","))) }
+    // Jellyfin splits names on `|` (they can hold commas) and numbers on `,`.
+    if !v.filters.genres.is_empty() { q.push(("genres", std.text.join(v.filters.genres, "|"))) }
+    if !v.filters.years.is_empty() {
+        let years: Vec<str> = ["$y" for y in v.filters.years]
+        q.push(("years", std.text.join(years, ",")))
+    }
+    if !v.filters.ratings.is_empty() { q.push(("officialRatings", std.text.join(v.filters.ratings, "|"))) }
+    q
+}
+
+/// The genres, years and parental ratings a library's items have, to filter by
+/// (`/Items/Filters`).
+@derive(std.Json, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct FilterOptions {
+    pub genres: Vec<str> = []
+    pub years: Vec<i32> = []
+    pub official_ratings: Vec<str> = []
+}
